@@ -358,15 +358,33 @@ where
                     servers,
                     1,
                 );
-                let result = detector.detect_nat_type(0).await;
+                let mut result = detector.detect_nat_type(0).await;
                 tracing::debug!(?result, "finish tcp nat type detect");
+
+                let nat_type = result
+                    .as_ref()
+                    .map(StunNatTypeDetectResult::nat_type)
+                    .unwrap_or(NatType::Unknown);
+                if nat_type == NatType::Symmetric {
+                    let old_result = result.as_mut().unwrap();
+                    for server in old_result.collect_available_stun_server() {
+                        let extra = detector.get_extra_bind_result(server).await;
+                        tracing::debug!(?extra, "finish tcp nat type detect with another port");
+                        if let Ok(response) = extra {
+                            old_result.extra_bind_test = Some(response);
+                            break;
+                        }
+                    }
+                }
 
                 let mut sleep_sec = 10;
                 if let Ok(result) = result {
                     *nat_test_time.write().unwrap() = unix_timestamp();
-                    let nat_type = result.nat_type();
+                    let completed_extra_test = result.extra_bind_test.is_some();
                     *tcp_nat_test_result.write().unwrap() = Some(result);
-                    if nat_type != NatType::Unknown {
+                    if nat_type != NatType::Unknown
+                        && (nat_type != NatType::Symmetric || completed_extra_test)
+                    {
                         sleep_sec = 600;
                     }
                 }

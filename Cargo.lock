@@ -2566,6 +2566,7 @@ dependencies = [
  "hyper-util",
  "indoc",
  "kcp-sys",
+ "libc",
  "log",
  "machine-uid",
  "maplit",

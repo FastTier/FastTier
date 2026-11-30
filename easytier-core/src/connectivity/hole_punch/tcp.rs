@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use quanta::Instant;
 use rand::Rng as _;
-use tokio::task::JoinSet;
+use tokio::{sync::Semaphore, task::JoinSet};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
@@ -33,7 +33,7 @@ use crate::{
     },
     peers::PeerConnectionOrigin,
     proto::{
-        common::{NatType, PeerFeatureFlag},
+        common::{NatType, PeerFeatureFlag, StunInfo},
         peer_rpc::{
             TcpHolePunchRequest, TcpHolePunchResponse, TcpHolePunchRpc, TcpHolePunchRpcServer,
         },
@@ -257,6 +257,39 @@ where
     H: VirtualTcpSocketFactory,
     AcceptedSocket: 'static,
 {
+    try_connect_to_remote_with_timeout(
+        host,
+        transport_sink,
+        remote_mapped_addr,
+        local_port,
+        context,
+        admission,
+        max_attempts,
+        Duration::from_secs(3),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_connect_to_remote_with_timeout<H, AcceptedSocket>(
+    host: Arc<H>,
+    transport_sink: Arc<
+        dyn TcpHolePunchTransportSink<
+                ConnectedSocket = <H as VirtualTcpSocketFactory>::Socket,
+                AcceptedSocket = AcceptedSocket,
+            >,
+    >,
+    remote_mapped_addr: SocketAddr,
+    local_port: u16,
+    context: SocketContext,
+    admission: TcpHolePunchAdmission,
+    max_attempts: u32,
+    connect_timeout: Duration,
+) -> anyhow::Result<()>
+where
+    H: VirtualTcpSocketFactory,
+    AcceptedSocket: 'static,
+{
     tracing::info!(
         ?remote_mapped_addr,
         local_port,
@@ -282,8 +315,7 @@ where
         let options =
             TcpConnectOptions::hole_punch(remote_mapped_addr, Some(bind_addr)).with_bind(bind);
         if let Ok(Ok(socket)) =
-            crate::foundation::time::timeout(Duration::from_secs(3), host.connect_tcp(options))
-                .await
+            crate::foundation::time::timeout(connect_timeout, host.connect_tcp(options)).await
         {
             let admission_result = transport_sink
                 .add_connected_transport(socket, requested_url.clone(), admission)
@@ -332,6 +364,151 @@ where
     Err(anyhow::anyhow!(
         "tcp hole punch server connect loop timeout"
     ))
+}
+
+/// How far around a mapped port a predictable symmetric NAT is probed.
+const PORT_PREDICTION_WINDOW: u32 = 24;
+const PORT_PREDICTION_MAX_WINDOW: u32 = 64;
+const PORT_PREDICTION_CONCURRENCY: usize = 16;
+const PORT_PREDICTION_MAX_CANDIDATES: usize = 64;
+const PORT_PREDICTION_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Additional local ports a predictable symmetric listener dials from, so one
+/// of the resulting mappings is more likely to land inside the peer's window.
+const PORT_PREDICTION_EXTRA_LOCAL_PORTS: usize = 2;
+
+/// Ports a predictable symmetric NAT is likely to hand out next, closest
+/// first. Plain symmetric and cone NATs yield nothing.
+pub(crate) fn predicted_ports(base: u16, nat_type: NatType, window: u32) -> Vec<u16> {
+    let window = window.min(PORT_PREDICTION_MAX_WINDOW);
+    (1..=window)
+        .filter_map(|step| {
+            let step = u16::try_from(step).ok()?;
+            match nat_type {
+                NatType::SymmetricEasyInc => base.checked_add(step),
+                NatType::SymmetricEasyDec => base.checked_sub(step),
+                _ => None,
+            }
+        })
+        .filter(|port| *port != 0)
+        .collect()
+}
+
+/// The exact mappings first, then predictions ordered by distance so the most
+/// likely guesses are dialed before the long tail.
+pub(crate) fn punch_candidates(
+    mapped: &[SocketAddr],
+    nat_type: NatType,
+    window: u32,
+) -> Vec<SocketAddr> {
+    let mut candidates: Vec<SocketAddr> = Vec::new();
+    let mut push = |addr: SocketAddr| {
+        if candidates.len() < PORT_PREDICTION_MAX_CANDIDATES && !candidates.contains(&addr) {
+            candidates.push(addr);
+        }
+    };
+    for addr in mapped {
+        push(*addr);
+    }
+    if window > 0 && is_predictable_tcp_nat(nat_type) {
+        let predictions: Vec<Vec<u16>> = mapped
+            .iter()
+            .map(|addr| predicted_ports(addr.port(), nat_type, window))
+            .collect();
+        for step in 0..window.min(PORT_PREDICTION_MAX_WINDOW) as usize {
+            for (addr, ports) in mapped.iter().zip(&predictions) {
+                if let Some(port) = ports.get(step) {
+                    push(SocketAddr::new(addr.ip(), *port));
+                }
+            }
+        }
+    }
+    candidates
+}
+
+/// Dials every candidate concurrently from the same local port and keeps the
+/// first tunnel that is admitted. `exact` leading candidates get the full
+/// retry budget, predicted ones a single quick attempt.
+#[allow(clippy::too_many_arguments)]
+pub async fn try_connect_to_candidates<H, AcceptedSocket>(
+    host: Arc<H>,
+    transport_sink: Arc<
+        dyn TcpHolePunchTransportSink<
+                ConnectedSocket = <H as VirtualTcpSocketFactory>::Socket,
+                AcceptedSocket = AcceptedSocket,
+            >,
+    >,
+    candidates: Vec<SocketAddr>,
+    exact: usize,
+    local_port: u16,
+    context: SocketContext,
+    admission: TcpHolePunchAdmission,
+    max_attempts: u32,
+) -> anyhow::Result<()>
+where
+    H: VirtualTcpSocketFactory,
+    AcceptedSocket: 'static,
+{
+    if candidates.len() <= 1 {
+        let Some(addr) = candidates.into_iter().next() else {
+            anyhow::bail!("tcp hole punch has no candidate address");
+        };
+        return try_connect_to_remote(
+            host,
+            transport_sink,
+            addr,
+            local_port,
+            context,
+            admission,
+            max_attempts,
+        )
+        .await;
+    }
+
+    tracing::info!(
+        candidates = candidates.len(),
+        exact,
+        local_port,
+        "tcp hole punch dialing predicted candidates"
+    );
+    let permits = Arc::new(Semaphore::new(PORT_PREDICTION_CONCURRENCY));
+    let mut set = JoinSet::new();
+    for (index, addr) in candidates.into_iter().enumerate() {
+        let host = host.clone();
+        let sink = transport_sink.clone();
+        let context = context.clone();
+        let permits = permits.clone();
+        let is_exact = index < exact;
+        set.spawn(async move {
+            let _permit = permits.acquire_owned().await?;
+            try_connect_to_remote_with_timeout(
+                host,
+                sink,
+                addr,
+                local_port,
+                context,
+                admission,
+                if is_exact { max_attempts } else { 1 },
+                if is_exact {
+                    Duration::from_secs(3)
+                } else {
+                    PORT_PREDICTION_CONNECT_TIMEOUT
+                },
+            )
+            .await
+        });
+    }
+    let mut last_error = anyhow::anyhow!("tcp hole punch has no candidate address");
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(())) => {
+                set.abort_all();
+                return Ok(());
+            }
+            Ok(Err(error)) => last_error = error,
+            Err(_) => {}
+        }
+    }
+    Err(last_error)
 }
 
 pub async fn accept_connections<L, ConnectedSocket>(
@@ -439,6 +616,30 @@ fn is_symmetric_tcp_nat(nat_type: NatType) -> bool {
     )
 }
 
+fn is_predictable_tcp_nat(nat_type: NatType) -> bool {
+    matches!(
+        nat_type,
+        NatType::SymmetricEasyInc | NatType::SymmetricEasyDec
+    )
+}
+
+/// The TCP NAT type, borrowing the UDP classification as an approximation
+/// while the TCP probe has not produced a result yet.
+fn tcp_punch_nat_type(info: &StunInfo) -> NatType {
+    let tcp = NatType::try_from(info.tcp_nat_type).unwrap_or(NatType::Unknown);
+    if tcp != NatType::Unknown {
+        return tcp;
+    }
+    NatType::try_from(info.udp_nat_type).unwrap_or(NatType::Unknown)
+}
+
+/// Whether this side can start a punch: cone NATs always can, predictable
+/// symmetric ones can because the peer probes the ports they are likely to use.
+fn can_initiate_tcp_punch(nat_type: NatType) -> bool {
+    nat_type != NatType::Unknown
+        && (!is_symmetric_tcp_nat(nat_type) || is_predictable_tcp_nat(nat_type))
+}
+
 struct TcpHolePunchServer<H>
 where
     H: TcpHolePunchHost,
@@ -519,8 +720,7 @@ where
         _controller: Self::Controller,
         input: TcpHolePunchRequest,
     ) -> rpc_types::error::Result<TcpHolePunchResponse> {
-        let local_nat_type =
-            NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
+        let local_nat_type = tcp_punch_nat_type(&self.stun.get_stun_info());
         tracing::debug!(?local_nat_type, "tcp hole punch rpc received");
         if local_nat_type == NatType::Unknown {
             tracing::warn!(?local_nat_type, "tcp hole punch rpc rejected (unknown)");
@@ -540,6 +740,14 @@ where
             return Err(anyhow::anyhow!("connector_mapped_addr is malformed").into());
         }
 
+        // Peers that predate the extension leave both fields at zero.
+        let window = input
+            .port_prediction_window
+            .min(PORT_PREDICTION_MAX_WINDOW);
+        let connector_nat_type =
+            NatType::try_from(input.connector_nat_type).unwrap_or(NatType::Unknown);
+        let remote_candidates = punch_candidates(&[remote_mapped_addr], connector_nat_type, window);
+
         let local_port = select_local_port(
             self.host.as_ref(),
             self.socket_context.clone(),
@@ -551,6 +759,26 @@ where
             .get_tcp_port_mapping(local_port)
             .await
             .context("failed to get tcp port mapping")?;
+
+        // Behind a predictable symmetric NAT every local port maps somewhere
+        // slightly different, so dial from a few of them and publish their
+        // mappings: the connector probes a window around each.
+        let mut extra_ports = Vec::new();
+        if window > 0 && is_predictable_tcp_nat(local_nat_type) && !remote_mapped_addr.is_ipv6() {
+            for _ in 0..PORT_PREDICTION_EXTRA_LOCAL_PORTS {
+                let Ok(port) =
+                    select_local_port(self.host.as_ref(), self.socket_context.clone(), false).await
+                else {
+                    continue;
+                };
+                if port == local_port || extra_ports.iter().any(|(known, _)| *known == port) {
+                    continue;
+                }
+                if let Ok(mapped) = self.stun.get_tcp_port_mapping(port).await {
+                    extra_ports.push((port, mapped));
+                }
+            }
+        }
 
         tracing::info!(
             ?remote_mapped_addr,
@@ -566,21 +794,36 @@ where
         if self.stopping.load(Ordering::Acquire) {
             return Err(rpc_types::error::Error::Shutdown);
         }
-        tasks.spawn(async move {
-            let _ = try_connect_to_remote(
-                host,
-                transport_sink,
-                remote_mapped_addr,
-                local_port,
-                socket_context,
-                TcpHolePunchAdmission::Client,
-                5,
-            )
-            .await;
-        });
+        let exact = 1;
+        let response_extra = extra_ports
+            .iter()
+            .map(|(_, mapped)| (*mapped).into())
+            .collect();
+        for port in std::iter::once(local_port).chain(extra_ports.iter().map(|(port, _)| *port)) {
+            let host = host.clone();
+            let transport_sink = transport_sink.clone();
+            let socket_context = socket_context.clone();
+            let candidates = remote_candidates.clone();
+            tasks.spawn(async move {
+                let _ = try_connect_to_candidates(
+                    host,
+                    transport_sink,
+                    candidates,
+                    exact,
+                    port,
+                    socket_context,
+                    TcpHolePunchAdmission::Client,
+                    5,
+                )
+                .await;
+            });
+        }
 
         Ok(TcpHolePunchResponse {
             listener_mapped_addr: Some(local_mapped_addr.into()),
+            listener_nat_type: local_nat_type as i32,
+            port_prediction_window: window,
+            extra_listener_mapped_addrs: response_extra,
         })
     }
 }
@@ -626,10 +869,9 @@ where
 
     #[tracing::instrument(skip(self), fields(dst_peer_id), err)]
     async fn do_punch_as_initiator(&self, dst_peer_id: PeerId) -> anyhow::Result<()> {
-        let local_nat_type =
-            NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
+        let local_nat_type = tcp_punch_nat_type(&self.stun.get_stun_info());
         tracing::debug!(?local_nat_type, "tcp hole punch initiator start");
-        if is_symmetric_tcp_nat(local_nat_type) || local_nat_type == NatType::Unknown {
+        if !can_initiate_tcp_punch(local_nat_type) {
             tracing::debug!("tcp hole punch initiator skipped (symmetric)");
             return Ok(());
         }
@@ -658,6 +900,8 @@ where
                 },
                 TcpHolePunchRequest {
                     connector_mapped_addr: Some(local_mapped_addr.into()),
+                    connector_nat_type: local_nat_type as i32,
+                    port_prediction_window: PORT_PREDICTION_WINDOW,
                 },
             )
             .await;
@@ -665,17 +909,31 @@ where
         let remote_mapped_addr = response
             .listener_mapped_addr
             .ok_or_else(|| anyhow::anyhow!("listener_mapped_addr is required"))?;
-        let remote_mapped_addr = remote_mapped_addr.into();
+        let remote_mapped_addr: SocketAddr = remote_mapped_addr.into();
+        let listener_nat_type =
+            NatType::try_from(response.listener_nat_type).unwrap_or(NatType::Unknown);
+        let mut mapped = vec![remote_mapped_addr];
+        mapped.extend(
+            response
+                .extra_listener_mapped_addrs
+                .into_iter()
+                .map(SocketAddr::from),
+        );
+        let window = response.port_prediction_window.min(PORT_PREDICTION_MAX_WINDOW);
+        let candidates = punch_candidates(&mapped, listener_nat_type, window);
         tracing::info!(
             dst_peer_id,
             ?remote_mapped_addr,
+            ?listener_nat_type,
+            candidates = candidates.len(),
             "tcp hole punch initiator rpc returned"
         );
 
-        if try_connect_to_remote(
+        if try_connect_to_candidates(
             self.host.clone(),
             self.transport_sink.clone(),
-            remote_mapped_addr,
+            candidates,
+            mapped.len(),
             local_port,
             self.socket_context.clone(),
             TcpHolePunchAdmission::Server,
@@ -730,9 +988,8 @@ where
     }
 
     async fn collect_peers_need_task(&self) -> Vec<PeerId> {
-        let local_nat_type =
-            NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
-        if is_symmetric_tcp_nat(local_nat_type) || local_nat_type == NatType::Unknown {
+        let local_nat_type = tcp_punch_nat_type(&self.stun.get_stun_info());
+        if !can_initiate_tcp_punch(local_nat_type) {
             tracing::trace!(
                 ?local_nat_type,
                 "tcp hole punch task collect skipped (symmetric)"
@@ -1079,6 +1336,258 @@ mod tests {
         assert!(is_symmetric_tcp_nat(NatType::SymmetricEasyDec));
         assert!(!is_symmetric_tcp_nat(NatType::PortRestricted));
         assert!(!is_symmetric_tcp_nat(NatType::Unknown));
+    }
+
+    #[test]
+    fn predicted_ports_follow_the_allocation_direction() {
+        assert_eq!(
+            predicted_ports(50000, NatType::SymmetricEasyInc, 3),
+            vec![50001, 50002, 50003]
+        );
+        assert_eq!(
+            predicted_ports(50000, NatType::SymmetricEasyDec, 3),
+            vec![49999, 49998, 49997]
+        );
+        assert!(predicted_ports(50000, NatType::Symmetric, 3).is_empty());
+        assert!(predicted_ports(50000, NatType::PortRestricted, 3).is_empty());
+        assert!(predicted_ports(50000, NatType::SymmetricEasyInc, 0).is_empty());
+    }
+
+    #[test]
+    fn predicted_ports_stay_inside_the_port_range() {
+        assert_eq!(
+            predicted_ports(65534, NatType::SymmetricEasyInc, 5),
+            vec![65535]
+        );
+        assert_eq!(predicted_ports(2, NatType::SymmetricEasyDec, 5), vec![1]);
+        assert_eq!(
+            predicted_ports(50000, NatType::SymmetricEasyInc, 10_000).len(),
+            PORT_PREDICTION_MAX_WINDOW as usize
+        );
+    }
+
+    #[test]
+    fn punch_candidates_list_exact_mappings_before_predictions() {
+        let first: SocketAddr = "203.0.113.5:50000".parse().unwrap();
+        let second: SocketAddr = "203.0.113.5:51000".parse().unwrap();
+        let candidates = punch_candidates(&[first, second], NatType::SymmetricEasyInc, 2);
+        assert_eq!(
+            candidates,
+            vec![
+                first,
+                second,
+                "203.0.113.5:50001".parse().unwrap(),
+                "203.0.113.5:51001".parse().unwrap(),
+                "203.0.113.5:50002".parse().unwrap(),
+                "203.0.113.5:51002".parse().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn punch_candidates_without_prediction_are_just_the_mappings() {
+        let mapped: SocketAddr = "203.0.113.5:50000".parse().unwrap();
+        assert_eq!(
+            punch_candidates(&[mapped], NatType::FullCone, 24),
+            vec![mapped]
+        );
+        assert_eq!(
+            punch_candidates(&[mapped], NatType::SymmetricEasyInc, 0),
+            vec![mapped]
+        );
+        assert_eq!(
+            punch_candidates(&[mapped, mapped], NatType::Symmetric, 24),
+            vec![mapped]
+        );
+    }
+
+    #[test]
+    fn punch_candidates_are_capped() {
+        let mapped: Vec<SocketAddr> = (0..8)
+            .map(|index| format!("203.0.113.5:{}", 40000 + index * 1000).parse().unwrap())
+            .collect();
+        let candidates = punch_candidates(&mapped, NatType::SymmetricEasyInc, 64);
+        assert_eq!(candidates.len(), PORT_PREDICTION_MAX_CANDIDATES);
+        assert_eq!(&candidates[..mapped.len()], mapped.as_slice());
+    }
+
+    #[test]
+    fn predictable_symmetric_nats_may_initiate_but_plain_ones_may_not() {
+        assert!(can_initiate_tcp_punch(NatType::FullCone));
+        assert!(can_initiate_tcp_punch(NatType::PortRestricted));
+        assert!(can_initiate_tcp_punch(NatType::SymmetricEasyInc));
+        assert!(can_initiate_tcp_punch(NatType::SymmetricEasyDec));
+        assert!(!can_initiate_tcp_punch(NatType::Symmetric));
+        assert!(!can_initiate_tcp_punch(NatType::Unknown));
+    }
+
+    #[test]
+    fn tcp_nat_type_falls_back_to_the_udp_classification_while_unknown() {
+        let info = StunInfo {
+            tcp_nat_type: NatType::Unknown as i32,
+            udp_nat_type: NatType::PortRestricted as i32,
+            ..Default::default()
+        };
+        assert_eq!(tcp_punch_nat_type(&info), NatType::PortRestricted);
+        let info = StunInfo {
+            tcp_nat_type: NatType::FullCone as i32,
+            udp_nat_type: NatType::Symmetric as i32,
+            ..Default::default()
+        };
+        assert_eq!(tcp_punch_nat_type(&info), NatType::FullCone);
+    }
+
+    struct DialSocket(tokio::io::DuplexStream);
+
+    impl tokio::io::AsyncRead for DialSocket {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for DialSocket {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl crate::socket::tcp::VirtualTcpSocket for DialSocket {
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok("0.0.0.0:1".parse().unwrap())
+        }
+
+        fn peer_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok("0.0.0.0:2".parse().unwrap())
+        }
+    }
+
+    /// Only the one port the "NAT" actually opened accepts a connection.
+    struct OpenPortHost {
+        open: SocketAddr,
+        dialed: Mutex<Vec<SocketAddr>>,
+    }
+
+    #[async_trait]
+    impl VirtualTcpSocketFactory for OpenPortHost {
+        type Socket = DialSocket;
+
+        async fn connect_tcp(&self, options: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
+            self.dialed.lock().unwrap().push(options.remote_addr);
+            if options.remote_addr == self.open {
+                Ok(DialSocket(tokio::io::duplex(64).0))
+            } else {
+                anyhow::bail!("connection refused")
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        connected: Mutex<Vec<url::Url>>,
+    }
+
+    #[async_trait]
+    impl TcpHolePunchTransportSink for RecordingSink {
+        type ConnectedSocket = DialSocket;
+        type AcceptedSocket = ();
+
+        async fn add_connected_transport(
+            &self,
+            _socket: DialSocket,
+            requested_url: url::Url,
+            _admission: TcpHolePunchAdmission,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            self.connected.lock().unwrap().push(requested_url);
+            Ok(())
+        }
+
+        async fn add_accepted_transport(
+            &self,
+            _socket: (),
+            _local_url: url::Url,
+        ) -> Result<(), TcpHolePunchTransportError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn dialing_predicted_candidates_finds_the_port_the_nat_opened() {
+        let mapped: SocketAddr = "203.0.113.5:50000".parse().unwrap();
+        let open: SocketAddr = "203.0.113.5:50007".parse().unwrap();
+        let host = Arc::new(OpenPortHost {
+            open,
+            dialed: Mutex::new(Vec::new()),
+        });
+        let sink = Arc::new(RecordingSink::default());
+        let candidates = punch_candidates(&[mapped], NatType::SymmetricEasyInc, 24);
+
+        try_connect_to_candidates(
+            host.clone(),
+            sink.clone(),
+            candidates,
+            1,
+            40000,
+            SocketContext::default(),
+            TcpHolePunchAdmission::Server,
+            1,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            sink.connected.lock().unwrap().as_slice(),
+            [url::Url::parse(&format!("tcp://{open}")).unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn dialing_fails_when_no_predicted_port_is_open() {
+        let mapped: SocketAddr = "203.0.113.5:50000".parse().unwrap();
+        let host = Arc::new(OpenPortHost {
+            open: "203.0.113.5:60000".parse().unwrap(),
+            dialed: Mutex::new(Vec::new()),
+        });
+        let sink = Arc::new(RecordingSink::default());
+        let candidates = punch_candidates(&[mapped], NatType::SymmetricEasyDec, 8);
+
+        assert!(
+            try_connect_to_candidates(
+                host.clone(),
+                sink.clone(),
+                candidates,
+                1,
+                40000,
+                SocketContext::default(),
+                TcpHolePunchAdmission::Server,
+                1,
+            )
+            .await
+            .is_err()
+        );
+        assert!(sink.connected.lock().unwrap().is_empty());
+        assert!(host.dialed.lock().unwrap().len() >= 9);
     }
 
     #[test]

@@ -322,10 +322,46 @@ pub(crate) async fn connect_tcp(
     let bind_options = options.bind;
 
     let socket = create_tcp_socket(remote_addr, &bind_options).await?;
+    if purpose == TcpSocketPurpose::HolePunch {
+        limit_syn_retransmits(&socket, HOLE_PUNCH_SYN_RETRIES);
+    }
     let stream = socket.connect(remote_addr).await?;
     prepare_connected_tcp_socket(&stream, purpose)?;
     Ok(RuntimeTcpSocket::new(stream))
 }
+
+/// A punched SYN that the peer's NAT has not opened yet is silently dropped;
+/// without a cap the kernel keeps retransmitting for about two minutes, far
+/// beyond the punch window, and ties up the source port that predicted
+/// candidates share.
+const HOLE_PUNCH_SYN_RETRIES: u32 = 2;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn limit_syn_retransmits(socket: &TcpSocket, retries: u32) {
+    use std::os::fd::AsRawFd;
+
+    let value = retries as libc::c_int;
+    // SAFETY: the descriptor is a live socket owned by `socket` and the option
+    // value points at a properly sized, initialized c_int for the call.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_SYNCNT,
+            std::ptr::from_ref(&value).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        tracing::debug!(
+            error = ?io::Error::last_os_error(),
+            "TCP_SYNCNT is not available for this hole punch socket"
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn limit_syn_retransmits(_socket: &TcpSocket, _retries: u32) {}
 
 fn prepare_connected_tcp_socket(stream: &TcpStream, purpose: TcpSocketPurpose) -> io::Result<()> {
     match purpose {

@@ -178,6 +178,26 @@ it the scheme is reported as unsupported. Tunnel metadata never contains the
 UUID. It interoperates with Xray in both directions (manual `xray_interop`
 test).
 
+## TCP port prediction (experimental)
+
+TCP hole punching can reach peers behind a symmetric NAT whose allocation is a
+small monotonic step. The TCP STUN probe adds one extra bind from a fresh
+source port when the first pass looks symmetric, and classifies the result as
+`SymmetricEasyInc` / `SymmetricEasyDec` exactly like the UDP probe. Plain
+`Symmetric` stays ineligible as an initiator.
+
+`TcpHolePunchRequest` / `TcpHolePunchResponse` carry the NAT type, a
+`port_prediction_window` and (response only) extra mapped addresses in high
+field numbers, so peers without the extension just ignore them and fall back to
+the single mapped-address exchange. The side that dials a predictable peer
+probes `mapped_port +/- 1..window` concurrently from one local port (bounded
+concurrency, one quick attempt per predicted port); a predictable listener
+additionally dials from up to two more local ports and publishes their
+mappings. The Linux/Android hole-punch socket caps SYN retransmits with
+`TCP_SYNCNT`. While the TCP probe has no result yet the UDP NAT type is used as
+an approximation. Success still depends on the NAT and the peer; it is not a
+guarantee.
+
 ## Web configuration consumers
 
 Central network management and an external Console are alternative consumers

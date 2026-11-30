@@ -280,9 +280,27 @@ service UdpHolePunchRpc {
       returns (SendPunchPacketBothEasySymResponse);
 }
 
-message TcpHolePunchRequest { common.SocketAddr connector_mapped_addr = 1; }
+message TcpHolePunchRequest {
+  common.SocketAddr connector_mapped_addr = 1;
 
-message TcpHolePunchResponse { common.SocketAddr listener_mapped_addr = 1; }
+  // Port prediction extension. Fields use high numbers so peers that do not
+  // know them simply ignore them.
+  common.NatType connector_nat_type = 50001;
+  // How many ports around a mapped port the connector is willing to have
+  // probed; 0 means the connector does not speak the extension.
+  uint32 port_prediction_window = 50002;
+}
+
+message TcpHolePunchResponse {
+  common.SocketAddr listener_mapped_addr = 1;
+
+  common.NatType listener_nat_type = 50001;
+  // Echoes the window the listener will use; 0 means no extension support.
+  uint32 port_prediction_window = 50002;
+  // Mappings of additional local ports the listener dials from when it sits
+  // behind a predictable symmetric NAT.
+  repeated common.SocketAddr extra_listener_mapped_addrs = 50003;
+}
 
 service TcpHolePunchRpc {
   rpc ExchangeMappedAddr(TcpHolePunchRequest) returns (TcpHolePunchResponse);

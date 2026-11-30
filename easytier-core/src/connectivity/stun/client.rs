@@ -476,26 +476,34 @@ impl StunNatTypeDetectResult {
                 || self.max_port() - self.min_port() > 15
             {
                 NatType::Symmetric
-            } else if let Some(extra_bind_mapped) = self
-                .extra_bind_test
-                .as_ref()
-                .and_then(|extra| extra.mapped_socket_addr)
-            {
-                let extra_port = extra_bind_mapped.port();
-                let max_port_diff = extra_port.saturating_sub(self.max_port());
-                let min_port_diff = self.min_port().saturating_sub(extra_port);
-                if max_port_diff != 0 && max_port_diff < 100 {
-                    NatType::SymmetricEasyInc
-                } else if min_port_diff != 0 && min_port_diff < 100 {
-                    NatType::SymmetricEasyDec
-                } else {
-                    NatType::Symmetric
-                }
             } else {
-                NatType::Symmetric
+                self.classify_symmetric()
             }
         } else {
             NatType::Unknown
+        }
+    }
+
+    /// A symmetric NAT whose allocation is a small monotonic step can have
+    /// its next mapping guessed: a fresh source port lands just above (or
+    /// below) every mapping already observed.
+    fn classify_symmetric(&self) -> NatType {
+        let Some(extra_bind_mapped) = self
+            .extra_bind_test
+            .as_ref()
+            .and_then(|extra| extra.mapped_socket_addr)
+        else {
+            return NatType::Symmetric;
+        };
+        let extra_port = extra_bind_mapped.port();
+        let max_port_diff = extra_port.saturating_sub(self.max_port());
+        let min_port_diff = self.min_port().saturating_sub(extra_port);
+        if max_port_diff != 0 && max_port_diff < 100 {
+            NatType::SymmetricEasyInc
+        } else if min_port_diff != 0 && min_port_diff < 100 {
+            NatType::SymmetricEasyDec
+        } else {
+            NatType::Symmetric
         }
     }
 
@@ -512,8 +520,13 @@ impl StunNatTypeDetectResult {
             } else {
                 NatType::FullCone
             }
-        } else {
+        } else if self.public_ips().len() != 1
+            || self.usable_stun_resp_count() <= 1
+            || self.max_port() - self.min_port() > 15
+        {
             NatType::Symmetric
+        } else {
+            self.classify_symmetric()
         }
     }
 
@@ -897,6 +910,22 @@ where
         }
     }
 
+    /// One more probe from a fresh source port, used to tell whether a
+    /// symmetric NAT allocates ports predictably.
+    pub(super) async fn get_extra_bind_result(
+        &self,
+        stun_server: SocketAddr,
+    ) -> anyhow::Result<BindRequestResponse> {
+        TcpStunClient::new(
+            self.runtime.clone(),
+            self.socket_context.clone(),
+            stun_server,
+            0,
+        )
+        .bind_request()
+        .await
+    }
+
     #[tracing::instrument(skip(self))]
     pub async fn detect_nat_type(
         &self,
@@ -1007,6 +1036,80 @@ mod tests {
         assert_eq!(
             resolver.next().await,
             Some("127.0.0.1:3478".parse().unwrap())
+        );
+    }
+
+    fn tcp_response(server: &str, mapped: u16) -> BindRequestResponse {
+        BindRequestResponse {
+            local_addr: "192.168.1.10:40000".parse().unwrap(),
+            stun_server_addr: server.parse().unwrap(),
+            recv_from_addr: server.parse().unwrap(),
+            mapped_socket_addr: Some(SocketAddr::new("203.0.113.5".parse().unwrap(), mapped)),
+            changed_socket_addr: None,
+            change_ip: false,
+            change_port: false,
+            real_ip_changed: false,
+            real_port_changed: false,
+            latency_us: 1000,
+        }
+    }
+
+    fn tcp_result(
+        mapped_ports: &[u16],
+        extra: Option<u16>,
+    ) -> StunNatTypeDetectResult {
+        let responses = mapped_ports
+            .iter()
+            .enumerate()
+            .map(|(index, port)| tcp_response(&format!("198.51.100.{}:3478", index + 1), *port))
+            .collect();
+        let mut result = StunNatTypeDetectResult::new(
+            StunTransport::Tcp,
+            "192.168.1.10:40000".parse().unwrap(),
+            responses,
+        );
+        result.extra_bind_test = extra.map(|port| tcp_response("198.51.100.1:3478", port));
+        result
+    }
+
+    #[test]
+    fn tcp_cone_nat_keeps_its_classification() {
+        assert_eq!(
+            tcp_result(&[50000, 50000], None).nat_type(),
+            NatType::FullCone
+        );
+    }
+
+    #[test]
+    fn tcp_symmetric_nat_is_plain_until_the_extra_probe_runs() {
+        assert_eq!(
+            tcp_result(&[50000, 50001], None).nat_type(),
+            NatType::Symmetric
+        );
+    }
+
+    #[test]
+    fn tcp_symmetric_nat_with_incrementing_ports_is_predictable() {
+        assert_eq!(
+            tcp_result(&[50000, 50001], Some(50002)).nat_type(),
+            NatType::SymmetricEasyInc
+        );
+        assert_eq!(
+            tcp_result(&[50010, 50009], Some(50008)).nat_type(),
+            NatType::SymmetricEasyDec
+        );
+    }
+
+    #[test]
+    fn tcp_symmetric_nat_with_random_ports_stays_plain() {
+        assert_eq!(
+            tcp_result(&[50000, 50001], Some(61234)).nat_type(),
+            NatType::Symmetric
+        );
+        // Mappings spread too widely to be a simple counter.
+        assert_eq!(
+            tcp_result(&[50000, 50100], Some(50101)).nat_type(),
+            NatType::Symmetric
         );
     }
 
