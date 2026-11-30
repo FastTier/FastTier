@@ -18,13 +18,15 @@ use tokio::{sync::Semaphore, task::JoinSet};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
-    config::{P2pPolicyFlags, PeerId},
+    config::{P2pDisguiseMode, P2pPolicyFlags, PeerId},
     connectivity::{
         hole_punch::{
             HolePunchRpcRegistry, HolePunchTunnelSink,
             policy::{BackOff, should_background_p2p_with_peer, should_try_p2p_with_peer},
         },
-        protocol::{ClientProtocolUpgrader, ServerProtocolUpgrade, ServerProtocolUpgrader},
+        protocol::{
+            ClientProtocolUpgrader, PUNCH_ROLE_PARAM, ServerProtocolUpgrade, ServerProtocolUpgrader,
+        },
         stun::StunInfoProvider,
         transport::ConnectedTransport,
     },
@@ -113,6 +115,11 @@ pub trait TcpHolePunchTransportSink: Send + Sync + 'static {
         socket: Self::AcceptedSocket,
         local_url: url::Url,
     ) -> Result<(), TcpHolePunchTransportError>;
+
+    /// Whether punched connections can be wrapped in `scheme` on both roles.
+    fn supports_scheme(&self, _scheme: &str) -> bool {
+        false
+    }
 }
 
 pub struct ProtocolTcpHolePunchTransportSink<ConnectedSocket, AcceptedSocket, T> {
@@ -151,9 +158,17 @@ where
     async fn add_connected_transport(
         &self,
         socket: ConnectedSocket,
-        requested_url: url::Url,
+        mut requested_url: url::Url,
         admission: TcpHolePunchAdmission,
     ) -> Result<(), TcpHolePunchTransportError> {
+        // Simultaneous open leaves both ends with a "connected" socket, so a
+        // wrapped transport takes its roles from the admission instead: the
+        // server-admitted end acts as the TLS/WebSocket server.
+        if admission == TcpHolePunchAdmission::Server && requested_url.scheme() != "tcp" {
+            requested_url
+                .query_pairs_mut()
+                .append_pair(PUNCH_ROLE_PARAM, "server");
+        }
         let tunnel = self
             .client_protocol
             .upgrade_client(ConnectedTransport::Tcp(socket), requested_url)
@@ -193,6 +208,10 @@ where
             .add_server_tunnel(tunnel, PeerConnectionOrigin::TcpHolePunch)
             .await
             .map_err(TcpHolePunchTransportError::Admission)
+    }
+
+    fn supports_scheme(&self, scheme: &str) -> bool {
+        self.client_protocol.supports_scheme(scheme) && self.server_protocol.supports_scheme(scheme)
     }
 }
 
@@ -252,6 +271,7 @@ pub async fn try_connect_to_remote<H, AcceptedSocket>(
     context: SocketContext,
     admission: TcpHolePunchAdmission,
     max_attempts: u32,
+    scheme: &str,
 ) -> anyhow::Result<()>
 where
     H: VirtualTcpSocketFactory,
@@ -266,6 +286,7 @@ where
         admission,
         max_attempts,
         Duration::from_secs(3),
+        scheme,
     )
     .await
 }
@@ -285,6 +306,7 @@ async fn try_connect_to_remote_with_timeout<H, AcceptedSocket>(
     admission: TcpHolePunchAdmission,
     max_attempts: u32,
     connect_timeout: Duration,
+    scheme: &str,
 ) -> anyhow::Result<()>
 where
     H: VirtualTcpSocketFactory,
@@ -302,7 +324,7 @@ where
     } else {
         IpVersion::V4
     });
-    let requested_url: url::Url = format!("tcp://{remote_mapped_addr}").parse().unwrap();
+    let requested_url: url::Url = format!("{scheme}://{remote_mapped_addr}").parse().unwrap();
 
     let start = crate::foundation::time::Instant::now();
     let mut attempts = 0_u32;
@@ -443,6 +465,7 @@ pub async fn try_connect_to_candidates<H, AcceptedSocket>(
     context: SocketContext,
     admission: TcpHolePunchAdmission,
     max_attempts: u32,
+    scheme: &str,
 ) -> anyhow::Result<()>
 where
     H: VirtualTcpSocketFactory,
@@ -460,6 +483,7 @@ where
             context,
             admission,
             max_attempts,
+            scheme,
         )
         .await;
     }
@@ -478,6 +502,7 @@ where
         let context = context.clone();
         let permits = permits.clone();
         let is_exact = index < exact;
+        let scheme = scheme.to_owned();
         set.spawn(async move {
             let _permit = permits.acquire_owned().await?;
             try_connect_to_remote_with_timeout(
@@ -493,6 +518,7 @@ where
                 } else {
                     PORT_PREDICTION_CONNECT_TIMEOUT
                 },
+                &scheme,
             )
             .await
         });
@@ -517,6 +543,7 @@ pub async fn accept_connections<L, ConnectedSocket>(
         dyn TcpHolePunchTransportSink<ConnectedSocket = ConnectedSocket, AcceptedSocket = L::Socket>,
     >,
     dst_peer_id: PeerId,
+    scheme: &str,
 ) -> anyhow::Result<()>
 where
     L: VirtualTcpListener,
@@ -525,7 +552,7 @@ where
     loop {
         match listener.accept().await {
             Ok((socket, _)) => {
-                let local_url = format!("tcp://0.0.0.0:{}", listener.local_addr()?.port())
+                let local_url = format!("{scheme}://0.0.0.0:{}", listener.local_addr()?.port())
                     .parse()
                     .unwrap();
                 if let Err(error) = transport_sink
@@ -546,6 +573,43 @@ where
             }
         }
     }
+}
+
+/// The wrapped transport a TCP hole punch can negotiate besides plain tcp.
+pub const PUNCH_DISGUISE_SCHEME: &str = "wss";
+
+/// The transport the connector asks for. Empty is plain tcp.
+pub(crate) fn proposed_punch_scheme(mode: P2pDisguiseMode, supported: bool) -> &'static str {
+    if supported && mode.proposes() {
+        PUNCH_DISGUISE_SCHEME
+    } else {
+        ""
+    }
+}
+
+/// The listener's answer to a proposal; `None` refuses the punch.
+pub(crate) fn accepted_punch_scheme(
+    mode: P2pDisguiseMode,
+    proposal: &str,
+    supported: bool,
+) -> Option<&'static str> {
+    if proposal == PUNCH_DISGUISE_SCHEME && supported && mode.allows_disguised() {
+        return Some(PUNCH_DISGUISE_SCHEME);
+    }
+    mode.allows_plain().then_some("")
+}
+
+/// The scheme the connector ends up with once the listener answered.
+pub(crate) fn final_punch_scheme(mode: P2pDisguiseMode, answer: &str) -> Option<&'static str> {
+    if answer == PUNCH_DISGUISE_SCHEME {
+        return Some(PUNCH_DISGUISE_SCHEME);
+    }
+    mode.allows_plain().then_some("")
+}
+
+/// `tcp` or the negotiated wrapped scheme, as used in URLs.
+fn punch_url_scheme(negotiated: &str) -> &str {
+    if negotiated.is_empty() { "tcp" } else { negotiated }
 }
 
 const BLACKLIST_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -648,6 +712,7 @@ where
     stun: Arc<dyn StunInfoProvider>,
     socket_context: SocketContext,
     transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
+    disguise: P2pDisguiseMode,
     tasks: Arc<Mutex<JoinSet<()>>>,
     reaper: Mutex<Option<AbortOnDropHandle<()>>>,
     stopping: AtomicBool,
@@ -662,12 +727,14 @@ where
         stun: Arc<dyn StunInfoProvider>,
         socket_context: SocketContext,
         transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
+        disguise: P2pDisguiseMode,
     ) -> Arc<Self> {
         Arc::new(Self {
             host,
             stun,
             socket_context,
             transport_sink,
+            disguise,
             tasks: Arc::new(Mutex::new(JoinSet::new())),
             reaper: Mutex::new(None),
             stopping: AtomicBool::new(true),
@@ -740,6 +807,15 @@ where
             return Err(anyhow::anyhow!("connector_mapped_addr is malformed").into());
         }
 
+        let scheme = accepted_punch_scheme(
+            self.disguise,
+            &input.transport_scheme,
+            self.transport_sink.supports_scheme(PUNCH_DISGUISE_SCHEME),
+        )
+        .ok_or_else(|| {
+            anyhow::anyhow!("tcp hole punch refused: transport policy does not match the connector")
+        })?;
+
         // Peers that predate the extension leave both fields at zero.
         let window = input
             .port_prediction_window
@@ -804,6 +880,7 @@ where
             let transport_sink = transport_sink.clone();
             let socket_context = socket_context.clone();
             let candidates = remote_candidates.clone();
+            let scheme = punch_url_scheme(scheme);
             tasks.spawn(async move {
                 let _ = try_connect_to_candidates(
                     host,
@@ -814,6 +891,7 @@ where
                     socket_context,
                     TcpHolePunchAdmission::Client,
                     5,
+                    scheme,
                 )
                 .await;
             });
@@ -824,6 +902,7 @@ where
             listener_nat_type: local_nat_type as i32,
             port_prediction_window: window,
             extra_listener_mapped_addrs: response_extra,
+            transport_scheme: scheme.to_owned(),
         })
     }
 }
@@ -891,6 +970,15 @@ where
             "tcp hole punch initiator got mapped addr, start rpc exchange"
         );
 
+        let disguise = self.peer_source.p2p_policy_flags().disguise;
+        let proposal = proposed_punch_scheme(
+            disguise,
+            self.transport_sink.supports_scheme(PUNCH_DISGUISE_SCHEME),
+        );
+        if disguise == P2pDisguiseMode::Only && proposal.is_empty() {
+            self.blacklist.insert(dst_peer_id);
+            anyhow::bail!("p2p_disguise_mode is only but wss is not available");
+        }
         let rpc_stub = self.peer_source.rpc_stub(dst_peer_id);
         let response = rpc_stub
             .exchange_mapped_addr(
@@ -902,10 +990,16 @@ where
                     connector_mapped_addr: Some(local_mapped_addr.into()),
                     connector_nat_type: local_nat_type as i32,
                     port_prediction_window: PORT_PREDICTION_WINDOW,
+                    transport_scheme: proposal.to_owned(),
                 },
             )
             .await;
         let response = handle_rpc_result(response, dst_peer_id, &self.blacklist)?;
+        let Some(scheme) = final_punch_scheme(disguise, &response.transport_scheme) else {
+            self.blacklist.insert(dst_peer_id);
+            anyhow::bail!("tcp hole punch peer does not offer a disguised transport");
+        };
+        let scheme = punch_url_scheme(scheme);
         let remote_mapped_addr = response
             .listener_mapped_addr
             .ok_or_else(|| anyhow::anyhow!("listener_mapped_addr is required"))?;
@@ -938,6 +1032,7 @@ where
             self.socket_context.clone(),
             TcpHolePunchAdmission::Server,
             1,
+            scheme,
         )
         .await
         .is_ok()
@@ -976,7 +1071,7 @@ where
 
         crate::foundation::time::timeout(
             Duration::from_secs(10),
-            accept_connections(listener, self.transport_sink.clone(), dst_peer_id),
+            accept_connections(listener, self.transport_sink.clone(), dst_peer_id, scheme),
         )
         .await??;
 
@@ -1135,7 +1230,13 @@ where
             blacklist: TcpHolePunchBlacklist::new(),
         });
         Self {
-            server: TcpHolePunchServer::new(host, stun, socket_context, transport_sink),
+            server: TcpHolePunchServer::new(
+                host,
+                stun,
+                socket_context,
+                transport_sink,
+                peer_source.p2p_policy_flags().disguise,
+            ),
             client: PeerTaskManager::new_with_external_signal(
                 TcpHolePunchPeerTaskLauncher(data),
                 Some(peer_source.p2p_demand_notify()),
@@ -1318,6 +1419,46 @@ mod tests {
             .await,
             Err(TcpHolePunchTransportError::Admission(_))
         ));
+    }
+
+    #[test]
+    fn punch_transport_negotiation_follows_the_policy_matrix() {
+        use P2pDisguiseMode::{Disabled, Off, Only, Prefer};
+
+        // What the connector asks for.
+        assert_eq!(proposed_punch_scheme(Prefer, true), "wss");
+        assert_eq!(proposed_punch_scheme(Only, true), "wss");
+        assert_eq!(proposed_punch_scheme(Off, true), "");
+        assert_eq!(proposed_punch_scheme(Disabled, true), "");
+        assert_eq!(proposed_punch_scheme(Prefer, false), "");
+
+        // What the listener answers; None refuses the punch.
+        for (mode, proposal, supported, expected) in [
+            (Prefer, "wss", true, Some("wss")),
+            (Off, "wss", true, Some("wss")),
+            (Only, "wss", true, Some("wss")),
+            (Disabled, "wss", true, Some("")),
+            (Prefer, "wss", false, Some("")),
+            (Prefer, "", true, Some("")),
+            (Off, "", true, Some("")),
+            (Only, "", true, None),
+            (Only, "wss", false, None),
+            (Only, "bogus", true, None),
+            (Disabled, "", true, Some("")),
+        ] {
+            assert_eq!(
+                accepted_punch_scheme(mode, proposal, supported),
+                expected,
+                "{mode:?} {proposal:?} {supported}"
+            );
+        }
+
+        // What the connector does with the answer: an old peer answers "".
+        assert_eq!(final_punch_scheme(Prefer, "wss"), Some("wss"));
+        assert_eq!(final_punch_scheme(Prefer, ""), Some(""));
+        assert_eq!(final_punch_scheme(Only, ""), None);
+        assert_eq!(punch_url_scheme(""), "tcp");
+        assert_eq!(punch_url_scheme("wss"), "wss");
     }
 
     #[test]
@@ -1552,6 +1693,7 @@ mod tests {
             SocketContext::default(),
             TcpHolePunchAdmission::Server,
             1,
+            "tcp",
         )
         .await
         .unwrap();
@@ -1582,6 +1724,7 @@ mod tests {
                 SocketContext::default(),
                 TcpHolePunchAdmission::Server,
                 1,
+                "tcp",
             )
             .await
             .is_err()

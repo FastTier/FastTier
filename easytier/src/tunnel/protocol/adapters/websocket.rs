@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use easytier_core::{
     connectivity::{
         protocol::{
-            ClientProtocolUpgrader, ServerProtocolAdmission, ServerProtocolUpgrade,
-            ServerProtocolUpgrader,
+            ClientProtocolUpgrader, PUNCH_ROLE_PARAM, ServerProtocolAdmission,
+            ServerProtocolUpgrade, ServerProtocolUpgrader,
         },
         transport::ConnectedTransport,
     },
@@ -65,6 +65,24 @@ impl ClientProtocolUpgrader<RuntimeTcpSocket> for WebSocketAdapter {
         let ConnectedTransport::Tcp(socket) = connected else {
             anyhow::bail!("WebSocket protocol requires a TCP transport");
         };
+        // A punched connection has no natural client: the end admitted as
+        // the server of the pair answers the handshake instead.
+        if requested_url
+            .query_pairs()
+            .any(|(key, value)| key == PUNCH_ROLE_PARAM && value == "server")
+        {
+            let mut local_url = requested_url;
+            local_url.set_query(None);
+            return match tokio::time::timeout(
+                SERVER_HANDSHAKE_TIMEOUT,
+                upgrade_accepted(socket, local_url),
+            )
+            .await
+            {
+                Ok(tunnel) => Ok(tunnel?),
+                Err(elapsed) => Err(elapsed.into()),
+            };
+        }
         Ok(upgrade_connected_with(socket, requested_url, &self.disguise).await?)
     }
 }

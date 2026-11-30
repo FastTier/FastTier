@@ -14,7 +14,7 @@ use tokio::task::JoinSet;
 use url::{Host, Url};
 
 use crate::{
-    config::PeerId,
+    config::{P2pDisguiseMode, PeerId},
     connectivity::hole_punch::policy::{should_background_p2p_with_peer, should_try_p2p_with_peer},
     connectivity::stun::{StunInfoProvider, StunSocketMapper},
     connectivity::{
@@ -120,9 +120,47 @@ impl DirectTransport {
     }
 }
 
+/// Schemes that look like ordinary web traffic.
+fn is_disguised_scheme(scheme: &str) -> bool {
+    matches!(scheme, "ws" | "wss" | "http3")
+}
+
+fn disguise_allows_listener(mode: P2pDisguiseMode, scheme: &str) -> bool {
+    if is_disguised_scheme(scheme) {
+        mode.allows_disguised()
+    } else {
+        mode.allows_plain()
+    }
+}
+
+/// Higher ranks are tried first. A preferred disguise outranks the plain
+/// transports; `default_protocol` decides between the two disguised families
+/// (`udp` favours HTTP/3, anything else favours WebSocket) and among the
+/// plain ones.
+fn listener_rank(mode: P2pDisguiseMode, default_protocol: &str, scheme: &str) -> u8 {
+    let udp_first = default_protocol == "udp";
+    let disguised_rank = match (scheme, udp_first) {
+        ("http3", true) | ("wss", false) => 6,
+        ("wss", true) | ("http3", false) => 5,
+        ("ws", _) => 4,
+        _ => 0,
+    };
+    if matches!(mode, P2pDisguiseMode::Prefer | P2pDisguiseMode::Only) && disguised_rank > 0 {
+        return disguised_rank + 4;
+    }
+    if scheme == default_protocol {
+        3
+    } else if scheme == "udp" {
+        2
+    } else {
+        1
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectConnectorOptions {
     pub default_protocol: String,
+    pub disguise: P2pDisguiseMode,
     pub enable_ipv6: bool,
     pub allow_public_server: bool,
     pub bind_device: bool,
@@ -137,6 +175,7 @@ impl Default for DirectConnectorOptions {
     fn default() -> Self {
         Self {
             default_protocol: "tcp".to_owned(),
+            disguise: P2pDisguiseMode::default(),
             enable_ipv6: true,
             allow_public_server: false,
             bind_device: false,
@@ -440,14 +479,19 @@ where
             anyhow::bail!("peer {dst_peer_id} has no valid listener");
         }
 
+        available_listeners.retain(|listener| {
+            disguise_allows_listener(self.options.disguise, listener.scheme())
+        });
+        if available_listeners.is_empty() {
+            anyhow::bail!("peer {dst_peer_id} has no listener allowed by p2p_disguise_mode");
+        }
+
         available_listeners.sort_by_key(|listener| {
-            if listener.scheme() == self.options.default_protocol {
-                3
-            } else if listener.scheme() == "udp" {
-                2
-            } else {
-                1
-            }
+            listener_rank(
+                self.options.disguise,
+                &self.options.default_protocol,
+                listener.scheme(),
+            )
         });
 
         let interface_ipv4s: HashSet<Ipv4Addr> = ip_list
@@ -1287,6 +1331,28 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn disguise_mode_filters_and_orders_direct_listeners() {
+        use super::{P2pDisguiseMode::*, disguise_allows_listener, listener_rank};
+
+        let order = |mode, default_protocol: &str| {
+            let mut schemes = vec!["tcp", "udp", "ws", "wss", "http3", "quic"];
+            schemes.retain(|scheme| disguise_allows_listener(mode, scheme));
+            // Highest rank is tried first.
+            schemes.sort_by_key(|scheme| std::cmp::Reverse(listener_rank(mode, default_protocol, scheme)));
+            schemes
+        };
+
+        assert_eq!(order(Off, "tcp")[0], "tcp");
+        assert_eq!(order(Off, "udp")[0], "udp");
+        assert_eq!(order(Prefer, "udp")[..3], ["http3", "wss", "ws"]);
+        assert_eq!(order(Prefer, "tcp")[..3], ["wss", "http3", "ws"]);
+        assert_eq!(order(Disabled, "tcp"), ["tcp", "udp", "quic"]);
+        assert_eq!(order(Only, "udp").len(), 3);
+        assert!(order(Only, "udp").iter().all(|scheme| ["ws", "wss", "http3"].contains(scheme)));
+        assert_eq!(order(Only, "tcp")[0], "wss");
+    }
+
     mod scheduling;
 
     use std::sync::atomic::Ordering;

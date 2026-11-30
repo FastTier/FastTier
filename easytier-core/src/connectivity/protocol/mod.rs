@@ -20,6 +20,10 @@ pub(crate) enum ProtocolTransport {
     Udp(UdpSessionMode),
 }
 
+/// Query parameter on a requested URL marking which end of a wrapped punched
+/// connection acts as the TLS/WebSocket server (`punch_role=server`).
+pub const PUNCH_ROLE_PARAM: &str = "punch_role";
+
 pub(crate) const fn protocol_transport(scheme: &str) -> Option<ProtocolTransport> {
     match scheme.as_bytes() {
         b"tcp" | b"ws" | b"wss" | b"vless" | b"vmess" => Some(ProtocolTransport::Tcp),

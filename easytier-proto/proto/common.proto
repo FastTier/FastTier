@@ -105,6 +105,10 @@ message Flags {
   // Traffic style of the ws/wss upgrade request: "speedtest" or "video".
   // Empty keeps the plain upgrade request.
   string traffic_disguise = 50002 [(easytier.flag) = { default: "" }];
+  // How automatic peer-to-peer connections use disguised transports (wss
+  // after a TCP hole punch, ws/wss/http3 for direct connections): "prefer",
+  // "off" (do not ask, but accept a peer asking), "disabled" or "only".
+  string p2p_disguise_mode = 50003 [(easytier.flag) = { default: "off" }];
 }
 
 

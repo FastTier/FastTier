@@ -1498,8 +1498,13 @@ impl PeerManagerCore {
 
     pub fn p2p_policy_flags(&self) -> P2pPolicyFlags {
         let flags = self.context.flags();
+        let disguise = crate::config::P2pDisguiseMode::from_flag(&flags.p2p_disguise_mode);
         P2pPolicyFlags {
-            disable_udp_hole_punching: flags.disable_udp_hole_punching,
+            disguise,
+            // UDP punches carry the plain protocol only, so a disguise-only
+            // policy cannot use them.
+            disable_udp_hole_punching: flags.disable_udp_hole_punching
+                || disguise == crate::config::P2pDisguiseMode::Only,
             disable_sym_hole_punching: flags.disable_sym_hole_punching,
             disable_upnp: flags.disable_upnp,
             lazy_p2p: flags.lazy_p2p,

@@ -289,6 +289,9 @@ message TcpHolePunchRequest {
   // How many ports around a mapped port the connector is willing to have
   // probed; 0 means the connector does not speak the extension.
   uint32 port_prediction_window = 50002;
+  // Transport the connector wants for the punched connection: empty is the
+  // plain tcp stream, "wss" wraps it in TLS + WebSocket.
+  string transport_scheme = 50004;
 }
 
 message TcpHolePunchResponse {
@@ -300,6 +303,9 @@ message TcpHolePunchResponse {
   // Mappings of additional local ports the listener dials from when it sits
   // behind a predictable symmetric NAT.
   repeated common.SocketAddr extra_listener_mapped_addrs = 50003;
+  // The transport the listener accepted; empty means plain tcp, whatever was
+  // asked for.
+  string transport_scheme = 50004;
 }
 
 service TcpHolePunchRpc {

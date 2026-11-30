@@ -234,6 +234,20 @@ and the `sni=`, `host=`, `path=`, `ua=`, `lang=` URL parameters apply exactly as
 for WebSocket. Requests other than the tunnel POST get a plain 404. The
 certificate is self-signed and not verified, like `wss://`.
 
+## P2P disguise
+
+The `p2p_disguise_mode` flag (protobuf 50003, default `off`) lets two nodes
+upgrade a TCP hole punch to a disguised transport. `prefer` asks the peer for
+`wss`, `off` does not ask but accepts a peer that asks, `disabled` never uses a
+disguised transport and `only` accepts nothing else and turns UDP hole punching
+off. The proposal rides on `TcpHolePunchRequest.transport_scheme` and the answer
+on `TcpHolePunchResponse.transport_scheme` (both 50004); an old peer ignores the
+field and answers with the plain scheme, so the punch falls back to raw TCP. The
+accepted side serves the punched socket as a TLS/WebSocket server (URL
+parameter `punch_role=server`) while the initiator connects as a client. Direct
+connection ranking prefers `http3` when `default_protocol` is `udp` and `wss`
+otherwise.
+
 ## Web configuration consumers
 
 Central network management and an external Console are alternative consumers

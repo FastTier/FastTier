@@ -310,8 +310,62 @@ impl Default for PeerPolicyConfig {
     }
 }
 
+/// How automatic peer-to-peer connections use disguised transports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum P2pDisguiseMode {
+    /// Ask for a disguised transport and fall back to the plain one.
+    Prefer,
+    /// Never ask, but accept a peer that asks.
+    #[default]
+    Off,
+    /// Plain transports only.
+    Disabled,
+    /// Disguised transports only; there is no fallback.
+    Only,
+}
+
+impl std::str::FromStr for P2pDisguiseMode {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "prefer" => Ok(Self::Prefer),
+            "" | "off" => Ok(Self::Off),
+            "disabled" => Ok(Self::Disabled),
+            "only" => Ok(Self::Only),
+            other => anyhow::bail!(
+                "unknown p2p_disguise_mode {other:?}, expected prefer, off, disabled or only"
+            ),
+        }
+    }
+}
+
+impl P2pDisguiseMode {
+    /// Lenient parse for configuration that was already validated at the
+    /// edges: unknown values behave like the default.
+    pub fn from_flag(value: &str) -> Self {
+        value.parse().unwrap_or_default()
+    }
+
+    /// Whether the local side asks the peer for a disguised transport.
+    pub fn proposes(self) -> bool {
+        matches!(self, Self::Prefer | Self::Only)
+    }
+
+    /// Whether plain transports are acceptable at all.
+    pub fn allows_plain(self) -> bool {
+        !matches!(self, Self::Only)
+    }
+
+    /// Whether disguised transports are acceptable at all.
+    pub fn allows_disguised(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct P2pPolicyFlags {
+    pub disguise: P2pDisguiseMode,
     pub disable_udp_hole_punching: bool,
     pub disable_sym_hole_punching: bool,
     pub disable_upnp: bool,

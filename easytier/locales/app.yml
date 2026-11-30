@@ -277,6 +277,9 @@ core_clap:
   traffic_disguise:
     en: "traffic style of the ws/wss upgrade request, speedtest or video; empty keeps the plain request. The peer URL accepts host=, path=, ua=, lang= and traffic_disguise= to override single parts"
     zh-CN: "ws/wss 升级请求的流量风格，可选 speedtest 或 video，留空为普通请求。对端 URL 可用 host=、path=、ua=、lang=、traffic_disguise= 单独覆盖"
+  p2p_disguise_mode:
+    en: "how direct P2P links are disguised: prefer (ask the peer for wss/http3 style transport), off (do not ask but accept a peer asking), disabled (never use disguised transports), only (require disguised transports and turn UDP hole punching off)"
+    zh-CN: "P2P 直连链路的伪装策略：prefer（向对端请求 wss/http3 伪装传输）、off（不主动请求但接受对端请求）、disabled（从不使用伪装传输）、only（只接受伪装传输并关闭 UDP 打洞）"
   instance_recv_bps_limit:
     en: "the maximum total receive bps limit for this instance, default is no limit. unit: BPS (bytes per second)"
     zh-CN: "限制当前网络实例整体入站流量的总接收速率，默认无限制，单位 BPS （字节每秒）"

@@ -532,16 +532,6 @@ impl WsDisguise {
     }
 }
 
-pub(crate) async fn upgrade_connected<S>(
-    stream: S,
-    remote_url: url::Url,
-) -> Result<Box<dyn Tunnel>, TunnelError>
-where
-    S: VirtualTcpSocket,
-{
-    upgrade_connected_with(stream, remote_url, &WsDisguiseDefaults::default()).await
-}
-
 pub(crate) async fn upgrade_connected_with<S>(
     stream: S,
     remote_url: url::Url,

@@ -1194,6 +1194,11 @@ fn cli_command() -> clap::Command {
                     .map(|_| json!(value))
                     .map_err(|error| error.to_string())
             }),
+            "p2p_disguise_mode" => arg(name, name).value_parser(|value: &str| {
+                value
+                    .parse::<easytier_core::config::P2pDisguiseMode>()
+                    .map(|_| json!(value))
+            }),
             "relay_network_whitelist" => arg(name, name)
                 .value_delimiter(',')
                 .num_args(0..)
@@ -2175,6 +2180,13 @@ enabled = true
         assert_eq!(patch.sni, Some("front.example".to_string()));
         assert_eq!(patch.traffic_disguise, Some("video".to_string()));
         assert!(parse_flags(&["easytier", "--traffic-disguise", "bogus"]).is_err());
+        assert_eq!(
+            parse_flags(&["easytier", "--p2p-disguise-mode", "prefer"])
+                .unwrap()
+                .p2p_disguise_mode,
+            Some("prefer".to_string())
+        );
+        assert!(parse_flags(&["easytier", "--p2p-disguise-mode", "bogus"]).is_err());
         assert!(parse_flags(&["easytier", "--encryption-algorithm", "rot13"]).is_err());
         assert!(parse_flags(&["easytier", "--encryption-algorithm", "des"]).is_err());
 

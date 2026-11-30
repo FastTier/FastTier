@@ -424,6 +424,7 @@ impl CoreInstanceConfig {
                 },
                 direct: DirectConnectorOptions {
                     default_protocol: flags.default_protocol,
+                    disguise: crate::config::P2pDisguiseMode::from_flag(&flags.p2p_disguise_mode),
                     enable_ipv6: flags.enable_ipv6,
                     allow_public_server: true,
                     bind_device: flags.bind_device,
