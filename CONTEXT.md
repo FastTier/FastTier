@@ -210,6 +210,18 @@ duplicate `instance_id` is skipped with a warning and never blocks the others.
 through management so a restart does not revive them; it is rewritten only
 when its content changes. The default directory is never created implicitly.
 
+## WebSocket disguise
+
+Outbound `ws://` / `wss://` connections can present themselves as ordinary web
+traffic. The `sni` flag sets the TLS server name, and `traffic_disguise`
+(`speedtest` or `video`) picks a default request path, `Accept`,
+`Cache-Control`, `User-Agent` and `Accept-Language`. The connection URL
+overrides single parts through the query parameters `sni`, `host`, `path`,
+`ua`, `lang` and `traffic_disguise`; those parameters are consumed locally and
+never reach the server. With neither flag set the upgrade request is the
+stock one, so officially built nodes and reverse proxies keep working. The
+flags use protobuf numbers from 50001 on to stay clear of upstream numbering.
+
 ## Web configuration consumers
 
 Central network management and an external Console are alternative consumers

@@ -17,25 +17,34 @@ use crate::{
     common::global_ctx::ArcGlobalCtx,
     socket::tcp::RuntimeTcpSocket,
     tunnel::websocket::{
-        CONNECT_TIMEOUT, SERVER_HANDSHAKE_TIMEOUT, upgrade_accepted, upgrade_connected,
+        CONNECT_TIMEOUT, SERVER_HANDSHAKE_TIMEOUT, WsDisguiseDefaults, upgrade_accepted,
+        upgrade_connected_with,
     },
 };
 
 use super::{ClientAdapter, ServerAdapter};
 
 #[derive(Default)]
-struct WebSocketAdapter;
+struct WebSocketAdapter {
+    disguise: WsDisguiseDefaults,
+}
 
 fn supports_scheme(scheme: &str) -> bool {
     matches!(scheme, "ws" | "wss")
 }
 
-pub(super) fn client_adapter(_global_ctx: &ArcGlobalCtx) -> ClientAdapter {
-    Arc::new(WebSocketAdapter)
+pub(super) fn client_adapter(global_ctx: &ArcGlobalCtx) -> ClientAdapter {
+    let flags = global_ctx.get_flags();
+    let disguise = WsDisguiseDefaults::from_flags(&flags.sni, &flags.traffic_disguise)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "ignoring invalid sni/traffic_disguise flags");
+            WsDisguiseDefaults::default()
+        });
+    Arc::new(WebSocketAdapter { disguise })
 }
 
 pub(super) fn server_adapter(_global_ctx: &ArcGlobalCtx) -> ServerAdapter {
-    Arc::new(WebSocketAdapter)
+    Arc::new(WebSocketAdapter::default())
 }
 
 #[async_trait]
@@ -56,7 +65,7 @@ impl ClientProtocolUpgrader<RuntimeTcpSocket> for WebSocketAdapter {
         let ConnectedTransport::Tcp(socket) = connected else {
             anyhow::bail!("WebSocket protocol requires a TCP transport");
         };
-        Ok(upgrade_connected(socket, requested_url).await?)
+        Ok(upgrade_connected_with(socket, requested_url, &self.disguise).await?)
     }
 }
 

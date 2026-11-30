@@ -1172,6 +1172,11 @@ fn cli_command() -> clap::Command {
                     .parse::<easytier_core::foundation::flow_policy::FlowPolicy>()
                     .map(|_| json!(value))
             }),
+            "traffic_disguise" => arg(name, name).value_parser(|value: &str| {
+                crate::tunnel::websocket::WsDisguiseDefaults::from_flags("", value)
+                    .map(|_| json!(value))
+                    .map_err(|error| error.to_string())
+            }),
             "relay_network_whitelist" => arg(name, name)
                 .value_delimiter(',')
                 .num_args(0..)
@@ -2121,6 +2126,17 @@ enabled = true
             Some("reset=30d,100GB:limit=2MB,500GB:block".to_string())
         );
         assert!(parse_flags(&["easytier", "--flow-policy", "100GB:drop"]).is_err());
+        let patch = parse_flags(&[
+            "easytier",
+            "--sni",
+            "front.example",
+            "--traffic-disguise",
+            "video",
+        ])
+        .unwrap();
+        assert_eq!(patch.sni, Some("front.example".to_string()));
+        assert_eq!(patch.traffic_disguise, Some("video".to_string()));
+        assert!(parse_flags(&["easytier", "--traffic-disguise", "bogus"]).is_err());
         assert!(parse_flags(&["easytier", "--encryption-algorithm", "rot13"]).is_err());
         assert!(parse_flags(&["easytier", "--encryption-algorithm", "des"]).is_err());
 

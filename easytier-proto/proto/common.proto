@@ -96,6 +96,15 @@ message Flags {
   // Cumulative-traffic policy for foreign network relay, e.g.
   // "reset=30d,100GB:limit=2MB,500GB:block". Empty means no policy.
   string flow_policy = 48 [(easytier.flag) = { default: "" }];
+
+  // Fields below 50000 belong to the upstream numbering; the ones from 50001
+  // on are specific to this distribution.
+  // Server name sent in the TLS handshake of outbound wss connections. A
+  // `sni=` query parameter on the connection URL takes precedence.
+  string sni = 50001 [(easytier.flag) = { default: "" }];
+  // Traffic style of the ws/wss upgrade request: "speedtest" or "video".
+  // Empty keeps the plain upgrade request.
+  string traffic_disguise = 50002 [(easytier.flag) = { default: "" }];
 }
 
 

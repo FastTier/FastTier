@@ -364,6 +364,174 @@ impl easytier_core::socket::SocketListener for WsTunnelListener {
     }
 }
 
+/// Traffic style of the HTTP request that carries the WebSocket upgrade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrafficStyle {
+    Speedtest,
+    Video,
+}
+
+impl std::str::FromStr for TrafficStyle {
+    type Err = TunnelError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "speedtest" => Ok(Self::Speedtest),
+            "video" => Ok(Self::Video),
+            other => Err(TunnelError::InvalidProtocol(format!(
+                "unknown traffic_disguise {other:?}, expected speedtest or video"
+            ))),
+        }
+    }
+}
+
+impl TrafficStyle {
+    fn default_path(self) -> &'static str {
+        match self {
+            Self::Speedtest => "/speedtest/upload",
+            Self::Video => "/videoplayback",
+        }
+    }
+
+    fn accept(self) -> &'static str {
+        match self {
+            Self::Speedtest => "*/*",
+            Self::Video => "video/webm,video/ogg,video/*;q=0.9,application/ogg;q=0.7,audio/*;q=0.6,*/*;q=0.5",
+        }
+    }
+
+    fn cache_control(self) -> &'static str {
+        match self {
+            Self::Speedtest => "no-store",
+            Self::Video => "no-cache",
+        }
+    }
+}
+
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+/// Process-wide defaults for the disguise of outbound WebSocket connections;
+/// every field can be overridden by the connection URL.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WsDisguiseDefaults {
+    pub sni: Option<String>,
+    pub style: Option<TrafficStyle>,
+}
+
+impl WsDisguiseDefaults {
+    pub fn from_flags(sni: &str, traffic_disguise: &str) -> Result<Self, TunnelError> {
+        Ok(Self {
+            sni: Some(sni.trim().to_owned()).filter(|sni| !sni.is_empty()),
+            style: match traffic_disguise.trim() {
+                "" => None,
+                style => Some(style.parse()?),
+            },
+        })
+    }
+}
+
+/// How one outbound WebSocket connection presents itself.
+///
+/// Recognised URL query parameters: `sni`, `host`, `path`, `ua`, `lang` and
+/// `traffic_disguise`. They are consumed here and never sent to the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WsDisguise {
+    pub sni: Option<String>,
+    pub authority: String,
+    pub path_and_query: String,
+    pub headers: Vec<(&'static str, String)>,
+}
+
+impl WsDisguise {
+    pub(crate) fn resolve(
+        url: &url::Url,
+        defaults: &WsDisguiseDefaults,
+    ) -> Result<Self, TunnelError> {
+        let mut sni = None;
+        let mut host = None;
+        let mut path = None;
+        let mut user_agent = None;
+        let mut language = None;
+        let mut style = None;
+        let mut forwarded = url::form_urlencoded::Serializer::new(String::new());
+        for (key, value) in url.query_pairs() {
+            match key.as_ref() {
+                "sni" => sni = Some(value.into_owned()),
+                "host" => host = Some(value.into_owned()),
+                "path" => path = Some(value.into_owned()),
+                "ua" => user_agent = Some(value.into_owned()),
+                "lang" => language = Some(value.into_owned()),
+                "traffic_disguise" => style = Some(value.parse::<TrafficStyle>()?),
+                _ => {
+                    forwarded.append_pair(&key, &value);
+                }
+            }
+        }
+        let style = style.or(defaults.style);
+        let sni = sni
+            .filter(|sni| !sni.is_empty())
+            .or_else(|| defaults.sni.clone());
+
+        let path = path.or_else(|| {
+            let url_path = url.path();
+            if url_path.is_empty() || url_path == "/" {
+                style.map(|style| style.default_path().to_owned())
+            } else {
+                Some(url_path.to_owned())
+            }
+        });
+        let mut path = path.unwrap_or_else(|| "/".to_owned());
+        if !path.starts_with('/') {
+            path.insert(0, '/');
+        }
+        let query = forwarded.finish();
+        let path_and_query = if query.is_empty() {
+            path
+        } else {
+            format!("{path}?{query}")
+        };
+
+        let url_host = url
+            .host_str()
+            .ok_or_else(|| TunnelError::InvalidAddr(url.to_string()))?;
+        let authority = match host.filter(|host| !host.is_empty()) {
+            Some(host) if host.contains(':') && !host.starts_with('[') => host,
+            Some(host) => match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            },
+            None => match url.port() {
+                Some(port) => format!("{url_host}:{port}"),
+                None => url_host.to_owned(),
+            },
+        };
+
+        let mut headers = Vec::new();
+        if let Some(style) = style {
+            headers.push(("accept", style.accept().to_owned()));
+            headers.push(("cache-control", style.cache_control().to_owned()));
+        }
+        if user_agent.is_some() || style.is_some() {
+            headers.push((
+                "user-agent",
+                user_agent.unwrap_or_else(|| DEFAULT_USER_AGENT.to_owned()),
+            ));
+        }
+        if let Some(language) = language {
+            headers.push(("accept-language", language));
+        } else if style.is_some() {
+            headers.push(("accept-language", "en-US,en;q=0.9".to_owned()));
+        }
+        Ok(Self {
+            sni,
+            authority,
+            path_and_query,
+            headers,
+        })
+    }
+}
+
 pub(crate) async fn upgrade_connected<S>(
     stream: S,
     remote_url: url::Url,
@@ -371,6 +539,18 @@ pub(crate) async fn upgrade_connected<S>(
 where
     S: VirtualTcpSocket,
 {
+    upgrade_connected_with(stream, remote_url, &WsDisguiseDefaults::default()).await
+}
+
+pub(crate) async fn upgrade_connected_with<S>(
+    stream: S,
+    remote_url: url::Url,
+    defaults: &WsDisguiseDefaults,
+) -> Result<Box<dyn Tunnel>, TunnelError>
+where
+    S: VirtualTcpSocket,
+{
+    let disguise = WsDisguise::resolve(&remote_url, defaults)?;
     let is_wss = is_wss(&remote_url)?;
     let local_addr = stream.local_addr()?;
     let resolved_remote_addr = stream.peer_addr()?;
@@ -389,11 +569,30 @@ where
         ),
     };
 
-    let client = ClientBuilder::from_uri(http::Uri::try_from(remote_url.to_string()).unwrap())
-        .max_headers(128);
+    let request_uri = http::Uri::try_from(format!(
+        "{}://{}{}",
+        remote_url.scheme(),
+        disguise.authority,
+        disguise.path_and_query
+    ))
+    .map_err(|error| TunnelError::InvalidAddr(format!("invalid websocket uri: {error}")))?;
+    let mut client = ClientBuilder::from_uri(request_uri).max_headers(128);
+    for (name, value) in &disguise.headers {
+        client = client
+            .add_header(
+                http::HeaderName::from_static(name),
+                http::HeaderValue::from_str(value).map_err(|_| {
+                    TunnelError::InvalidProtocol(format!("invalid {name} header value"))
+                })?,
+            )
+            .map_err(websocket_error)?;
+    }
     let stream: MaybeTlsStream<S> = if is_wss {
         let tls = tokio_rustls::TlsConnector::from(Arc::new(get_insecure_tls_client_config()));
-        let sni = remote_url.domain().unwrap_or("localhost").to_owned();
+        let sni = disguise
+            .sni
+            .clone()
+            .unwrap_or_else(|| remote_url.domain().unwrap_or("localhost").to_owned());
         let server_name = rustls::pki_types::ServerName::try_from(sni)
             .map_err(|_| TunnelError::InvalidProtocol("Invalid SNI".to_owned()))?;
         MaybeTlsStream::Rustls(tls.connect(server_name, stream).await?)
@@ -544,5 +743,94 @@ pub mod tests {
             .map(|(_, v)| v.into_owned())
             .unwrap();
         assert_eq!(proxy_addr, peer_addr.to_string());
+    }
+    fn resolve(url: &str, defaults: &WsDisguiseDefaults) -> WsDisguise {
+        WsDisguise::resolve(&url.parse().unwrap(), defaults).unwrap()
+    }
+
+    #[test]
+    fn plain_url_keeps_the_stock_request() {
+        let plain = resolve("ws://203.0.113.5:11011", &WsDisguiseDefaults::default());
+        assert_eq!(plain.authority, "203.0.113.5:11011");
+        assert_eq!(plain.path_and_query, "/");
+        assert!(plain.headers.is_empty());
+        assert_eq!(plain.sni, None);
+
+        let kept = resolve("wss://[2001:db8::1]:8443/relay?token=1", &WsDisguiseDefaults::default());
+        assert_eq!(kept.authority, "[2001:db8::1]:8443");
+        assert_eq!(kept.path_and_query, "/relay?token=1");
+    }
+
+    #[test]
+    fn url_parameters_override_the_global_defaults() {
+        let defaults = WsDisguiseDefaults::from_flags("global.example", "video").unwrap();
+        let global = resolve("wss://203.0.113.5:8443", &defaults);
+        assert_eq!(global.sni.as_deref(), Some("global.example"));
+        assert_eq!(global.path_and_query, "/videoplayback");
+        assert!(global.headers.iter().any(|(name, _)| *name == "user-agent"));
+        assert!(
+            global
+                .headers
+                .iter()
+                .any(|(name, value)| *name == "accept" && value.starts_with("video/"))
+        );
+
+        let url = resolve(
+            "wss://203.0.113.5:8443/?sni=cdn.example&host=front.example&path=/up&traffic_disguise=speedtest&ua=curl&lang=de&keep=1",
+            &defaults,
+        );
+        assert_eq!(url.sni.as_deref(), Some("cdn.example"));
+        assert_eq!(url.authority, "front.example:8443");
+        assert_eq!(url.path_and_query, "/up?keep=1");
+        assert!(url.headers.contains(&("user-agent", "curl".to_owned())));
+        assert!(url.headers.contains(&("accept-language", "de".to_owned())));
+        assert!(url.headers.contains(&("accept", "*/*".to_owned())));
+    }
+
+    #[test]
+    fn invalid_traffic_style_is_rejected() {
+        assert!(WsDisguiseDefaults::from_flags("", "bogus").is_err());
+        assert!(
+            WsDisguise::resolve(
+                &"ws://127.0.0.1:1?traffic_disguise=bogus".parse().unwrap(),
+                &WsDisguiseDefaults::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn disguised_client_sends_the_configured_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let read = stream.read(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf[..read]).into_owned()
+        });
+        let socket = TcpSocket::new_v4().unwrap();
+        let stream = socket.connect(addr).await.unwrap();
+        let url: url::Url = format!(
+            "ws://127.0.0.1:{}/?host=front.example&path=/speedtest/x&ua=probe&lang=fr&traffic_disguise=video",
+            addr.port()
+        )
+        .parse()
+        .unwrap();
+        let _ = timeout(
+            Duration::from_millis(300),
+            upgrade_connected_with(
+                RuntimeTcpSocket::new(stream),
+                url,
+                &WsDisguiseDefaults::default(),
+            ),
+        )
+        .await;
+        let request = server.await.unwrap();
+        assert!(request.starts_with("GET /speedtest/x HTTP/1.1\r\n"), "{request}");
+        assert!(request.contains(&format!("Host: front.example:{}\r\n", addr.port())));
+        assert!(request.contains("user-agent: probe\r\n"));
+        assert!(request.contains("accept-language: fr\r\n"));
+        assert!(request.contains("accept: video/"));
     }
 }
