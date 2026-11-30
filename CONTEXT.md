@@ -149,6 +149,21 @@ subject to it, and an invalid policy is ignored with a warning (the CLI
 rejects it up front). Connections capture their limiter when they start, so a
 changed policy reaches existing connections only after they reconnect.
 
+## VLESS transport
+
+`tunnel/vless` implements the Xray-compatible VLESS TCP command so EasyTier
+packets travel inside an ordinary VLESS stream. The core protocol upgrader owns
+the `vless` scheme on top of a plain TCP socket: the client sends the request
+and strips the response header lazily on first read (Xray answers together
+with the first payload), and the listener authenticates the UUID before
+handing the socket to the normal TCP tunnel framing. Listeners take
+`vless://0.0.0.0:port?uuid=<uuid>[,<uuid>...]`; clients take
+`vless://<uuid>@host:port[?dest=host:port]` or `?uuid=`. `dest` is the VLESS
+destination field for setups where an Xray node forwards to the real
+listener. Tunnel metadata never contains the UUID. There is no flow/XTLS,
+TLS or Reality layer; the EasyTier peer encryption is what protects the
+payload, and VLESS only supplies the framing and access control.
+
 ## Web configuration consumers
 
 Central network management and an external Console are alternative consumers

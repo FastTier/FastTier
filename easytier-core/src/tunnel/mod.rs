@@ -26,6 +26,7 @@ pub(crate) mod secure_datagram;
 pub mod stats;
 pub mod tcp;
 pub mod udp;
+pub mod vless;
 pub mod web_security;
 pub mod wrapper;
 

@@ -6,7 +6,7 @@ use url::Url;
 
 use crate::{
     socket::{tcp::VirtualTcpSocket, udp::UdpSession},
-    tunnel::Tunnel,
+    tunnel::{Tunnel, vless},
 };
 
 use super::transport::{ConnectedTransport, UdpSessionMode};
@@ -22,7 +22,7 @@ pub(crate) enum ProtocolTransport {
 
 pub(crate) const fn protocol_transport(scheme: &str) -> Option<ProtocolTransport> {
     match scheme.as_bytes() {
-        b"tcp" | b"ws" | b"wss" => Some(ProtocolTransport::Tcp),
+        b"tcp" | b"ws" | b"wss" | b"vless" => Some(ProtocolTransport::Tcp),
         b"faketcp" => Some(ProtocolTransport::FakeTcp),
         b"udp" => Some(ProtocolTransport::Udp(UdpSessionMode::EasyTierMux)),
         b"wg" => Some(ProtocolTransport::Udp(UdpSessionMode::Classified(
@@ -55,7 +55,7 @@ pub const fn protocol_port_offset(scheme: &str) -> Option<u16> {
 pub const fn protocol_default_port(scheme: &str) -> Option<u16> {
     match scheme.as_bytes() {
         b"ws" => Some(80),
-        b"wss" => Some(443),
+        b"wss" | b"vless" => Some(443),
         _ => match protocol_port_offset(scheme) {
             Some(offset) => Some(11010 + offset),
             None => None,
@@ -192,7 +192,7 @@ where
 {
     fn supports_scheme(&self, scheme: &str) -> bool {
         match scheme {
-            "tcp" | "udp" | "ring" => true,
+            "tcp" | "udp" | "ring" | "vless" => true,
             "unix" => self.config.unix,
             "faketcp" => self.config.faketcp,
             _ => self
@@ -229,6 +229,20 @@ where
                 }
                 ConnectedTransport::Tcp(_) | ConnectedTransport::ByteStream(_) => {
                     anyhow::bail!("UDP protocol requires a UDP session")
+                }
+            },
+            "vless" => match connected {
+                ConnectedTransport::Tcp(socket) => {
+                    let config = vless::VlessClientConfig::from_url(&requested_url)
+                        .map_err(anyhow::Error::msg)?;
+                    let socket = vless::connect(socket, &config.uuid, &config.dest).await?;
+                    Ok(raw::upgrade_connected_tcp(
+                        socket,
+                        redacted_vless_url(&requested_url),
+                    )?)
+                }
+                ConnectedTransport::Udp(_) | ConnectedTransport::ByteStream(_) => {
+                    anyhow::bail!("VLESS protocol requires a TCP transport")
                 }
             },
             "ring" => upgrade_byte_stream(connected),
@@ -308,7 +322,7 @@ impl<TcpSocket: 'static> CoreServerProtocolUpgrader<TcpSocket> {
 
     fn supports_core_scheme(&self, scheme: &str) -> Option<bool> {
         match scheme {
-            "tcp" | "udp" | "ring" => Some(true),
+            "tcp" | "udp" | "ring" | "vless" => Some(true),
             "unix" => Some(self.config.unix),
             "faketcp" => Some(self.config.faketcp),
             _ => None,
@@ -341,6 +355,9 @@ where
     }
 
     fn max_pending_tcp_upgrades(&self, scheme: &str) -> Option<NonZeroUsize> {
+        if scheme == "vless" {
+            return NonZeroUsize::new(VLESS_MAX_PENDING_UPGRADES);
+        }
         self.external
             .as_ref()
             .filter(|external| external.supports_scheme(scheme))
@@ -355,6 +372,9 @@ where
         match local_url.scheme() {
             "tcp" | "faketcp" => Ok(ServerProtocolUpgrade::Tunnel(
                 upgrade_accepted_tcp(socket, local_url, self.config).await?,
+            )),
+            "vless" => Ok(ServerProtocolUpgrade::Tunnel(
+                upgrade_accepted_vless(socket, local_url).await?,
             )),
             "udp" | "wg" | "quic" => {
                 anyhow::bail!("{} protocol requires a UDP session", local_url.scheme())
@@ -376,7 +396,7 @@ where
             "udp" => Ok(ServerProtocolUpgrade::Tunnel(upgrade_accepted_udp(
                 session, &local_url,
             )?)),
-            "tcp" | "faketcp" => {
+            "tcp" | "faketcp" | "vless" => {
                 anyhow::bail!("{} protocol requires a TCP transport", local_url.scheme())
             }
             "ring" | "unix" => {
@@ -403,7 +423,7 @@ where
             "unix" if self.config.unix => Ok(ServerProtocolUpgrade::Tunnel(
                 raw::upgrade_accepted_byte_stream(socket, local_url, remote_url)?,
             )),
-            "tcp" | "faketcp" => {
+            "tcp" | "faketcp" | "vless" => {
                 anyhow::bail!("{} protocol requires a TCP transport", local_url.scheme())
             }
             "udp" | "wg" | "quic" => {
@@ -417,6 +437,35 @@ where
             }
         }
     }
+}
+
+const VLESS_MAX_PENDING_UPGRADES: usize = 64;
+const VLESS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The tunnel metadata must not carry credentials: keep scheme, host and port.
+fn redacted_vless_url(url: &Url) -> Url {
+    let mut redacted = url.clone();
+    let _ = redacted.set_username("");
+    let _ = redacted.set_password(None);
+    redacted.set_query(None);
+    redacted
+}
+
+async fn upgrade_accepted_vless<TcpSocket>(
+    mut socket: TcpSocket,
+    local_url: Url,
+) -> anyhow::Result<Box<dyn Tunnel>>
+where
+    TcpSocket: VirtualTcpSocket,
+{
+    let allowed = vless::listener_uuids(&local_url).map_err(anyhow::Error::msg)?;
+    crate::foundation::time::timeout(VLESS_HANDSHAKE_TIMEOUT, vless::accept(&mut socket, &allowed))
+        .await
+        .map_err(|_| anyhow::anyhow!("vless handshake timed out"))??;
+    Ok(raw::upgrade_accepted_tcp_with_local_url(
+        socket,
+        redacted_vless_url(&local_url),
+    )?)
 }
 
 pub(crate) async fn upgrade_accepted_tcp<TcpSocket>(
@@ -713,6 +762,158 @@ mod tests {
             disabled.to_string(),
             "unsupported TCP listener protocol: ws"
         );
+    }
+
+    struct DuplexTcpSocket {
+        stream: tokio::io::DuplexStream,
+        local: SocketAddr,
+        peer: SocketAddr,
+    }
+
+    impl AsyncRead for DuplexTcpSocket {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for DuplexTcpSocket {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.stream).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_shutdown(cx)
+        }
+    }
+
+    impl VirtualTcpSocket for DuplexTcpSocket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.local)
+        }
+
+        fn peer_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.peer)
+        }
+    }
+
+    fn duplex_pair() -> (DuplexTcpSocket, DuplexTcpSocket) {
+        let (a, b) = tokio::io::duplex(65536);
+        let client_addr: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let server_addr: SocketAddr = "127.0.0.1:11015".parse().unwrap();
+        (
+            DuplexTcpSocket {
+                stream: a,
+                local: client_addr,
+                peer: server_addr,
+            },
+            DuplexTcpSocket {
+                stream: b,
+                local: server_addr,
+                peer: client_addr,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn vless_tunnel_round_trips_packets_and_hides_credentials() {
+        use crate::packet::ZCPacket;
+        use futures::{SinkExt, StreamExt};
+
+        let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let client_upgrader = CoreClientProtocolUpgrader::<DuplexTcpSocket>::new(
+            CoreClientProtocolConfig::default(),
+        );
+        let server_upgrader = CoreServerProtocolUpgrader::<DuplexTcpSocket>::new(
+            CoreServerProtocolConfig::default(),
+        );
+        assert!(client_upgrader.supports_scheme("vless"));
+        assert!(server_upgrader.supports_scheme("vless"));
+        assert!(server_upgrader.max_pending_tcp_upgrades("vless").is_some());
+
+        let (client_socket, server_socket) = duplex_pair();
+        let server_url: Url = format!("vless://0.0.0.0:11015?uuid={id}").parse().unwrap();
+        let server = tokio::spawn(async move {
+            server_upgrader
+                .upgrade_tcp(server_socket, server_url)
+                .await
+                .unwrap()
+        });
+        let client_tunnel = client_upgrader
+            .upgrade_client(
+                ConnectedTransport::Tcp(client_socket),
+                format!("vless://{id}@relay.example.com:11015").parse().unwrap(),
+            )
+            .await
+            .unwrap();
+        let ServerProtocolUpgrade::Tunnel(server_tunnel) = server.await.unwrap() else {
+            panic!("vless must produce a tunnel");
+        };
+
+        for info in [client_tunnel.info().unwrap(), server_tunnel.info().unwrap()] {
+            assert_eq!(info.tunnel_type, "vless");
+            for url in [info.local_addr, info.remote_addr, info.resolved_remote_addr]
+                .into_iter()
+                .flatten()
+            {
+                assert!(!url.url.contains(id), "credential leaked in {}", url.url);
+            }
+        }
+
+        let (mut client_stream, mut client_sink) = client_tunnel.split();
+        let (mut server_stream, mut server_sink) = server_tunnel.split();
+        client_sink.send(ZCPacket::new_with_payload(b"ping")).await.unwrap();
+        let got = server_stream.next().await.unwrap().unwrap();
+        assert_eq!(got.payload(), b"ping");
+        server_sink.send(ZCPacket::new_with_payload(b"pong")).await.unwrap();
+        let got = client_stream.next().await.unwrap().unwrap();
+        assert_eq!(got.payload(), b"pong");
+    }
+
+    #[tokio::test]
+    async fn vless_server_rejects_unknown_uuid_and_missing_listener_uuid() {
+        let server_upgrader = CoreServerProtocolUpgrader::<DuplexTcpSocket>::new(
+            CoreServerProtocolConfig::default(),
+        );
+        let client_upgrader = CoreClientProtocolUpgrader::<DuplexTcpSocket>::new(
+            CoreClientProtocolConfig::default(),
+        );
+        let (client_socket, server_socket) = duplex_pair();
+        let server_url: Url = "vless://0.0.0.0:11015?uuid=0f8fad5b-d9cb-469f-a165-70867728950e"
+            .parse()
+            .unwrap();
+        let server =
+            tokio::spawn(async move { server_upgrader.upgrade_tcp(server_socket, server_url).await });
+        let _client = client_upgrader
+            .upgrade_client(
+                ConnectedTransport::Tcp(client_socket),
+                "vless://11111111-1111-1111-1111-111111111111@h:11015"
+                    .parse()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(server.await.unwrap().is_err());
+
+        let server_upgrader = CoreServerProtocolUpgrader::<DuplexTcpSocket>::new(
+            CoreServerProtocolConfig::default(),
+        );
+        let (_client_socket, server_socket) = duplex_pair();
+        let error = server_upgrader
+            .upgrade_tcp(server_socket, "vless://0.0.0.0:11015".parse().unwrap())
+            .await;
+        assert!(error.is_err());
     }
 
     #[tokio::test]
