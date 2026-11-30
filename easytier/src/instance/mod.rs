@@ -2,6 +2,7 @@
 pub(crate) mod cli_event_logger;
 pub(crate) mod composition;
 pub(crate) mod config;
+pub(crate) mod config_dir;
 #[cfg(feature = "management")]
 pub(crate) mod config_storage;
 pub mod dns_server;

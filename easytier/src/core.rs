@@ -11,7 +11,10 @@ use crate::{
         constants::EASYTIER_VERSION,
         log,
     },
-    instance::factory::{NativeInstanceManager, native_cli_instance_manager},
+    instance::{
+        config_dir::{ConfigDirWatcher, InstanceStateStore, resolve_config_dir, scan_config_dir},
+        factory::{NativeInstanceManager, native_cli_instance_manager},
+    },
     proto::common::{CompressionAlgoPb, Flags, FlagsPatch, SecureModeConfig},
     rpc_service::ApiRpcServer,
     utils::panic::setup_panic_handler,
@@ -1281,6 +1284,7 @@ async fn run_main(
         &["CORE", "easytier_core::instance::manager"],
     )?;
 
+    cli.config_dir = resolve_config_dir(cli.config_dir.as_deref(), cli.state_dir.as_deref());
     let manager = Arc::new(
         native_cli_instance_manager(cli.shared_runtime, cli.take_runtime_thread_count())?
             .with_config_path(cli.config_dir.clone()),
@@ -1341,34 +1345,52 @@ async fn run_with_manager(
 
     let explicit_config_file_count = cli.config_file.as_ref().map_or(0, |files| files.len());
     let mut config_dir_file_count = 0;
-    let mut config_files = if let Some(v) = cli.config_file {
-        v.iter()
-            .cloned()
-            .map(|path| (path, ConfigFileSource::CliConfigFile))
-            .collect()
-    } else {
-        vec![]
-    };
+    // (path, source, config, control, fingerprint of the file content)
+    let mut config_files = Vec::new();
+    for path in cli.config_file.iter().flatten() {
+        let (cfg, control) =
+            load_config_from_file(path, cli.config_dir.as_ref(), cli.disable_env_parsing).await?;
+        config_files.push((
+            path.clone(),
+            ConfigFileSource::CliConfigFile,
+            cfg,
+            control,
+            None,
+        ));
+    }
+    let mut config_dir_state = None;
     if let Some(config_dir) = cli.config_dir.as_ref() {
         if !config_dir.is_dir() {
             anyhow::bail!("config_dir {} is not a directory", config_dir.display());
         }
 
-        for entry in std::fs::read_dir(config_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(ext) = path.extension() else {
-                continue;
-            };
-            if ext != "toml" {
-                continue;
-            }
+        let store = Arc::new(InstanceStateStore::open(config_dir));
+        // One unreadable or duplicate file must not stop the other networks.
+        for entry in scan_config_dir(config_dir, cli.disable_env_parsing).await? {
             config_dir_file_count += 1;
-            config_files.push((path, ConfigFileSource::ConfigDir));
+            match entry.outcome {
+                Ok((cfg, control)) => {
+                    if store.enabled(cfg.get_id()) == Some(false) {
+                        log::info!(
+                            "config file {:?} is disabled by the instance state, not starting it",
+                            entry.path
+                        );
+                        continue;
+                    }
+                    config_files.push((
+                        entry.path,
+                        ConfigFileSource::ConfigDir,
+                        cfg,
+                        control,
+                        Some(entry.fingerprint),
+                    ));
+                }
+                Err(reason) => {
+                    log::warn!("skipping config file {:?}: {}", entry.path, reason);
+                }
+            }
         }
+        config_dir_state = Some((config_dir.clone(), store));
     }
     let config_file_count = config_files.len();
     let mut crate_cli_network = {
@@ -1380,14 +1402,13 @@ async fn run_with_manager(
             cli.network_options.network_name.is_some()
         }
     };
-    for (config_file, source) in config_files {
-        let (cfg, mut control) = load_config_from_file(
-            &config_file,
-            cli.config_dir.as_ref(),
-            cli.disable_env_parsing,
+    let config_dir_watcher = config_dir_state.map(|(dir, store)| {
+        Arc::new(
+            ConfigDirWatcher::new(manager.clone(), dir, store, cli.disable_env_parsing)
+                .with_mutation_lock(manager.mutation_lock()),
         )
-        .await?;
-
+    });
+    for (config_file, source, cfg, mut control, fingerprint) in config_files {
         if cli.network_options.can_merge(
             &cfg,
             source,
@@ -1404,7 +1425,7 @@ async fn run_with_manager(
 
         log::info!(
             "\
-            Starting easytier from config file {:?}({:?}) with config:\n\
+            Starting easytier from config file {:?}({:?}) with config://n//
             ############### TOML ###############\n\
             {}\n\
             -----------------------------------\n\
@@ -1413,8 +1434,14 @@ async fn run_with_manager(
             control.permission,
             cfg.dump_redacted()
         );
+        let instance_id = cfg.get_id();
         manager.run_network_instance(cfg, control)?;
+        if let (Some(watcher), Some(fingerprint)) = (&config_dir_watcher, fingerprint) {
+            watcher.mark_applied(instance_id, fingerprint);
+        }
     }
+    let _config_dir_task = config_dir_watcher
+        .map(|watcher| watcher.spawn(crate::instance::config_dir::DEFAULT_SCAN_INTERVAL));
 
     if crate_cli_network {
         let cfg = TomlConfigLoader::default();

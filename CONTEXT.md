@@ -198,6 +198,18 @@ mappings. The Linux/Android hole-punch socket caps SYN retransmits with
 an approximation. Success still depends on the NAT and the peer; it is not a
 guarantee.
 
+## Local config directory
+
+`--config-dir` (or an already existing `config.d` under `--state-dir` / the
+current directory) makes a folder of per-network `*.toml` files the source of
+truth for the networks a process runs. `instance::config_dir` scans it at
+startup and every five seconds afterwards: a new file starts its network, an
+edited file restarts it, a deleted file stops it. One unreadable file or a
+duplicate `instance_id` is skipped with a warning and never blocks the others.
+`easytier-state.json` in the same folder records networks that were stopped
+through management so a restart does not revive them; it is rewritten only
+when its content changes. The default directory is never created implicitly.
+
 ## Web configuration consumers
 
 Central network management and an external Console are alternative consumers
