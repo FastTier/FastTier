@@ -1427,6 +1427,10 @@ impl PeerConn {
                         && let Some(limiter) = recv_limiter.as_ref()
                         && !limiter.try_consume(payload_len)
                     {
+                        if limiter.should_disconnect() {
+                            tracing::warn!("flow policy reached a disconnect threshold, closing the connection");
+                            break;
+                        }
                         continue;
                     }
                     let Some(peer_mgr_hdr) = zc_packet.mut_peer_manager_header() else {

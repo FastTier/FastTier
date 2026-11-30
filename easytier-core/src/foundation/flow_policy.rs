@@ -14,6 +14,8 @@
 //!   `d`. Without it the counter only restarts with the process.
 //! * `<size>:limit=<size>` throttles to that many bytes per second.
 //! * `<size>:block` drops all further data packets.
+//! * `<size>:disconnect` closes the connections the policy applies to; they
+//!   are closed again for as long as the threshold stays reached.
 //!
 //! Sizes accept `B`, `K`, `M`, `G`, `T` (optionally followed by `B`, and for
 //! rates an optional trailing `/s`) and use powers of 1024.
@@ -35,6 +37,8 @@ pub enum FlowAction {
     Limit(u64),
     /// Drop every data packet.
     Block,
+    /// Drop every data packet and close the connection that carried it.
+    Disconnect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,9 +94,10 @@ impl FromStr for FlowPolicy {
             let threshold = parse_size(threshold)?;
             let action = match action.trim() {
                 "block" => FlowAction::Block,
+                "disconnect" => FlowAction::Disconnect,
                 other => {
                     let rate = other.strip_prefix("limit=").ok_or_else(|| {
-                        format!("unknown flow policy action `{other}`, expected `limit=<size>` or `block`")
+                        format!("unknown flow policy action `{other}`, expected `limit=<size>`, `block` or `disconnect`")
                     })?;
                     let rate = parse_size(rate.trim().trim_end_matches("/s"))?;
                     if rate == 0 {
@@ -228,7 +233,7 @@ impl FlowPolicyState {
                 FlowAction::Limit(bps) => Some(TokenBucket::new_from_cfg(
                     BucketConfig::with_default_capacity(bps),
                 )),
-                FlowAction::Block => None,
+                FlowAction::Block | FlowAction::Disconnect => None,
             })
             .collect();
         Arc::new(Self {
@@ -246,12 +251,19 @@ impl FlowPolicyState {
         &self.policy
     }
 
+    /// Whether the rule in force closes connections.
+    fn disconnecting(&self) -> bool {
+        self.policy
+            .active_index(self.meter.total())
+            .is_some_and(|index| self.policy.rules[index].action == FlowAction::Disconnect)
+    }
+
     /// Admit `bytes` against the policy and count them if admitted.
     fn admit(&self, bytes: u64) -> bool {
         self.meter.roll(self.policy.reset);
         if let Some(index) = self.policy.active_index(self.meter.total()) {
             match self.policy.rules[index].action {
-                FlowAction::Block => return false,
+                FlowAction::Block | FlowAction::Disconnect => return false,
                 FlowAction::Limit(_) => {
                     if let Some(bucket) = &self.buckets[index]
                         && !bucket.try_consume(bytes)
@@ -293,6 +305,10 @@ impl ByteLimiter for FlowPolicyLimiter {
 
     fn metered_bytes(&self) -> u64 {
         self.state.meter.total()
+    }
+
+    fn should_disconnect(&self) -> bool {
+        self.state.disconnecting()
     }
 }
 
@@ -364,6 +380,16 @@ mod tests {
         assert!(limiter.try_consume(1024));
         assert!(!limiter.try_consume(1));
         assert_eq!(meter.total(), 1024);
+    }
+
+    #[test]
+    fn disconnect_rule_drops_and_asks_for_the_connection_to_close() {
+        let (limiter, _meter) = limiter("1K:limit=1,2K:disconnect");
+        assert!(limiter.try_consume(1024));
+        assert!(!limiter.should_disconnect());
+        assert!(limiter.try_consume(1024));
+        assert!(!limiter.try_consume(1));
+        assert!(limiter.should_disconnect());
     }
 
     #[test]

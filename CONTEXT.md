@@ -141,7 +141,8 @@ See the performance evidence and comparison rules in the same design document.
 `foundation/flow_policy` owns the optional `flow_policy` flag for shared relay
 nodes. It meters the data-packet bytes received from every foreign network in
 one cumulative counter and applies the rule with the highest reached
-threshold: throttle to a byte rate (`limit=`) or drop (`block`). `reset=`
+threshold: throttle to a byte rate (`limit=`), drop (`block`) or drop and
+close the carrying connection (`disconnect`). `reset=`
 restarts the counter on a fixed window. The counter is held by the peer
 context, survives policy edits, and is not persisted across process restarts.
 Control packets are never metered or dropped, local-network traffic is never

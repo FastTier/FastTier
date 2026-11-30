@@ -17,6 +17,12 @@ pub(crate) trait ByteLimiter: Send + Sync {
     fn metered_bytes(&self) -> u64 {
         0
     }
+
+    /// Whether the policy behind a refused packet asks for the connection
+    /// to be closed instead of merely dropping packets.
+    fn should_disconnect(&self) -> bool {
+        false
+    }
 }
 
 impl ByteLimiter for () {
