@@ -97,9 +97,11 @@ struct Cli {
         short = 'w',
         long,
         env = "ET_CONFIG_SERVER",
+        value_delimiter = ',',
+        action = clap::ArgAction::Append,
         help = t!("core_clap.config_server").to_string()
     )]
-    config_server: Option<String>,
+    config_server: Vec<String>,
 
     #[arg(
         long,
@@ -1305,7 +1307,9 @@ async fn run_with_manager(
     .serve()
     .await?;
 
-    let _web_client = if let Some(config_server_url_s) = cli.config_server.as_ref() {
+    // Every config server gets its own management connection.
+    let mut _web_clients = Vec::new();
+    for config_server_url_s in &cli.config_server {
         let wc = web_client::run_web_client(
             config_server_url_s,
             crate::common::MachineIdOptions {
@@ -1326,11 +1330,8 @@ async fn run_with_manager(
 
             log::info!("Official config website: https://easytier.cn/web");
         })?;
-
-        Some(wc)
-    } else {
-        None
-    };
+        _web_clients.push(wc);
+    }
 
     let _daemon_guard = if cli.daemon {
         Some(manager.register_daemon())
@@ -1373,7 +1374,7 @@ async fn run_with_manager(
     let mut crate_cli_network = {
         if cli.daemon {
             false
-        } else if config_file_count == 0 && cli.config_server.is_none() {
+        } else if config_file_count == 0 && cli.config_server.is_empty() {
             true
         } else {
             cli.network_options.network_name.is_some()
@@ -1652,6 +1653,28 @@ mod tests {
             let err = parse_flags(&["easytier", args[0], args[1]]).unwrap_err();
             assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
         }
+    }
+
+    #[test]
+    fn cli_accepts_several_config_servers() {
+        let cli = Cli::try_parse_from([
+            "easytier-core",
+            "-w",
+            "udp://a.example:22020/one",
+            "--config-server",
+            "tcp://b.example:22020/two,ws://c.example:22020/three",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.config_server,
+            vec![
+                "udp://a.example:22020/one",
+                "tcp://b.example:22020/two",
+                "ws://c.example:22020/three",
+            ]
+        );
+        let none = Cli::try_parse_from(["easytier-core"]).unwrap();
+        assert!(none.config_server.is_empty());
     }
 
     #[test]

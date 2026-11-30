@@ -93,6 +93,18 @@ struct Cli {
     )]
     config_server_protocol: String,
 
+    /// Listener URLs for the config server, e.g. `udp://0.0.0.0:22020`. May be
+    /// repeated or comma separated and mixes tcp, udp, ws and wss. When set it
+    /// replaces `--config-server-port` / `--config-server-protocol`.
+    #[arg(
+        long,
+        env = "ET_CONFIG_SERVER_LISTENERS",
+        value_delimiter = ',',
+        action = clap::ArgAction::Append,
+        help = t!("cli.config_server_listeners").to_string(),
+    )]
+    config_server_listeners: Vec<String>,
+
     #[arg(
         long,
         env = "ET_CONFIG_SERVER_HOST",
@@ -289,6 +301,83 @@ fn get_config_server_listeners(
     }
 }
 
+const DEFAULT_CONFIG_SERVER_PORT: u16 = 22020;
+
+/// Validates `--config-server-listeners` entries into scheme + bind address.
+fn parse_config_server_listener_urls(
+    urls: &[String],
+) -> Result<Vec<(&'static str, SocketAddr)>, Error> {
+    urls.iter()
+        .map(|raw| {
+            let invalid = || Error::InvalidUrl(raw.clone());
+            let url: url::Url = raw.trim().parse().map_err(|_| invalid())?;
+            let scheme = match url.scheme().to_ascii_lowercase().as_str() {
+                "tcp" => "tcp",
+                "udp" => "udp",
+                "ws" => "ws",
+                "wss" => "wss",
+                _ => return Err(invalid()),
+            };
+            // Non-special schemes such as tcp:// and udp:// keep IPv4 hosts
+            // opaque, so parse the literal ourselves.
+            let ip: IpAddr = url
+                .host_str()
+                .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+                .and_then(|host| host.parse().ok())
+                .ok_or_else(invalid)?;
+            Ok((
+                scheme,
+                SocketAddr::new(
+                    ip,
+                    url.port_or_known_default()
+                        .unwrap_or(DEFAULT_CONFIG_SERVER_PORT),
+                ),
+            ))
+        })
+        .collect()
+}
+
+fn get_config_server_listener(
+    scheme: &str,
+    addr: SocketAddr,
+) -> Result<ConfigServerListener, Error> {
+    match scheme {
+        "tcp" => Ok(Box::new(runtime_rpc_listener(addr))),
+        "udp" => Ok(Box::new(runtime_udp_tunnel_listener(
+            format!("udp://{addr}").parse().unwrap(),
+            addr,
+        ))),
+        "ws" | "wss" => Ok(Box::new(WsTunnelListener::new(
+            format!("{scheme}://{addr}").parse().unwrap(),
+        ))),
+        _ => Err(Error::InvalidUrl(scheme.to_string())),
+    }
+}
+
+/// Every listener the config server should try to bind, in priority order.
+/// The first one that binds decides the join command shown to users.
+fn config_server_listener_plan(
+    urls: &[String],
+    protocol: &str,
+    port: u16,
+) -> Result<Vec<ConfigServerListener>, Error> {
+    if urls.is_empty() {
+        return get_config_server_listeners(protocol, port);
+    }
+    parse_config_server_listener_urls(urls)?
+        .into_iter()
+        .map(|(scheme, addr)| get_config_server_listener(scheme, addr))
+        .collect()
+}
+
+/// Protocol used for join hints and gateway validation.
+fn effective_config_server_protocol(urls: &[String], protocol: &str) -> String {
+    parse_config_server_listener_urls(urls)
+        .ok()
+        .and_then(|listeners| listeners.first().map(|(scheme, _)| (*scheme).to_owned()))
+        .unwrap_or_else(|| protocol.to_owned())
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     let locale = sys_locale::get_locale().unwrap_or_else(|| String::from("en-US"));
@@ -370,13 +459,17 @@ async fn main() {
         std::process::exit(2);
     });
 
+    let config_server_protocol = effective_config_server_protocol(
+        &cli.config_server_listeners,
+        &cli.config_server_protocol,
+    );
     let network_instances = cli.gateway_peer_url.as_ref().map(|peer_url| {
         let config = gateway::GatewayConfig {
             peer_url: peer_url.to_string(),
             relay_data: cli.gateway_relay_data,
         };
         config
-            .validate(&cli.config_server_protocol)
+            .validate(&config_server_protocol)
             .unwrap_or_else(|error| {
                 eprintln!("Invalid Gateway configuration: {error}");
                 std::process::exit(2);
@@ -391,9 +484,16 @@ async fn main() {
         feature_flags.clone(),
         webhook_config.clone(),
     );
-    for listener in
-        get_config_server_listeners(&cli.config_server_protocol, cli.config_server_port).unwrap()
-    {
+    let mut join_endpoint: Option<(String, u16)> = None;
+    for listener in config_server_listener_plan(
+        &cli.config_server_listeners,
+        &cli.config_server_protocol,
+        cli.config_server_port,
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("Invalid config server listener: {error}");
+        std::process::exit(2);
+    }) {
         let local_url = listener.local_url();
         let result = if let Some(instances) = network_instances.as_ref() {
             mgr.add_listener(gateway::listener::GatewayListener::new(
@@ -407,6 +507,11 @@ async fn main() {
         match result {
             Ok(local_url) => {
                 tracing::info!(%local_url, "Config server listener bound");
+                if join_endpoint.is_none()
+                    && let Some(port) = local_url.port()
+                {
+                    join_endpoint = Some((local_url.scheme().to_owned(), port));
+                }
             }
             Err(error) => {
                 tracing::warn!(%local_url, error = %format_args!("{error:#}"), "Failed to bind config server listener");
@@ -415,10 +520,16 @@ async fn main() {
     }
     if !mgr.is_running() {
         panic!(
-            "Failed to bind any config server listener for {} on port {}",
-            cli.config_server_protocol, cli.config_server_port
+            "Failed to bind any config server listener ({})",
+            if cli.config_server_listeners.is_empty() {
+                format!("{} on port {}", cli.config_server_protocol, cli.config_server_port)
+            } else {
+                cli.config_server_listeners.join(", ")
+            }
         );
     }
+    let (join_protocol, join_port) = join_endpoint
+        .unwrap_or_else(|| (config_server_protocol.clone(), cli.config_server_port));
 
     let mgr = Arc::new(mgr);
     let central_service = Arc::new(
@@ -471,8 +582,8 @@ async fn main() {
         feature_flags,
         oidc_config,
         webhook_config,
-        cli.config_server_protocol.clone(),
-        cli.config_server_port,
+        join_protocol,
+        join_port,
         cli.config_server_host.clone(),
     )
     .await
