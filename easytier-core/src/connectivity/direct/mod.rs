@@ -142,7 +142,6 @@ fn listener_rank(mode: P2pDisguiseMode, default_protocol: &str, scheme: &str) ->
     let disguised_rank = match (scheme, udp_first) {
         ("http3", true) | ("wss", false) => 6,
         ("wss", true) | ("http3", false) => 5,
-        ("ws", _) => 4,
         _ => 0,
     };
     if matches!(mode, P2pDisguiseMode::Prefer | P2pDisguiseMode::Only) && disguised_rank > 0 {
@@ -1345,8 +1344,8 @@ mod tests {
 
         assert_eq!(order(Off, "tcp")[0], "tcp");
         assert_eq!(order(Off, "udp")[0], "udp");
-        assert_eq!(order(Prefer, "udp")[..3], ["http3", "wss", "ws"]);
-        assert_eq!(order(Prefer, "tcp")[..3], ["wss", "http3", "ws"]);
+        assert_eq!(order(Prefer, "udp")[..2], ["http3", "wss"]);
+        assert_eq!(order(Prefer, "tcp")[..2], ["wss", "http3"]);
         assert_eq!(order(Disabled, "tcp"), ["tcp", "udp", "quic"]);
         assert_eq!(order(Only, "udp").len(), 3);
         assert!(order(Only, "udp").iter().all(|scheme| ["ws", "wss", "http3"].contains(scheme)));

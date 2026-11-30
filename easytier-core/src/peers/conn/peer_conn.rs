@@ -494,6 +494,10 @@ impl PeerConn {
         self.origin == PeerConnectionOrigin::Attached
     }
 
+    pub(crate) fn origin(&self) -> PeerConnectionOrigin {
+        self.origin
+    }
+
     pub fn is_hole_punched(&self) -> bool {
         matches!(
             self.origin,

@@ -21,7 +21,7 @@ use super::{
     peer_flow::FlowBindings,
 };
 use crate::peers::{
-    PacketRecvChan,
+    PacketRecvChan, PeerConnectionOrigin,
     context::{ArcPeerContext, PeerEvent},
     util::shrink_dashmap,
 };
@@ -50,6 +50,43 @@ fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
         },
         latency,
     )
+}
+
+/// One connection as the redundancy rule sees it.
+pub(super) struct ConnFacts {
+    pub id: PeerConnId,
+    pub origin: PeerConnectionOrigin,
+    pub tunnel_type: String,
+    pub latency_us: u64,
+}
+
+fn is_disguised_tunnel(tunnel_type: &str) -> bool {
+    matches!(tunnel_type, "wss" | "http3")
+}
+
+/// Plain automatic connections that a proven disguised automatic one makes
+/// redundant. Manual and listener connections are kept: the first are what
+/// the user configured, the second may be the other end's own choice.
+pub(super) fn redundant_plain_conns(conns: &[ConnFacts]) -> Vec<PeerConnId> {
+    let automatic = |origin: PeerConnectionOrigin| {
+        matches!(
+            origin,
+            PeerConnectionOrigin::Direct
+                | PeerConnectionOrigin::TcpHolePunch
+                | PeerConnectionOrigin::UdpHolePunch
+        )
+    };
+    let proven = conns.iter().any(|conn| {
+        automatic(conn.origin) && is_disguised_tunnel(&conn.tunnel_type) && conn.latency_us > 0
+    });
+    if !proven {
+        return Vec::new();
+    }
+    conns
+        .iter()
+        .filter(|conn| automatic(conn.origin) && !is_disguised_tunnel(&conn.tunnel_type))
+        .map(|conn| conn.id)
+        .collect()
 }
 
 pub struct Peer {
@@ -157,9 +194,34 @@ impl Peer {
         let conns_copy = conns.clone();
         let default_conn_copy = default_conn.clone();
         let data_active_copy = data_active.clone();
+        let redundancy_context = context.clone();
+        let redundancy_close_sender = close_event_sender.clone();
         let default_conn_clear_task = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 crate::foundation::time::sleep(Duration::from_secs(5)).await;
+                let flags = redundancy_context.flags();
+                if flags.close_redundant_conns_when_disguised
+                    && !flags.p2p_disguise_mode.eq_ignore_ascii_case("disabled")
+                {
+                    let facts = conns_copy
+                        .iter()
+                        .filter(|conn| !conn.is_closed())
+                        .map(|conn| ConnFacts {
+                            id: conn.get_conn_id(),
+                            origin: conn.origin(),
+                            tunnel_type: conn
+                                .get_conn_info()
+                                .tunnel
+                                .map(|tunnel| tunnel.tunnel_type)
+                                .unwrap_or_default(),
+                            latency_us: conn.get_stats().latency_us,
+                        })
+                        .collect::<Vec<_>>();
+                    for conn_id in redundant_plain_conns(&facts) {
+                        tracing::info!(?conn_id, "closing plain connection made redundant by a disguised one");
+                        let _ = redundancy_close_sender.send(conn_id).await;
+                    }
+                }
                 if conns_copy.len() > 1 {
                     default_conn_copy.store(None);
                 }
@@ -650,6 +712,32 @@ mod tests {
             hole_punched.record_latency_for_test(1_000);
             assert!(conn_selection_key(&hole_punched) < conn_selection_key(&regular));
         }
+    }
+
+    #[test]
+    fn disguised_automatic_connection_makes_plain_automatic_ones_redundant() {
+        let fact = |origin, tunnel_type: &str, latency_us| ConnFacts {
+            id: PeerConnId::new_v4(),
+            origin,
+            tunnel_type: tunnel_type.to_owned(),
+            latency_us,
+        };
+        use PeerConnectionOrigin::*;
+        let plain_direct = fact(Direct, "tcp", 500);
+        let plain_punch = fact(UdpHolePunch, "udp", 500);
+        let manual = fact(Manual, "tcp", 500);
+        let listener = fact(Listener, "tcp", 500);
+        let wss = fact(TcpHolePunch, "wss", 800);
+        let expected = vec![plain_direct.id, plain_punch.id];
+        let all = vec![plain_direct, plain_punch, manual, listener, wss];
+        assert_eq!(redundant_plain_conns(&all), expected);
+
+        // A disguised connection without a measured round trip proves nothing.
+        let unproven = vec![fact(Direct, "tcp", 500), fact(TcpHolePunch, "wss", 0)];
+        assert!(redundant_plain_conns(&unproven).is_empty());
+        // A manual disguised connection is not an automatic one.
+        let manual_wss = vec![fact(Direct, "tcp", 500), fact(Manual, "wss", 800)];
+        assert!(redundant_plain_conns(&manual_wss).is_empty());
     }
 
     #[tokio::test]

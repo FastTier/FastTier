@@ -314,9 +314,9 @@ impl Default for PeerPolicyConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum P2pDisguiseMode {
     /// Ask for a disguised transport and fall back to the plain one.
+    #[default]
     Prefer,
     /// Never ask, but accept a peer that asks.
-    #[default]
     Off,
     /// Plain transports only.
     Disabled,
@@ -329,8 +329,8 @@ impl std::str::FromStr for P2pDisguiseMode {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "prefer" => Ok(Self::Prefer),
-            "" | "off" => Ok(Self::Off),
+            "" | "prefer" => Ok(Self::Prefer),
+            "off" => Ok(Self::Off),
             "disabled" => Ok(Self::Disabled),
             "only" => Ok(Self::Only),
             other => anyhow::bail!(

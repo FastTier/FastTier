@@ -236,7 +236,7 @@ certificate is self-signed and not verified, like `wss://`.
 
 ## P2P disguise
 
-The `p2p_disguise_mode` flag (protobuf 50003, default `off`) lets two nodes
+The `p2p_disguise_mode` flag (protobuf 50003, default `prefer`) lets two nodes
 upgrade a TCP hole punch to a disguised transport. `prefer` asks the peer for
 `wss`, `off` does not ask but accepts a peer that asks, `disabled` never uses a
 disguised transport and `only` accepts nothing else and turns UDP hole punching
@@ -246,7 +246,11 @@ field and answers with the plain scheme, so the punch falls back to raw TCP. The
 accepted side serves the punched socket as a TLS/WebSocket server (URL
 parameter `punch_role=server`) while the initiator connects as a client. Direct
 connection ranking prefers `http3` when `default_protocol` is `udp` and `wss`
-otherwise.
+otherwise. With `close_redundant_conns_when_disguised` (50007, default on) a
+direct or hole-punched `wss`/`http3` connection with a measured round trip makes
+the peer's plain direct or hole-punched connections redundant and they are closed
+by the five-second maintenance pass; manual and listener connections are never
+closed this way, and nothing is closed while the mode is `disabled`.
 
 ## Parallel connections
 

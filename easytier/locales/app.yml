@@ -286,6 +286,9 @@ core_clap:
   disable_parallel_connections:
     en: "keep a single tunnel per peer while remembering parallel_connections; either end disabling it is enough"
     zh-CN: "与每个对端只保留一条隧道，同时保留 parallel_connections 的数值；任意一端禁用即生效"
+  close_redundant_conns_when_disguised:
+    en: "once a disguised (wss/http3) automatic connection to a peer has a measured round trip, close that peer's plain automatic connections; manual and listener connections are kept; inactive when p2p_disguise_mode is disabled"
+    zh-CN: "与某节点的 wss/http3 伪装自动连接通过往返验证后，关闭与该节点的普通自动连接；手动连接和监听接入的连接不受影响；p2p_disguise_mode 为 disabled 时不生效"
   instance_recv_bps_limit:
     en: "the maximum total receive bps limit for this instance, default is no limit. unit: BPS (bytes per second)"
     zh-CN: "限制当前网络实例整体入站流量的总接收速率，默认无限制，单位 BPS （字节每秒）"

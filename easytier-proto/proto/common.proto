@@ -108,13 +108,18 @@ message Flags {
   // How automatic peer-to-peer connections use disguised transports (wss
   // after a TCP hole punch, ws/wss/http3 for direct connections): "prefer",
   // "off" (do not ask, but accept a peer asking), "disabled" or "only".
-  string p2p_disguise_mode = 50003 [(easytier.flag) = { default: "off" }];
+  string p2p_disguise_mode = 50003 [(easytier.flag) = { default: "prefer" }];
   // Desired number of physical tunnels to a peer, 1 to 16. When both ends
   // support it the target is the average of the two, rounded half up.
   uint32 parallel_connections = 50005 [(easytier.flag) = { default: "1" }];
   // Keeps a single tunnel per peer while leaving `parallel_connections`
   // untouched. Either end disabling it is enough.
   bool disable_parallel_connections = 50006 [(easytier.flag) = { default: "false" }];
+  // Once a disguised (wss/http3) automatic connection to a peer has proven
+  // itself, close the plain automatic connections to the same peer. Manually
+  // configured and listener connections are never closed this way, and it is
+  // inactive while `p2p_disguise_mode` is "disabled".
+  bool close_redundant_conns_when_disguised = 50007 [(easytier.flag) = { default: "true" }];
 }
 
 
