@@ -280,6 +280,12 @@ core_clap:
   p2p_disguise_mode:
     en: "how direct P2P links are disguised: prefer (ask the peer for wss/http3 style transport), off (do not ask but accept a peer asking), disabled (never use disguised transports), only (require disguised transports and turn UDP hole punching off)"
     zh-CN: "P2P 直连链路的伪装策略：prefer（向对端请求 wss/http3 伪装传输）、off（不主动请求但接受对端请求）、disabled（从不使用伪装传输）、only（只接受伪装传输并关闭 UDP 打洞）"
+  parallel_connections:
+    en: "desired number of physical tunnels to each peer, 1 to 16. When both ends support it the target is the average of the two, rounded half up. Extra tunnels are dialed for manually configured peer URLs and flows are spread over them"
+    zh-CN: "期望与每个对端建立的物理隧道数量，1 到 16。双方都支持时取两端数量的平均值（四舍五入）。额外隧道只为手动配置的对端 URL 建立，流量按流分散到各隧道"
+  disable_parallel_connections:
+    en: "keep a single tunnel per peer while remembering parallel_connections; either end disabling it is enough"
+    zh-CN: "与每个对端只保留一条隧道，同时保留 parallel_connections 的数值；任意一端禁用即生效"
   instance_recv_bps_limit:
     en: "the maximum total receive bps limit for this instance, default is no limit. unit: BPS (bytes per second)"
     zh-CN: "限制当前网络实例整体入站流量的总接收速率，默认无限制，单位 BPS （字节每秒）"

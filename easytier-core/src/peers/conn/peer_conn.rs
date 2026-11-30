@@ -309,6 +309,7 @@ pub struct PeerConn {
     loss_rate_stats: Arc<AtomicU32>,
     liveness: PeerConnLiveness,
     fec: Option<Arc<PeerConnFec>>,
+    parallel_target: Arc<AtomicU32>,
 
     peer_session_store: Arc<PeerSessionStore>,
     my_encrypt_algo: String,
@@ -421,6 +422,7 @@ impl PeerConn {
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
             liveness,
             fec,
+            parallel_target: Arc::new(AtomicU32::new(1)),
 
             peer_session_store,
             my_encrypt_algo,
@@ -428,11 +430,37 @@ impl PeerConn {
     }
 
     fn local_features(&self) -> Vec<String> {
-        let mut features = vec![LIVENESS_ECHO_FEATURE.to_owned()];
+        let mut features = vec![
+            LIVENESS_ECHO_FEATURE.to_owned(),
+            super::parallel::local_feature(&self.context.flags()),
+        ];
         if let Some(fec) = &self.fec {
             features.extend_from_slice(fec.local_features());
         }
         features
+    }
+
+    fn negotiate_parallel_target(&self) {
+        let features = self
+            .info
+            .as_ref()
+            .map(|info| info.features.as_slice())
+            .unwrap_or_default();
+        let target = super::parallel::negotiate(
+            super::parallel::local_wish(&self.context.flags()),
+            features,
+        );
+        self.parallel_target.store(target, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_parallel_target_for_test(&self, target: u32) {
+        self.parallel_target.store(target, Ordering::Relaxed);
+    }
+
+    /// How many physical tunnels this pair agreed on during the handshake.
+    pub fn parallel_target(&self) -> u32 {
+        self.parallel_target.load(Ordering::Relaxed)
     }
 
     fn get_peer_session_store(&self) -> &Arc<PeerSessionStore> {
@@ -1302,6 +1330,7 @@ impl PeerConn {
         if let Some(fec) = &self.fec {
             fec.set_remote_features(&self.info.as_ref().unwrap().features);
         }
+        self.negotiate_parallel_target();
 
         if self.get_peer_id() == self.my_peer_id {
             Err(Error::WaitRespError("peer id conflict".to_owned()))
@@ -1337,6 +1366,7 @@ impl PeerConn {
         if let Some(fec) = &self.fec {
             fec.set_remote_features(&self.info.as_ref().unwrap().features);
         }
+        self.negotiate_parallel_target();
 
         if self.get_peer_id() == self.my_peer_id {
             Err(Error::WaitRespError(

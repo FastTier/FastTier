@@ -248,6 +248,22 @@ parameter `punch_role=server`) while the initiator connects as a client. Direct
 connection ranking prefers `http3` when `default_protocol` is `udp` and `wss`
 otherwise.
 
+## Parallel connections
+
+`parallel_connections` (1 to 16, protobuf 50005, default 1) and
+`disable_parallel_connections` (50006) let two nodes keep several physical
+tunnels to each other. Each end advertises its wish in the handshake `features`
+list as `parallel-conns-v1=<n>` (or `off`), so a peer without the feature keeps
+one tunnel and the official wire format is untouched. The agreed target is the
+average of both wishes rounded half up (1 and 5 give 3); either end disabling it
+gives 1. The end that holds the manual connector URL dials the missing tunnels
+(at most two at a time, with backoff) until the target is met; a lost tunnel is
+dialed again. Business traffic is spread per flow, not per packet: a new flow is
+bound to the member with the fewest live flows among those whose latency is
+within twice the best plus 20 ms, and an active flow never moves, so packets of
+one flow stay ordered and no reorder buffer is needed. Control packets keep using
+the stable default connection.
+
 ## Web configuration consumers
 
 Central network management and an external Console are alternative consumers

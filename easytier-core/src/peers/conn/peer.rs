@@ -9,6 +9,7 @@ use std::{
 use arc_swap::ArcSwapOption;
 use crossbeam_utils::atomic::AtomicCell;
 use dashmap::{DashMap, DashSet};
+use std::collections::HashSet;
 use parking_lot::{Mutex, RwLock};
 
 use tokio::{select, sync::mpsc};
@@ -266,6 +267,59 @@ impl Peer {
         selected
     }
 
+    /// With parallel tunnels agreed, a new flow goes to the member that
+    /// carries the fewest live flows so that load spreads over all of them.
+    /// Members whose latency is far above the best one are left out, since
+    /// a slow path would drag every flow bound to it.
+    fn select_parallel_conn(&self, flows: &FlowBindings) -> Option<ArcPeerConn> {
+        if self.parallel_target() <= 1 {
+            return None;
+        }
+        let members = self
+            .conns
+            .iter()
+            .filter(|conn| !conn.is_closed() && conn.get_stats().latency_us > 0)
+            .map(|conn| conn.value().clone())
+            .collect::<Vec<_>>();
+        if members.len() < 2 {
+            return None;
+        }
+        let best = members
+            .iter()
+            .map(|conn| conn.get_stats().latency_us)
+            .min()?;
+        let limit = best.saturating_mul(2).saturating_add(20_000);
+        let now = Instant::now();
+        members
+            .into_iter()
+            .filter(|conn| conn.get_stats().latency_us <= limit)
+            .min_by_key(|conn| {
+                (
+                    flows.active_flows(&conn.get_conn_id(), now),
+                    conn.get_stats().latency_us,
+                )
+            })
+    }
+
+    /// The tunnel count agreed with this peer, 1 unless every end asked for more.
+    pub(crate) fn parallel_target(&self) -> u32 {
+        self.conns
+            .iter()
+            .filter(|conn| !conn.is_closed())
+            .map(|conn| conn.parallel_target())
+            .max()
+            .unwrap_or(1)
+    }
+
+    /// The agreed tunnel count of the given connections, if any of them is here.
+    pub(crate) fn parallel_target_of(&self, conn_ids: &HashSet<PeerConnId>) -> Option<u32> {
+        self.conns
+            .iter()
+            .filter(|conn| conn_ids.contains(conn.key()) && !conn.is_closed())
+            .map(|conn| conn.parallel_target())
+            .max()
+    }
+
     fn select_flow_conn(&self, key: FlowKey) -> Option<ArcPeerConn> {
         let mut flows = self.flow_bindings.lock();
         let bucket = flows.bucket(key);
@@ -281,7 +335,9 @@ impl Peer {
                 return Some(conn);
             }
         }
-        let conn = self.select_conn()?;
+        let conn = self
+            .select_parallel_conn(&flows)
+            .or_else(|| self.select_conn())?;
         // A collision joins the bucket's active binding rather than evicting an
         // existing flow. This bounds memory without migrating flows under load.
         flows.bind(bucket, conn.get_conn_id(), Instant::now());
@@ -594,6 +650,48 @@ mod tests {
             hole_punched.record_latency_for_test(1_000);
             assert!(conn_selection_key(&hole_punched) < conn_selection_key(&regular));
         }
+    }
+
+    #[tokio::test]
+    async fn parallel_pool_spreads_new_flows_and_skips_slow_members() {
+        let peer = new_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (a, _a_server) = add_connection(&peer, sender.clone(), Some(1_000)).await;
+        let (b, _b_server) = add_connection(&peer, sender.clone(), Some(2_000)).await;
+        let (slow, _slow_server) = add_connection(&peer, sender, Some(900_000)).await;
+        for id in [a, b, slow] {
+            peer.conns.get(&id).unwrap().set_parallel_target_for_test(3);
+        }
+        assert_eq!(peer.parallel_target(), 3);
+
+        let first = flow(1);
+        assert_eq!(peer.select_flow_conn(first).unwrap().get_conn_id(), a);
+        let second = distinct_flow(&peer, first);
+        assert_eq!(peer.select_flow_conn(second).unwrap().get_conn_id(), b);
+        // The slow member never receives a flow, and the existing flows stay put.
+        let third = (1..=u16::MAX)
+            .map(flow)
+            .find(|key| {
+                let flows = peer.flow_bindings.lock();
+                flows.bucket(*key) != flows.bucket(first) && flows.bucket(*key) != flows.bucket(second)
+            })
+            .unwrap();
+        assert_ne!(peer.select_flow_conn(third).unwrap().get_conn_id(), slow);
+        assert_eq!(peer.select_flow_conn(first).unwrap().get_conn_id(), a);
+        assert_eq!(peer.select_flow_conn(second).unwrap().get_conn_id(), b);
+    }
+
+    #[tokio::test]
+    async fn single_target_keeps_every_flow_on_the_best_connection() {
+        let peer = new_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (a, _a_server) = add_connection(&peer, sender.clone(), Some(1_000)).await;
+        let (_b, _b_server) = add_connection(&peer, sender, Some(2_000)).await;
+        assert_eq!(peer.parallel_target(), 1);
+        let first = flow(1);
+        let second = distinct_flow(&peer, first);
+        assert_eq!(peer.select_flow_conn(first).unwrap().get_conn_id(), a);
+        assert_eq!(peer.select_flow_conn(second).unwrap().get_conn_id(), a);
     }
 
     fn distinct_flow(peer: &Peer, existing: FlowKey) -> FlowKey {

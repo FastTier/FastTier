@@ -29,6 +29,17 @@ impl FlowBindings {
         self.hash.hash_one(key) as usize % Self::BUCKETS
     }
 
+    /// Flows still bound to `conn_id` and not yet idle.
+    pub fn active_flows(&self, conn_id: &PeerConnId, now: Instant) -> usize {
+        self.buckets
+            .values()
+            .filter(|binding| {
+                &binding.conn_id == conn_id
+                    && now.duration_since(binding.last_active) < Self::IDLE_TIMEOUT
+            })
+            .count()
+    }
+
     pub fn bind(&mut self, bucket: usize, conn_id: PeerConnId, now: Instant) {
         self.buckets.insert(
             bucket,

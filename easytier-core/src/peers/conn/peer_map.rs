@@ -136,6 +136,20 @@ impl PeerMap {
         self.alive_client_urls.lock().contains_key(url)
     }
 
+    /// How many more tunnels over `url` the agreed parallel target asks for.
+    pub fn client_url_parallel_gap(&self, url: &url::Url) -> usize {
+        let conn_ids = match self.alive_client_urls.lock().get(url) {
+            Some(ids) if !ids.is_empty() => ids.clone(),
+            _ => return 0,
+        };
+        let target = self
+            .peer_map
+            .iter()
+            .find_map(|peer| peer.parallel_target_of(&conn_ids))
+            .unwrap_or(1) as usize;
+        target.saturating_sub(conn_ids.len())
+    }
+
     pub fn get_peer_by_id(&self, peer_id: PeerId) -> Option<Arc<Peer>> {
         self.peer_map.get(&peer_id).map(|v| v.clone())
     }

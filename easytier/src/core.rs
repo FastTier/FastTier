@@ -1199,6 +1199,17 @@ fn cli_command() -> clap::Command {
                     .parse::<easytier_core::config::P2pDisguiseMode>()
                     .map(|_| json!(value))
             }),
+            "parallel_connections" => arg(name, name).value_parser(|value: &str| {
+                value
+                    .parse::<u32>()
+                    .map_err(|error| error.to_string())
+                    .and_then(|count| {
+                        (1..=16)
+                            .contains(&count)
+                            .then(|| json!(count))
+                            .ok_or_else(|| "expected a number from 1 to 16".to_owned())
+                    })
+            }),
             "relay_network_whitelist" => arg(name, name)
                 .value_delimiter(',')
                 .num_args(0..)
@@ -2187,6 +2198,17 @@ enabled = true
             Some("prefer".to_string())
         );
         assert!(parse_flags(&["easytier", "--p2p-disguise-mode", "bogus"]).is_err());
+        let patch = parse_flags(&[
+            "easytier",
+            "--parallel-connections",
+            "4",
+            "--disable-parallel-connections",
+        ])
+        .unwrap();
+        assert_eq!(patch.parallel_connections, Some(4));
+        assert_eq!(patch.disable_parallel_connections, Some(true));
+        assert!(parse_flags(&["easytier", "--parallel-connections", "0"]).is_err());
+        assert!(parse_flags(&["easytier", "--parallel-connections", "17"]).is_err());
         assert!(parse_flags(&["easytier", "--encryption-algorithm", "rot13"]).is_err());
         assert!(parse_flags(&["easytier", "--encryption-algorithm", "des"]).is_err());
 

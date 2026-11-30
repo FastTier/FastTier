@@ -362,6 +362,9 @@ struct ManualConnectorState {
     connectors: DashSet<Url>,
     reconnecting: DashSet<Url>,
     removed: DashSet<Url>,
+    // Extra tunnels of the parallel pool being dialed, one per URL at a time.
+    pool_pending: DashSet<Url>,
+    pool_retries: Mutex<BTreeMap<Url, RetryBackoff>>,
     // The same lock guards the retry schedule and transitions between the sets.
     state_lock: Mutex<BTreeMap<Url, RetryBackoff>>,
 }
@@ -574,6 +577,14 @@ where
                     let Some(peer_manager) = data.peer_manager.upgrade() else {
                         break;
                     };
+                    for url in take_pool_expansions(&data.state, &peer_manager) {
+                        let task_data = data.clone();
+                        reconnect_tasks.spawn(async move {
+                            let interval = task_data.options.reconnect_interval;
+                            let result = reconnect(task_data.clone(), url.clone()).await;
+                            record_pool_result(&task_data.state, &url, result, interval);
+                        });
+                    }
                     for url in take_dead_connectors_for_reconnect(&data.state, |url| client_url_is_alive(&peer_manager, url)) {
                         let task_data = data.clone();
                         let reservation =
@@ -598,6 +609,54 @@ where
         let _state_guard = data.state.state_lock.lock().unwrap();
         restore_interrupted_connectors(&data.state);
     }
+}
+
+/// At most this many extra tunnels are dialed at once across all URLs.
+const MAX_POOL_DIALS: usize = 2;
+
+/// URLs that are connected but still short of the agreed parallel target.
+/// Each is claimed in `pool_pending` until its dial finishes.
+fn take_pool_expansions(state: &ManualConnectorState, peer_manager: &PeerManagerCore) -> Vec<Url> {
+    let now = time::Instant::now();
+    let retries = state.pool_retries.lock().unwrap();
+    let mut claimed = Vec::new();
+    for entry in state.connectors.iter() {
+        if state.pool_pending.len() >= MAX_POOL_DIALS {
+            break;
+        }
+        let url = entry.key();
+        if state.pool_pending.contains(url)
+            || retries.get(url).is_some_and(|retry| now < retry.retry_at)
+            || peer_manager.get_peer_map().client_url_parallel_gap(url) == 0
+        {
+            continue;
+        }
+        state.pool_pending.insert(url.clone());
+        claimed.push(url.clone());
+    }
+    claimed
+}
+
+fn record_pool_result(
+    state: &ManualConnectorState,
+    url: &Url,
+    result: anyhow::Result<()>,
+    interval: Duration,
+) {
+    let mut retries = state.pool_retries.lock().unwrap();
+    match result {
+        Ok(()) => {
+            retries.remove(url);
+        }
+        Err(error) => {
+            let next = RetryBackoff::after_failure(retries.get(url), interval);
+            if !retries.contains_key(url) {
+                tracing::warn!(target: "CORE::INSTANCE::CONNECTION", %url, error = %format_args!("{error:#}"), "parallel tunnel failed; retrying");
+            }
+            retries.insert(url.clone(), next);
+        }
+    }
+    state.pool_pending.remove(url);
 }
 
 fn finish_reconnect_attempt(state: &ManualConnectorState, url: &Url) -> bool {

@@ -109,6 +109,12 @@ message Flags {
   // after a TCP hole punch, ws/wss/http3 for direct connections): "prefer",
   // "off" (do not ask, but accept a peer asking), "disabled" or "only".
   string p2p_disguise_mode = 50003 [(easytier.flag) = { default: "off" }];
+  // Desired number of physical tunnels to a peer, 1 to 16. When both ends
+  // support it the target is the average of the two, rounded half up.
+  uint32 parallel_connections = 50005 [(easytier.flag) = { default: "1" }];
+  // Keeps a single tunnel per peer while leaving `parallel_connections`
+  // untouched. Either end disabling it is enough.
+  bool disable_parallel_connections = 50006 [(easytier.flag) = { default: "false" }];
 }
 
 
