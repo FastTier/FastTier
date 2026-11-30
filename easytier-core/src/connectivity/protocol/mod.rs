@@ -22,7 +22,7 @@ pub(crate) enum ProtocolTransport {
 
 pub(crate) const fn protocol_transport(scheme: &str) -> Option<ProtocolTransport> {
     match scheme.as_bytes() {
-        b"tcp" | b"ws" | b"wss" | b"vless" => Some(ProtocolTransport::Tcp),
+        b"tcp" | b"ws" | b"wss" | b"vless" | b"vmess" => Some(ProtocolTransport::Tcp),
         b"faketcp" => Some(ProtocolTransport::FakeTcp),
         b"udp" => Some(ProtocolTransport::Udp(UdpSessionMode::EasyTierMux)),
         b"wg" => Some(ProtocolTransport::Udp(UdpSessionMode::Classified(
@@ -55,7 +55,7 @@ pub const fn protocol_port_offset(scheme: &str) -> Option<u16> {
 pub const fn protocol_default_port(scheme: &str) -> Option<u16> {
     match scheme.as_bytes() {
         b"ws" => Some(80),
-        b"wss" | b"vless" => Some(443),
+        b"wss" | b"vless" | b"vmess" => Some(443),
         _ => match protocol_port_offset(scheme) {
             Some(offset) => Some(11010 + offset),
             None => None,
@@ -193,6 +193,7 @@ where
     fn supports_scheme(&self, scheme: &str) -> bool {
         match scheme {
             "tcp" | "udp" | "ring" | "vless" => true,
+            "vmess" => cfg!(feature = "aes-gcm"),
             "unix" => self.config.unix,
             "faketcp" => self.config.faketcp,
             _ => self
@@ -243,6 +244,12 @@ where
                 }
                 ConnectedTransport::Udp(_) | ConnectedTransport::ByteStream(_) => {
                     anyhow::bail!("VLESS protocol requires a TCP transport")
+                }
+            },
+            "vmess" => match connected {
+                ConnectedTransport::Tcp(socket) => upgrade_connected_vmess(socket, requested_url).await,
+                ConnectedTransport::Udp(_) | ConnectedTransport::ByteStream(_) => {
+                    anyhow::bail!("VMess protocol requires a TCP transport")
                 }
             },
             "ring" => upgrade_byte_stream(connected),
@@ -323,6 +330,7 @@ impl<TcpSocket: 'static> CoreServerProtocolUpgrader<TcpSocket> {
     fn supports_core_scheme(&self, scheme: &str) -> Option<bool> {
         match scheme {
             "tcp" | "udp" | "ring" | "vless" => Some(true),
+            "vmess" => Some(cfg!(feature = "aes-gcm")),
             "unix" => Some(self.config.unix),
             "faketcp" => Some(self.config.faketcp),
             _ => None,
@@ -355,7 +363,7 @@ where
     }
 
     fn max_pending_tcp_upgrades(&self, scheme: &str) -> Option<NonZeroUsize> {
-        if scheme == "vless" {
+        if scheme == "vless" || (scheme == "vmess" && cfg!(feature = "aes-gcm")) {
             return NonZeroUsize::new(VLESS_MAX_PENDING_UPGRADES);
         }
         self.external
@@ -375,6 +383,9 @@ where
             )),
             "vless" => Ok(ServerProtocolUpgrade::Tunnel(
                 upgrade_accepted_vless(socket, local_url).await?,
+            )),
+            "vmess" => Ok(ServerProtocolUpgrade::Tunnel(
+                upgrade_accepted_vmess(socket, local_url).await?,
             )),
             "udp" | "wg" | "quic" => {
                 anyhow::bail!("{} protocol requires a UDP session", local_url.scheme())
@@ -396,7 +407,7 @@ where
             "udp" => Ok(ServerProtocolUpgrade::Tunnel(upgrade_accepted_udp(
                 session, &local_url,
             )?)),
-            "tcp" | "faketcp" | "vless" => {
+            "tcp" | "faketcp" | "vless" | "vmess" => {
                 anyhow::bail!("{} protocol requires a TCP transport", local_url.scheme())
             }
             "ring" | "unix" => {
@@ -423,7 +434,7 @@ where
             "unix" if self.config.unix => Ok(ServerProtocolUpgrade::Tunnel(
                 raw::upgrade_accepted_byte_stream(socket, local_url, remote_url)?,
             )),
-            "tcp" | "faketcp" | "vless" => {
+            "tcp" | "faketcp" | "vless" | "vmess" => {
                 anyhow::bail!("{} protocol requires a TCP transport", local_url.scheme())
             }
             "udp" | "wg" | "quic" => {
@@ -466,6 +477,62 @@ where
         socket,
         redacted_vless_url(&local_url),
     )?)
+}
+
+#[cfg(feature = "aes-gcm")]
+async fn upgrade_connected_vmess<TcpSocket>(
+    socket: TcpSocket,
+    requested_url: Url,
+) -> anyhow::Result<Box<dyn Tunnel>>
+where
+    TcpSocket: VirtualTcpSocket,
+{
+    use crate::tunnel::vmess;
+    let config =
+        vless::VlessClientConfig::from_url(&requested_url).map_err(anyhow::Error::msg)?;
+    let socket = vmess::connect(socket, &config.uuid, &config.dest).await?;
+    Ok(raw::upgrade_connected_tcp(
+        socket,
+        redacted_vless_url(&requested_url),
+    )?)
+}
+
+#[cfg(not(feature = "aes-gcm"))]
+async fn upgrade_connected_vmess<TcpSocket>(
+    _socket: TcpSocket,
+    _requested_url: Url,
+) -> anyhow::Result<Box<dyn Tunnel>> {
+    anyhow::bail!("VMess requires the aes-gcm feature")
+}
+
+#[cfg(feature = "aes-gcm")]
+async fn upgrade_accepted_vmess<TcpSocket>(
+    socket: TcpSocket,
+    local_url: Url,
+) -> anyhow::Result<Box<dyn Tunnel>>
+where
+    TcpSocket: VirtualTcpSocket,
+{
+    use crate::tunnel::vmess;
+    let allowed = vless::listener_uuids(&local_url).map_err(anyhow::Error::msg)?;
+    let (socket, _dest) = crate::foundation::time::timeout(
+        VLESS_HANDSHAKE_TIMEOUT,
+        vmess::accept(socket, &allowed),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("vmess handshake timed out"))??;
+    Ok(raw::upgrade_accepted_tcp_with_local_url(
+        socket,
+        redacted_vless_url(&local_url),
+    )?)
+}
+
+#[cfg(not(feature = "aes-gcm"))]
+async fn upgrade_accepted_vmess<TcpSocket>(
+    _socket: TcpSocket,
+    _local_url: Url,
+) -> anyhow::Result<Box<dyn Tunnel>> {
+    anyhow::bail!("VMess requires the aes-gcm feature")
 }
 
 pub(crate) async fn upgrade_accepted_tcp<TcpSocket>(
@@ -863,6 +930,62 @@ mod tests {
 
         for info in [client_tunnel.info().unwrap(), server_tunnel.info().unwrap()] {
             assert_eq!(info.tunnel_type, "vless");
+            for url in [info.local_addr, info.remote_addr, info.resolved_remote_addr]
+                .into_iter()
+                .flatten()
+            {
+                assert!(!url.url.contains(id), "credential leaked in {}", url.url);
+            }
+        }
+
+        let (mut client_stream, mut client_sink) = client_tunnel.split();
+        let (mut server_stream, mut server_sink) = server_tunnel.split();
+        client_sink.send(ZCPacket::new_with_payload(b"ping")).await.unwrap();
+        let got = server_stream.next().await.unwrap().unwrap();
+        assert_eq!(got.payload(), b"ping");
+        server_sink.send(ZCPacket::new_with_payload(b"pong")).await.unwrap();
+        let got = client_stream.next().await.unwrap().unwrap();
+        assert_eq!(got.payload(), b"pong");
+    }
+
+    #[cfg(feature = "aes-gcm")]
+    #[tokio::test]
+    async fn vmess_tunnel_round_trips_packets_and_hides_credentials() {
+        use crate::packet::ZCPacket;
+        use futures::{SinkExt, StreamExt};
+
+        let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let client_upgrader = CoreClientProtocolUpgrader::<DuplexTcpSocket>::new(
+            CoreClientProtocolConfig::default(),
+        );
+        let server_upgrader = CoreServerProtocolUpgrader::<DuplexTcpSocket>::new(
+            CoreServerProtocolConfig::default(),
+        );
+        assert!(client_upgrader.supports_scheme("vmess"));
+        assert!(server_upgrader.supports_scheme("vmess"));
+        assert!(server_upgrader.max_pending_tcp_upgrades("vmess").is_some());
+
+        let (client_socket, server_socket) = duplex_pair();
+        let server_url: Url = format!("vmess://0.0.0.0:11015?uuid={id}").parse().unwrap();
+        let server = tokio::spawn(async move {
+            server_upgrader
+                .upgrade_tcp(server_socket, server_url)
+                .await
+                .unwrap()
+        });
+        let client_tunnel = client_upgrader
+            .upgrade_client(
+                ConnectedTransport::Tcp(client_socket),
+                format!("vmess://{id}@relay.example.com:11015").parse().unwrap(),
+            )
+            .await
+            .unwrap();
+        let ServerProtocolUpgrade::Tunnel(server_tunnel) = server.await.unwrap() else {
+            panic!("vmess must produce a tunnel");
+        };
+
+        for info in [client_tunnel.info().unwrap(), server_tunnel.info().unwrap()] {
+            assert_eq!(info.tunnel_type, "vmess");
             for url in [info.local_addr, info.remote_addr, info.resolved_remote_addr]
                 .into_iter()
                 .flatten()

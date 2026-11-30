@@ -164,6 +164,20 @@ listener. Tunnel metadata never contains the UUID. There is no flow/XTLS,
 TLS or Reality layer; the EasyTier peer encryption is what protects the
 payload, and VLESS only supplies the framing and access control.
 
+## VMess transport
+
+`tunnel/vmess` is the VMess counterpart (Xray-compatible AEAD header, alterId
+0, AES-128-GCM body with chunk masking and global padding, TCP command only).
+It reuses the VLESS URL forms: listeners take `vmess://0.0.0.0:port?uuid=...`,
+clients take `vmess://<uuid>@host:port[?dest=host:port]`. The server checks
+every allowed UUID against the auth id so timing does not reveal which one
+matched, and accepts a +-120 s clock skew. The legacy MD5-timestamp
+authentication, other body ciphers and UDP/mux commands are not implemented.
+The module is gated on the `aes-gcm` feature (it needs AES and SHA-3); without
+it the scheme is reported as unsupported. Tunnel metadata never contains the
+UUID. It interoperates with Xray in both directions (manual `xray_interop`
+test).
+
 ## Web configuration consumers
 
 Central network management and an external Console are alternative consumers

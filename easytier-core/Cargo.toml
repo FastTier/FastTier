@@ -95,6 +95,11 @@ lzokay-native = { version = "0.2", optional = true }
 # Match snow 0.10's AEAD generation to share aead, cipher and crypto-common.
 # Upgrade together with snow rather than pulling in a second crypto stack.
 aes-gcm = { version = "0.10.3", optional = true }
+# VMess AEAD (tunnel/vmess) key derivation and chunk framing.
+aes = { version = "0.8.4", optional = true }
+crc32fast = { version = "1.5", optional = true }
+md-5 = { version = "0.10.6", optional = true }
+sha3 = { version = "0.10.8", optional = true }
 chacha20poly1305 = { version = "0.10.1", optional = true }
 openssl = { version = "0.10", optional = true, features = ["vendored"] }
 
@@ -111,7 +116,7 @@ tokio = { workspace = true, features = ["net"] }
 
 [features]
 default = ["aes-gcm", "endpoint-discovery", "extended-services", "management", "tcp-hole-punch"]
-aes-gcm = ["dep:aes-gcm"]
+aes-gcm = ["dep:aes-gcm", "dep:aes", "dep:crc32fast", "dep:md-5", "dep:sha3"]
 browser-config = ["config-write", "easytier-proto/api", "easytier-proto/json-rpc"]
 chacha20 = ["dep:chacha20poly1305"]
 openssl-crypto = ["dep:openssl"]

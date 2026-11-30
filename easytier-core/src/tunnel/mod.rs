@@ -27,6 +27,8 @@ pub mod stats;
 pub mod tcp;
 pub mod udp;
 pub mod vless;
+#[cfg(feature = "aes-gcm")]
+pub mod vmess;
 pub mod web_security;
 pub mod wrapper;
 
