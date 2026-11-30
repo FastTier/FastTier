@@ -21,7 +21,7 @@ use crate::config::{
 };
 
 fn parse_mapped_listener_urls(mapped_listeners: &[String]) -> Result<Vec<url::Url>, anyhow::Error> {
-    MappedListenerPolicy::new(["tcp", "udp", "wg", "quic", "ws", "wss", "vless", "vmess", "faketcp"])
+    MappedListenerPolicy::new(["tcp", "udp", "wg", "quic", "http3", "ws", "wss", "vless", "vmess", "faketcp"])
         .parse_urls(mapped_listeners)
 }
 

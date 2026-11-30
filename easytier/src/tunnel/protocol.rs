@@ -177,6 +177,7 @@ mod tests {
         assert_eq!(external.supports_scheme("wss"), cfg!(feature = "websocket"));
         assert_eq!(external.supports_scheme("wg"), cfg!(feature = "wireguard"));
         assert_eq!(external.supports_scheme("quic"), cfg!(feature = "quic"));
+        assert_eq!(external.supports_scheme("http3"), cfg!(feature = "http3"));
 
         let upgrader = runtime_client_protocol_upgrader(global_ctx.clone());
 

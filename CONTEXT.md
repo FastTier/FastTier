@@ -222,6 +222,18 @@ never reach the server. With neither flag set the upgrade request is the
 stock one, so officially built nodes and reverse proxies keep working. The
 flags use protobuf numbers from 50001 on to stay clear of upstream numbering.
 
+## HTTP/3 transport
+
+`http3://` carries EasyTier packets in the body of one streaming POST on a real
+QUIC v1 / TLS 1.3 connection with the standard `h3` ALPN (the `h3` and
+`h3-quinn` crates), so it is distinct from the custom-crypto `quic://`
+transport. It is the same UDP session class as `quic://` and therefore needs
+its own port: the default is 11014 and it is never part of the default
+listener set (`-l http3://0.0.0.0:11014`). The `sni`, `traffic_disguise` flags
+and the `sni=`, `host=`, `path=`, `ua=`, `lang=` URL parameters apply exactly as
+for WebSocket. Requests other than the tunnel POST get a plain 404. The
+certificate is self-signed and not verified, like `wss://`.
+
 ## Web configuration consumers
 
 Central network management and an external Console are alternative consumers

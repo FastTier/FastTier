@@ -28,7 +28,7 @@ pub(crate) const fn protocol_transport(scheme: &str) -> Option<ProtocolTransport
         b"wg" => Some(ProtocolTransport::Udp(UdpSessionMode::Classified(
             crate::socket::udp::UdpSessionProtocol::WireGuard,
         ))),
-        b"quic" => Some(ProtocolTransport::Udp(UdpSessionMode::Classified(
+        b"quic" | b"http3" => Some(ProtocolTransport::Udp(UdpSessionMode::Classified(
             crate::socket::udp::UdpSessionProtocol::Quic,
         ))),
         _ => None,
@@ -56,6 +56,8 @@ pub const fn protocol_default_port(scheme: &str) -> Option<u16> {
     match scheme.as_bytes() {
         b"ws" => Some(80),
         b"wss" | b"vless" | b"vmess" => Some(443),
+        // Never part of the default listener set, so it has no port offset.
+        b"http3" => Some(11014),
         _ => match protocol_port_offset(scheme) {
             Some(offset) => Some(11010 + offset),
             None => None,
@@ -387,7 +389,7 @@ where
             "vmess" => Ok(ServerProtocolUpgrade::Tunnel(
                 upgrade_accepted_vmess(socket, local_url).await?,
             )),
-            "udp" | "wg" | "quic" => {
+            "udp" | "wg" | "quic" | "http3" => {
                 anyhow::bail!("{} protocol requires a UDP session", local_url.scheme())
             }
             "ring" | "unix" => {
@@ -437,7 +439,7 @@ where
             "tcp" | "faketcp" | "vless" | "vmess" => {
                 anyhow::bail!("{} protocol requires a TCP transport", local_url.scheme())
             }
-            "udp" | "wg" | "quic" => {
+            "udp" | "wg" | "quic" | "http3" => {
                 anyhow::bail!("{} protocol requires a UDP session", local_url.scheme())
             }
             "unix" => anyhow::bail!("unsupported server protocol upgrader: unix"),
@@ -597,6 +599,9 @@ mod tests {
             assert_eq!(protocol_default_port(scheme), Some(port));
         }
         assert_eq!(protocol_default_port("ring"), None);
+        assert_eq!(protocol_port_offset("http3"), None);
+        assert_eq!(protocol_default_port("http3"), Some(11014));
+        assert!(protocol_uses_udp("http3"));
     }
 
     struct MockTcpSocket;

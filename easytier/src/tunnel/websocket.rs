@@ -182,7 +182,7 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
     }
 }
 
-fn get_insecure_tls_client_config() -> rustls::ClientConfig {
+pub(crate) fn get_insecure_tls_client_config() -> rustls::ClientConfig {
     // Library callers may not have initialized a process-wide provider.
     // Use the same explicit backend for TLS and signature verification.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -197,7 +197,7 @@ fn get_insecure_tls_client_config() -> rustls::ClientConfig {
     config
 }
 
-fn get_insecure_tls_cert<'a>() -> (
+pub(crate) fn get_insecure_tls_cert<'a>() -> (
     Vec<rustls::pki_types::CertificateDer<'a>>,
     rustls::pki_types::PrivateKeyDer<'a>,
 ) {

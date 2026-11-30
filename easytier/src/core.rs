@@ -580,6 +580,21 @@ impl Cli {
             }
 
             let (scheme, rest) = l.split_once(':').unwrap_or((&l, ""));
+            // Opt-in transports are never part of the default listener set.
+            if let Some(&extra) = EXTRA_LISTENER_SCHEMES.iter().find(|extra| **extra == scheme) {
+                let default_port = easytier_core::connectivity::protocol::protocol_default_port(extra)
+                    .expect("extra listener schemes have core protocol metadata");
+                if rest.is_empty() {
+                    parsed.push(format!("{extra}://0.0.0.0:{default_port}"));
+                } else if let Ok(port) = rest.parse::<u16>() {
+                    parsed.push(format!("{extra}://0.0.0.0:{port}"));
+                } else if l.parse::<url::Url>()?.has_authority() {
+                    parsed.push(l);
+                } else {
+                    anyhow::bail!("invalid listener: {}", l);
+                }
+                continue;
+            }
             let Ok(scheme) = scheme.parse::<IpScheme>() else {
                 anyhow::bail!("invalid listener: {}", l);
             };
@@ -607,6 +622,8 @@ impl Cli {
         Ok(parsed)
     }
 }
+
+const EXTRA_LISTENER_SCHEMES: &[&str] = &["vless", "vmess", "http3"];
 
 impl NetworkOptions {
     fn parse_vpn_portal_listener(value: &str) -> anyhow::Result<SocketAddr> {
@@ -1781,6 +1798,27 @@ mod tests {
                 assert_eq!(config.get_flags_patch().multi_thread_count, None);
             }
         }
+    }
+
+    #[test]
+    fn opt_in_transports_are_accepted_as_explicit_listeners() {
+        assert_eq!(
+            Cli::parse_listeners(
+                false,
+                vec![
+                    "http3".to_string(),
+                    "vless:4443".to_string(),
+                    "vmess://127.0.0.1:2000".to_string(),
+                ]
+            )
+            .unwrap(),
+            vec![
+                "http3://0.0.0.0:11014",
+                "vless://0.0.0.0:4443",
+                "vmess://127.0.0.1:2000"
+            ]
+        );
+        assert!(Cli::parse_listeners(false, vec!["bogus://1.2.3.4:1".to_string()]).is_err());
     }
 
     #[test]

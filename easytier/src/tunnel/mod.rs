@@ -20,6 +20,9 @@ pub mod quic;
 #[cfg(feature = "websocket")]
 pub mod websocket;
 
+#[cfg(feature = "http3")]
+pub mod http3;
+
 pub fn build_url_from_socket_addr(addr: &String, scheme: &str) -> url::Url {
     if let Ok(sock_addr) = addr.parse::<SocketAddr>() {
         let url_str = format!("{}://0.0.0.0", scheme);
