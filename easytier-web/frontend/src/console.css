@@ -30,14 +30,15 @@
 
 .console-sidebar { position: fixed; inset: 0 auto 0 0; width: 208px; display: flex; flex-direction: column; padding: 30px 16px 20px; background: var(--console-panel); border-right: 1px solid var(--console-border); z-index: 20; }
 .console-brand { display: flex; gap: 10px; align-items: center; padding: 0 12px 36px; font-size: 21px; font-weight: 650; letter-spacing: -.6px; }
-.console-brand img { width: 34px; height: 34px; }
-.brand-caption { display: block; font-size: 11px; font-weight: 450; letter-spacing: .03em; color: var(--console-muted); }
+.console-brand img { width: 34px; height: 34px; flex: none; }
+.brand-caption { display: block; font-size: 11px; font-weight: 450; letter-spacing: 0; color: var(--console-muted); white-space: nowrap; }
 .nav-caption { padding: 0 12px 10px; color: var(--console-muted); font-size: 11px; font-weight: 600; }
+.console-navigation + .nav-caption { margin-top: 24px; }
 .console-navigation.p-menu { min-width: 0; background: transparent; border: 0; }
 .console-navigation .p-menu-list { padding: 0; gap: 5px; }
 .console-navigation a { display: flex; gap: 12px; align-items: center; border-radius: 6px; padding: 11px 12px; color: var(--p-text-muted-color); font-weight: 500; transition: background-color .15s, color .15s; }
 .console-navigation a:hover { background: var(--p-content-hover-background); color: var(--p-text-color); }
-.console-navigation a.is-active { color: var(--p-primary-color); background: var(--p-highlight-background); }
+.console-navigation a.is-active { color: var(--p-primary-color); background: var(--p-highlight-background); font-weight: 600; }
 .console-navigation .pi { font-size: 15px; }
 .console-navigation a.nav-child { padding-left: 34px; }
 .console-navigation a.nav-child .pi { font-size: 12px; opacity: .85; }

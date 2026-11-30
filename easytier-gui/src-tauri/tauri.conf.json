@@ -23,7 +23,8 @@
       }
     }
   },
-  "productName": "easytier-gui",
+  "productName": "FastTier",
+  "mainBinaryName": "easytier-gui",
   "version": "2.7.1",
   "identifier": "com.kkrainbow.easytier",
   "plugins": {
@@ -34,7 +35,7 @@
   "app": {
     "windows": [
       {
-        "title": "easytier-gui",
+        "title": "FastTier",
         "width": 800,
         "height": 600
       }

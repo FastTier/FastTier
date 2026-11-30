@@ -1,4 +1,6 @@
-# EasyTier
+<p align="center"><img src="assets/fasttier-logo.svg" width="96" alt="FastTier"></p>
+
+<h1 align="center">FastTier</h1>
 
 [![Github release](https://img.shields.io/github/v/tag/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/releases)
 [![GitHub](https://img.shields.io/github/license/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/blob/main/LICENSE)
@@ -11,7 +13,7 @@
 
 [简体中文](/README_CN.md) | [English](/README.md)
 
-> ✨ 一个由 Rust 和 Tokio 驱动的简单、安全、去中心化的异地组网方案
+> ✨ FastTier：让一切设备，更快互联。基于开源项目 [EasyTier](https://github.com/EasyTier/EasyTier)，由 Rust 和 Tokio 驱动的安全、去中心化组网方案。
 
 <p align="center">
 <img src="assets/config-page.png" width="300" alt="配置页面">

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Button, ConfirmPopup, Divider, IftaLabel, Menu, Message, Select, Tag, useConfirm, useToast, type VirtualScrollerLazyEvent } from 'primevue';
+import { Button, ConfirmPopup, Menu, Message, Select, useConfirm, useToast, type VirtualScrollerLazyEvent } from 'primevue';
 import { computed, onMounted, onUnmounted, Ref, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import * as Api from '../modules/api';
@@ -470,155 +470,105 @@ onUnmounted(() => {
         <input type="file" @change="handleFileUpload" class="hidden" accept="application/toml" ref="configFile" />
         <ConfirmPopup></ConfirmPopup>
 
-        <!-- 网络选择和操作按钮始终在同一行 -->
-        <div class="network-header mb-3">
-            <div class="flex flex-row justify-between items-center gap-2" style="align-items: center;">
-                <!-- 网络选择 -->
-                <div class="flex-1 min-w-0">
-                    <IftaLabel class="w-full">
-                        <Select v-model="selectedInstanceId" :options="instanceList" optionLabel="uuid" class="w-full"
-                            inputId="dd-inst-id" :placeholder="t('web.device_management.select_network')"
-                            :pt="{ root: { class: 'network-select-container' } }" :virtualScrollerOptions="{
-                                lazy: true,
-                                onLazyLoad: onLazyLoadNetworkMetas,
-                                itemSize: 60,
-                                delay: 50
-                            }">
-                            <template #value="slotProps">
-                                <div v-if="slotProps.value" class="flex items-center content-center min-w-0">
-                                    <div class="mr-4 flex-col min-w-0 flex-1">
-                                        <span class="truncate block">
-                                            &nbsp;
-                                            <span v-if="slotProps.value.meta">
-                                                {{ slotProps.value.meta.network_name }} ({{ slotProps.value.uuid }})
-                                            </span>
-                                            <span v-else>
-                                                {{ slotProps.value.uuid }}
-                                            </span>
-                                        </span>
-                                    </div>
-                                    <Tag class="my-auto leading-3 shrink-0"
-                                        :severity="isRunning(slotProps.value.uuid) ? 'success' : 'info'"
-                                        :value="t(isRunning(slotProps.value.uuid) ? 'network_running' : 'network_stopped')" />
-                                </div>
-                                <span v-else>
-                                    {{ slotProps.placeholder }}
-                                </span>
-                            </template>
-                            <template #option="slotProps">
-                                <div class="flex flex-col items-start content-center max-w-full">
-                                    <div class="flex items-center min-w-0">
-                                        <div class="mr-4 min-w-0 flex-1">
-                                            <span class="truncate block">{{ t('network_name') }}: {{
-                                                slotProps.option.meta?.network_name ?? slotProps.option.uuid }}</span>
-                                        </div>
-                                        <Tag class="my-auto leading-3 shrink-0"
-                                            :severity="isRunning(slotProps.option.uuid) ? 'success' : 'info'"
-                                            :value="t(isRunning(slotProps.option.uuid) ? 'network_running' : 'network_stopped')" />
-                                    </div>
-                                    <div class="max-w-full overflow-hidden text-ellipsis text-gray-500">
-                                        {{ slotProps.option.uuid }}
-                                    </div>
-                                </div>
-                            </template>
-                        </Select>
-                        <label class="network-label mr-2 font-medium" for="dd-inst-id">{{
-                            t('web.device_management.network') }}</label>
-                    </IftaLabel>
-                </div>
-
-                <!-- 简化的按钮区域 - 无论屏幕大小都显示 -->
-                <div class="flex gap-2 shrink-0 button-container items-center">
-                    <!-- Create/Cancel button based on state -->
-                    <Button v-if="!isEditingNetwork" @click="newNetwork" icon="pi pi-plus"
-                        :label="screenWidth > 640 ? t('web.device_management.create_new') : undefined"
-                        :class="['create-button', screenWidth <= 640 ? 'p-button-icon-only' : '']"
-                        :style="screenWidth <= 640 ? 'width: 3rem !important; height: 3rem !important; font-size: 1.2rem' : ''"
-                        :tooltip="screenWidth <= 640 ? t('web.device_management.create_network') : undefined"
-                        tooltipOptions="{ position: 'bottom' }" severity="primary" />
-
-                    <Button v-else @click="cancelEditNetwork" icon="pi pi-times"
-                        :label="screenWidth > 640 ? t('web.device_management.cancel_edit') : undefined"
-                        :class="['cancel-button', screenWidth <= 640 ? 'p-button-icon-only' : '']"
-                        :style="screenWidth <= 640 ? 'width: 3rem !important; height: 3rem !important; font-size: 1.2rem' : ''"
-                        :tooltip="screenWidth <= 640 ? t('web.device_management.cancel_edit') : undefined"
-                        tooltipOptions="{ position: 'bottom' }" severity="secondary" />
-
-                    <!-- More actions menu -->
-                    <Menu ref="menuRef" :model="actionMenu" :popup="true" />
-                    <Button v-if="!isEditingNetwork && selectedInstanceId" icon="pi pi-ellipsis-v"
-                        class="p-button-rounded flex items-center justify-center" severity="help"
-                        style="width: 3rem !important; height: 3rem !important; font-size: 1.2rem"
-                        @click="menuRef.toggle($event)" :aria-label="t('web.device_management.more_actions')"
-                        :tooltip="t('web.device_management.more_actions')" tooltipOptions="{ position: 'bottom' }" />
-                </div>
+        <header class="network-header">
+            <div class="network-select">
+                <Select v-model="selectedInstanceId" :options="instanceList" optionLabel="uuid" class="w-full"
+                    inputId="dd-inst-id" :placeholder="t('web.device_management.select_network')"
+                    :aria-label="t('web.device_management.network')"
+                    :pt="{ root: { class: 'network-select-container' } }" :virtualScrollerOptions="{
+                        lazy: true,
+                        onLazyLoad: onLazyLoadNetworkMetas,
+                        itemSize: 60,
+                        delay: 50
+                    }">
+                    <template #value="slotProps">
+                        <div v-if="slotProps.value" class="network-option">
+                            <span class="network-state" :class="{ 'is-on': isRunning(slotProps.value.uuid) }"
+                                aria-hidden="true"></span>
+                            <span class="network-option-name">{{ slotProps.value.meta?.network_name ?? slotProps.value.uuid }}</span>
+                            <span v-if="slotProps.value.meta" class="network-option-id">{{ slotProps.value.uuid.slice(0, 8) }}</span>
+                            <span class="network-option-status">{{ t(isRunning(slotProps.value.uuid) ? 'network_running' : 'network_stopped') }}</span>
+                        </div>
+                        <span v-else class="network-placeholder">
+                            {{ slotProps.placeholder }}
+                        </span>
+                    </template>
+                    <template #option="slotProps">
+                        <div class="network-option network-option-block">
+                            <span class="network-state" :class="{ 'is-on': isRunning(slotProps.option.uuid) }"
+                                aria-hidden="true"></span>
+                            <div class="min-w-0 flex-1">
+                                <span class="network-option-name block truncate">{{ slotProps.option.meta?.network_name ?? slotProps.option.uuid }}</span>
+                                <span class="network-option-id block truncate">{{ slotProps.option.uuid }}</span>
+                            </div>
+                            <span class="network-option-status">{{ t(isRunning(slotProps.option.uuid) ? 'network_running' : 'network_stopped') }}</span>
+                        </div>
+                    </template>
+                </Select>
             </div>
-        </div>
 
-        <!-- Main Content Area -->
+            <div class="button-container">
+                <Button v-if="needShowNetworkStatus" @click="stopNetwork" :disabled="!currentNetworkControl.deletable.value"
+                    severity="danger" outlined icon="pi pi-power-off"
+                    :label="screenWidth > 640 ? t('web.device_management.disable_network') : undefined"
+                    :aria-label="t('web.device_management.disable_network')"
+                    :class="screenWidth <= 640 ? 'p-button-icon-only' : ''" />
+
+                <Button v-if="!isEditingNetwork" @click="newNetwork" icon="pi pi-plus"
+                    :label="screenWidth > 640 ? t('web.device_management.create_new') : undefined"
+                    :aria-label="t('web.device_management.create_network')"
+                    :class="['create-button', screenWidth <= 640 ? 'p-button-icon-only' : '']"
+                    severity="primary" />
+
+                <Button v-else @click="cancelEditNetwork" icon="pi pi-times"
+                    :label="screenWidth > 640 ? t('web.device_management.cancel_edit') : undefined"
+                    :aria-label="t('web.device_management.cancel_edit')"
+                    :class="['cancel-button', screenWidth <= 640 ? 'p-button-icon-only' : '']"
+                    severity="secondary" />
+
+                <Menu ref="menuRef" :model="actionMenu" :popup="true" />
+                <Button v-if="!isEditingNetwork && selectedInstanceId" icon="pi pi-ellipsis-v"
+                    class="more-button" severity="secondary" text
+                    @click="menuRef.toggle($event)" :aria-label="t('web.device_management.more_actions')" />
+            </div>
+        </header>
+
         <div class="network-content">
-            <!-- Network Creation Form -->
             <div v-if="isEditingNetwork || networkIsDisabled" class="network-creation-container">
-                <div class="network-creation-header flex items-center gap-2 mb-3">
-                    <i class="pi pi-plus-circle text-primary text-xl"></i>
-                    <h2 class="text-xl font-medium">{{ t('web.device_management.edit_network') }}</h2>
+                <div class="network-creation-header">
+                    <h2>{{ t('web.device_management.edit_network') }}</h2>
+                    <div class="network-creation-actions">
+                        <Button @click="showConfigEditDialog = true" icon="pi pi-file-edit" size="small"
+                            :label="t('web.device_management.edit_as_file')" severity="secondary" outlined />
+                        <Button @click="importConfig" icon="pi pi-upload" size="small"
+                            :label="t('web.device_management.import_config')" severity="secondary" outlined />
+                        <Button v-if="networkIsDisabled" @click="saveNetworkConfig" :disabled="!currentNetworkConfig"
+                            icon="pi pi-save" size="small" :label="t('web.device_management.save_config')"
+                            severity="success" />
+                    </div>
                 </div>
-
-                <div class="w-full flex gap-2 flex-wrap justify-start mb-3">
-                    <Button @click="showConfigEditDialog = true" icon="pi pi-file-edit"
-                        :label="t('web.device_management.edit_as_file')" iconPos="left" severity="secondary" />
-                    <Button @click="importConfig" icon="pi pi-upload" :label="t('web.device_management.import_config')"
-                        iconPos="left" severity="help" />
-                    <Button v-if="networkIsDisabled" @click="saveNetworkConfig" :disabled="!currentNetworkConfig"
-                        icon="pi pi-save" :label="t('web.device_management.save_config')" iconPos="left"
-                        severity="success" />
-                </div>
-
-                <Divider />
 
                 <Config :cur-network="currentNetworkConfig" :config-invalid="!currentNetworkConfig"
                     @run-network="saveAndRunNewNetwork"></Config>
             </div>
 
-            <!-- Network Status (for running networks) -->
             <div v-else-if="needShowNetworkStatus" class="network-status-container">
-                <div class="network-status-header flex items-center gap-2 mb-3">
-                    <i class="pi pi-chart-line text-primary text-xl"></i>
-                    <h2 class="text-xl font-medium">{{ t('web.device_management.network_status') }}</h2>
-                </div>
-
                 <Status v-if="curNetworkInfo && curNetworkInfo.error_msg === ''" v-bind:cur-network-inst="curNetworkInfo"
-                    :api="api" :readonly="!currentNetworkControl.editable.value"
-                    class="mb-4">
+                    :api="api" :readonly="!currentNetworkControl.editable.value">
                 </Status>
-                <Message v-else-if="curNetworkInfo?.error_msg" severity="error" class="mb-4">{{
+                <Message v-else-if="curNetworkInfo?.error_msg" severity="error">{{
                     curNetworkInfo.error_msg }}</Message>
-                <Message v-else severity="info" class="mb-4">{{ t('web.device_management.loading_network_status') }}
+                <Message v-else severity="info">{{ t('web.device_management.loading_network_status') }}
                 </Message>
-
-                <div class="text-center mt-4">
-                    <Button @click="stopNetwork" :disabled="!currentNetworkControl.deletable.value"
-                        :label="t('web.device_management.disable_network')" severity="danger" icon="pi pi-power-off"
-                        iconPos="left" />
-                </div>
             </div>
 
-            <!-- Empty State -->
-            <div v-else class="empty-state flex flex-col items-center py-12">
-                <i class="pi pi-sitemap text-5xl text-secondary mb-4 opacity-50"></i>
-                <div class="text-xl text-center font-medium mb-3">{{ t('web.device_management.no_network_selected') }}
-                </div>
-                <p class="text-secondary text-center mb-6 max-w-md">
-                    {{ t('web.device_management.select_existing_network_or_create_new') }}
-                </p>
-                <Button @click="newNetwork" :label="t('web.device_management.create_network')" icon="pi pi-plus"
-                    iconPos="left" />
+            <div v-else class="empty-state">
+                <div class="empty-state-icon" aria-hidden="true"><i class="pi pi-sitemap"></i></div>
+                <h2>{{ t('web.device_management.no_network_selected') }}</h2>
+                <p>{{ t('web.device_management.select_existing_network_or_create_new') }}</p>
+                <Button @click="newNetwork" :label="t('web.device_management.create_network')" icon="pi pi-plus" />
             </div>
         </div>
-
-        <!-- Keep only the config edit dialogs -->
-        <!-- <ConfigEditDialog v-if="networkIsDisabled" v-model:visible="showCreateNetworkDialog"
-            :cur-network="currentNetworkConfig" :generate-config="generateConfig" :save-config="saveConfig" /> -->
 
         <ConfigEditDialog v-model:visible="showConfigEditDialog" :cur-network="currentNetworkConfig"
             :generate-config="generateConfig" :save-config="syncTomlConfig" />
@@ -630,27 +580,157 @@ onUnmounted(() => {
     height: 100%;
     display: flex;
     flex-direction: column;
-    /* hosts that mount this full-page (easytier-gui) have no padding of
-       their own, so keep a safe inset here; panel chrome stays with hosts */
-    padding: 0.75rem;
+    gap: 16px;
+    /* hosts that mount this full-page (the app) have no padding of their own,
+       so keep a safe inset here; panel chrome stays with hosts */
+    padding: 16px;
+}
+
+.network-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.network-select {
+    flex: 1;
+    min-width: 0;
 }
 
 .network-content {
     flex: 1;
     overflow-y: auto;
+    min-height: 0;
 }
 
-/* 按钮样式 */
 .button-container {
-    gap: 0.5rem;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
 }
 
 .create-button {
     font-weight: 600;
-    min-width: 3rem;
 }
 
-/* 菜单样式定制 */
+.more-button {
+    width: 2.5rem;
+    height: 2.5rem;
+}
+
+/* Network picker */
+.network-option {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+}
+
+.network-option-block {
+    width: 100%;
+}
+
+.network-state {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--p-surface-400);
+}
+
+.network-state.is-on {
+    background: var(--p-green-500);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--p-green-500) 20%, transparent);
+}
+
+.network-option-name {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.network-option-id {
+    color: var(--p-text-muted-color);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+}
+
+.network-option-status {
+    flex: none;
+    margin-left: auto;
+    color: var(--p-text-muted-color);
+    font-size: 12px;
+}
+
+.network-placeholder {
+    color: var(--p-text-muted-color);
+}
+
+:deep(.network-select-container) {
+    max-width: 100%;
+    min-height: 2.5rem;
+}
+
+/* Editing */
+.network-creation-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 16px;
+}
+
+.network-creation-header h2 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 650;
+    letter-spacing: -.01em;
+}
+
+.network-creation-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+/* Empty state */
+.empty-state {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 64px 24px;
+    text-align: center;
+}
+
+.empty-state-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 64px;
+    height: 64px;
+    margin-bottom: 20px;
+    border-radius: 20px;
+    background: var(--p-highlight-background);
+    color: var(--p-primary-color);
+    font-size: 26px;
+}
+
+.empty-state h2 {
+    margin: 0 0 6px;
+    font-size: 18px;
+    font-weight: 650;
+}
+
+.empty-state p {
+    max-width: 28rem;
+    margin: 0 0 24px;
+    color: var(--p-text-muted-color);
+}
+
+/* Menu */
 :deep(.p-menu) {
     min-width: 12rem;
     box-shadow: 0 0.5rem 1rem rgba(0, 0, 0, 0.15);
@@ -679,23 +759,9 @@ onUnmounted(() => {
     background-color: var(--red-50);
 }
 
-/* 按钮图标样式 */
 :deep(.p-button-icon-only) {
     width: 2.5rem !important;
     padding: 0.5rem !important;
-}
-
-:deep(.p-button-icon-only .p-button-icon) {
-    font-size: 1rem;
-}
-
-/* 网络选择相关样式 */
-.network-label {
-    white-space: nowrap;
-}
-
-:deep(.network-select-container) {
-    max-width: 100%;
 }
 
 /* Dark mode adaptations: surface utilities follow host theme tokens; the
@@ -726,12 +792,14 @@ onUnmounted(() => {
     background-color: var(--surface-card, #1e293b);
 }
 
-/* Responsive design for mobile devices */
-@media (max-width: 768px) {
+@media (max-width: 640px) {
+    .device-management {
+        padding: 12px;
+        gap: 12px;
+    }
 
-    /* 在小屏幕上缩短网络标签文本 */
-    .network-label {
-        font-size: 0.9rem;
+    .network-option-id {
+        display: none;
     }
 }
 </style>

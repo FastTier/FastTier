@@ -1,4 +1,6 @@
-# EasyTier
+<p align="center"><img src="assets/fasttier-logo.svg" width="96" alt="FastTier"></p>
+
+<h1 align="center">FastTier</h1>
 
 [![Github release](https://img.shields.io/github/v/tag/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/releases)
 [![GitHub](https://img.shields.io/github/license/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/blob/main/LICENSE)
@@ -11,7 +13,7 @@
 
 [简体中文](/README_CN.md) | [English](/README.md)
 
-> ✨ A simple, secure, decentralized virtual private network solution powered by Rust and Tokio
+> ✨ FastTier: connect everything, faster. A secure, decentralized mesh VPN powered by Rust and Tokio, built on the open-source [EasyTier](https://github.com/EasyTier/EasyTier) project.
 
 <p align="center">
 <img src="assets/config-page.png" width="300" alt="config page">

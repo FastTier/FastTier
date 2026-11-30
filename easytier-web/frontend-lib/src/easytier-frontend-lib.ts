@@ -2,7 +2,7 @@ import './style.css'
 
 import type { App } from 'vue';
 import { Config, Status, ConfigEditDialog, RemoteManagement, UrlListInput } from "./components";
-import Aura from '@primeuix/themes/aura';
+import { FastTierTheme } from './theme';
 import PrimeVue from 'primevue/config'
 
 import I18nUtils from './modules/i18n'
@@ -30,7 +30,7 @@ const EasytierFrontendLib: { install: (app: App, options?: FrontendLibOptions) =
         if (!options.skipPrimeVue) {
             app.use(PrimeVue, {
                 theme: {
-                    preset: Aura,
+                    preset: FastTierTheme,
                     options: {
                         prefix: 'p',
                         darkModeSelector: 'system',
@@ -71,4 +71,4 @@ const EasytierFrontendLib: { install: (app: App, options?: FrontendLibOptions) =
 
 export default EasytierFrontendLib;
 
-export { Config, ConfigEditDialog, RemoteManagement, Status, UrlListInput, I18nUtils, NetworkTypes, Api, Utils };
+export { Config, ConfigEditDialog, RemoteManagement, Status, UrlListInput, I18nUtils, NetworkTypes, Api, Utils, FastTierTheme };

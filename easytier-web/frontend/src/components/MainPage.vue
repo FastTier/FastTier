@@ -21,7 +21,7 @@ import { Button, Drawer, Menu, OverlayBadge, Popover, TieredMenu, useToast } fro
 import { useRoute, useRouter } from 'vue-router';
 import { useDialog } from 'primevue/usedialog';
 import ChangePassword from './ChangePassword.vue';
-import Icon from '../assets/easytier.png'
+import Icon from '../assets/fasttier.svg'
 import { useI18n } from 'vue-i18n'
 import ApiClient, { type BlockedDevice, type CentralNetworkSummary } from '../modules/api';
 import { getApiBase } from '../modules/api-host';
@@ -198,7 +198,7 @@ watch(() => route.fullPath, () => { forceShowSideBar.value = false; });
         <a class="skip-link" href="#main-content" @click.prevent="mainContent?.focus()">{{ t('web.console.skip_content') }}</a>
         <aside class="console-sidebar">
             <RouterLink :to="{ name: 'dashboard' }" class="console-brand">
-                <img :src="Icon" alt="" /><span>EasyTier<span class="brand-caption">{{ t('web.console.console') }}</span></span>
+                <img :src="Icon" alt="" /><span>FastTier<span class="brand-caption">{{ t('web.console.console') }}</span></span>
             </RouterLink>
             <div class="nav-caption">{{ t('web.console.workspace') }}</div>
             <nav :aria-label="t('web.console.navigation')">

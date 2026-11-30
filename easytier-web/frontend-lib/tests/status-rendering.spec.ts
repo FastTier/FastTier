@@ -64,8 +64,10 @@ describe('status protobuf JSON rendering', () => {
     expect(rows[1].text()).toContain('Port Restricted')
     expect(rows[1].text()).toContain('0%')
     await wrapper.findAll('button').find(button => button.text() === 'show_node_details')!.trigger('click')
-    expect(wrapper.text()).toContain('UDP NAT Type: Full Cone')
-    expect(wrapper.text()).not.toContain('UDP NAT Type: undefined')
+    const details = wrapper.find('.ft-kv').text()
+    expect(details).toContain('nat_type')
+    expect(details).toContain('Full Cone')
+    expect(details).not.toContain('undefined')
   })
 
   it('renders omitted enum defaults as Unknown but leaves missing STUN data blank', async () => {
@@ -74,7 +76,7 @@ describe('status protobuf JSON rendering', () => {
     expect(rows[0].text()).toContain('Unknown')
     expect(rows[1].text()).not.toContain('Unknown')
     expect(rows[1].text()).toContain('25%')
-    expect(wrapper.text()).toContain('UDP NAT Type: Unknown')
+    expect(wrapper.find('.ft-kv').text()).toContain('Unknown')
   })
 
   it('preserves numeric NAT values from older backends', async () => {

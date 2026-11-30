@@ -1,7 +1,6 @@
-import Aura from '@primeuix/themes/aura';
 import PrimeVue from 'primevue/config';
 
-import EasyTierFrontendLib, { I18nUtils } from 'easytier-frontend-lib';
+import EasyTierFrontendLib, { FastTierTheme, I18nUtils } from 'easytier-frontend-lib';
 import { createRouter, createWebHistory } from 'vue-router/auto';
 import { routes } from 'vue-router/auto-routes';
 import App from '~/App.vue';
@@ -43,7 +42,7 @@ async function main() {
   // app.use(i18n, { useScope: 'global' })
   app.use(PrimeVue, {
     theme: {
-      preset: Aura,
+      preset: FastTierTheme,
       options: {
         prefix: 'p',
         darkModeSelector: 'system',

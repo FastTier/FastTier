@@ -30,6 +30,7 @@ import {
   saveVpnTileStoppedInstanceIds,
 } from '~/composables/config'
 import ModeSwitcher from '~/components/ModeSwitcher.vue'
+import logoUrl from '~/assets/fasttier.svg'
 import { getEasytierVersion, getServiceStatus, getManagementStatus } from '~/composables/backend'
 import { managementWarningDetails, type OperationOutcome } from '~/composables/management_status'
 
@@ -402,13 +403,13 @@ onMounted(async () => {
 
 let current_log_level = 'off'
 
-const log_menu = ref()
+const settings_menu = ref()
 // 从后端获取正确的日志路径
 async function getLogDirPath(): Promise<string> {
   return await invoke<string>('get_log_dir_path')
 }
 
-const log_menu_items_popup: Ref<MenuItem[]> = ref([
+const log_menu_items: Ref<MenuItem[]> = ref([
   ...['off', 'warn', 'info', 'debug', 'trace'].map(level => ({
     label: () => t(`logging_level_${level}`) + (current_log_level === level ? ' ✓' : ''),
     command: async () => {
@@ -423,7 +424,6 @@ const log_menu_items_popup: Ref<MenuItem[]> = ref([
     label: () => t('logging_open_dir'),
     icon: 'pi pi-folder-open',
     command: async () => {
-      // console.log('open log dir', await getLogDirPath())
       await open(await getLogDirPath())
     },
     visible: () => type() !== 'android',
@@ -437,12 +437,8 @@ const log_menu_items_popup: Ref<MenuItem[]> = ref([
   },
 ])
 
-function toggle_log_menu(event: any) {
-  log_menu.value.toggle(event)
-}
-
-function getLabel(item: MenuItem) {
-  return typeof item.label === 'function' ? item.label() : item.label
+function toggleSettingsMenu(event: Event) {
+  settings_menu.value.toggle(event)
 }
 
 const setting_menu_items: Ref<MenuItem[]> = ref([
@@ -476,7 +472,7 @@ const setting_menu_items: Ref<MenuItem[]> = ref([
     key: 'logging_menu',
     label: () => t('logging'),
     icon: 'pi pi-file',
-    items: [], // Keep this to show it's a parent menu
+    items: log_menu_items.value,
   },
   {
     label: () => t('about.title'),
@@ -559,10 +555,10 @@ const configServerConnectionStatus = computed(() => {
 
 <template>
   <div id="root" class="flex flex-col">
-    <Dialog v-model:visible="aboutVisible" modal :header="t('about.title')" :style="{ width: '70%' }">
+    <Dialog v-model:visible="aboutVisible" modal :header="t('about.title')" :style="{ width: 'min(92vw, 36rem)' }">
       <About />
     </Dialog>
-    <Dialog v-model:visible="modeDialogVisible" modal :header="t('mode.switch_mode')" :style="{ width: '50vw' }">
+    <Dialog v-model:visible="modeDialogVisible" modal :header="t('mode.switch_mode')" :style="{ width: 'min(94vw, 40rem)' }">
       <Message v-if="showAutostartHint" severity="info" :closable="false" class="mb-4">
         {{ t('mode.autostart_hint') }}
       </Message>
@@ -574,7 +570,7 @@ const configServerConnectionStatus = computed(() => {
     </Dialog>
 
     <Dialog v-model:visible="configServerDialogVisible" modal :header="t('config-server.title')"
-      :style="{ width: '50vw' }">
+      :style="{ width: 'min(94vw, 40rem)' }">
       <div class="flex flex-col gap-3">
         <label for="config-server-address">{{ t('config-server.address') }}</label>
         <InputText id="config-server-address" v-model="(editingMode as WebClientConfig).config_server_url"
@@ -588,42 +584,114 @@ const configServerConnectionStatus = computed(() => {
       </template>
     </Dialog>
 
-    <Menu ref="log_menu" :model="log_menu_items_popup" :popup="true" />
-
-    <RemoteManagement v-if="clientRunning" class="flex-1 overflow-y-auto" :api="remoteClient"
-      :pause-auto-refresh="isModeSaving" v-model:instance-id="instanceId" />
-    <div v-else class="empty-state flex-1 flex flex-col items-center py-12">
-      <i class="pi pi-server text-5xl text-secondary mb-4 opacity-50"></i>
-      <div class="text-xl text-center font-medium mb-3">{{ t('client.not_running') }}
+    <header class="app-header">
+      <div class="app-brand">
+        <img :src="logoUrl" alt="" class="app-logo" />
+        <span class="app-name">FastTier</span>
+        <span class="app-mode">{{ t('mode.' + currentMode.mode) }}</span>
       </div>
-      <Button @click="reconnectClient" :loading="isModeSaving" :label="t('client.retry')" icon="pi pi-replay"
-        iconPos="left" />
-    </div>
+      <Button icon="pi pi-cog" severity="secondary" text rounded :aria-label="t('about.title')"
+        aria-haspopup="true" aria-controls="settings-menu" @click="toggleSettingsMenu" />
+      <TieredMenu id="settings-menu" ref="settings_menu" :model="setting_menu_items" popup />
+    </header>
 
-    <Menubar :model="setting_menu_items" breakpoint="795px">
-      <template #item="{ item, props }">
-        <a v-if="item.key === 'logging_menu'" v-bind="props.action" @click="toggle_log_menu">
-          <span :class="item.icon" />
-          <span class="p-menubar-item-label">{{ getLabel(item) }}</span>
-          <span class="pi pi-angle-down p-menubar-item-icon text-[9px]"></span>
-        </a>
-        <a v-else v-bind="props.action">
-          <span :class="item.icon" />
-          <span class="p-menubar-item-label">{{ getLabel(item) }}</span>
-        </a>
-      </template>
-    </Menubar>
+    <main class="app-main">
+      <RemoteManagement v-if="clientRunning" class="h-full overflow-y-auto" :api="remoteClient"
+        :pause-auto-refresh="isModeSaving" v-model:instance-id="instanceId" />
+      <div v-else class="app-offline">
+        <div class="app-offline-icon" aria-hidden="true"><i class="pi pi-bolt"></i></div>
+        <h1>{{ t('client.not_running') }}</h1>
+        <Button @click="reconnectClient" :loading="isModeSaving" :label="t('client.retry')" icon="pi pi-replay" />
+      </div>
+    </main>
   </div>
 </template>
 
 <style scoped lang="postcss">
 #root {
   height: 100vh;
+  height: 100dvh;
   width: 100vw;
 }
 
-.p-dropdown :deep(.p-dropdown-panel .p-dropdown-items .p-dropdown-item) {
-  padding: 0 0.5rem;
+.app-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex: none;
+  min-height: 52px;
+  padding: max(6px, env(safe-area-inset-top)) 12px 6px 16px;
+  border-bottom: 1px solid var(--p-content-border-color);
+  background: var(--p-content-background);
+}
+
+.app-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.app-logo {
+  width: 28px;
+  height: 28px;
+  flex: none;
+}
+
+.app-name {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -.02em;
+}
+
+.app-mode {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--p-highlight-background);
+  color: var(--p-highlight-color);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.app-main {
+  flex: 1;
+  min-height: 0;
+  background: var(--p-surface-50);
+}
+
+:global(html.app-dark .app-main) {
+  background: var(--p-surface-950);
+}
+
+.app-offline {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  height: 100%;
+  padding: 24px;
+  text-align: center;
+}
+
+.app-offline-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 64px;
+  height: 64px;
+  border-radius: 20px;
+  background: var(--p-highlight-background);
+  color: var(--p-primary-color);
+  font-size: 26px;
+}
+
+.app-offline h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
 }
 </style>
 
@@ -634,10 +702,6 @@ body {
   padding: 0;
   margin: 0;
   overflow: hidden;
-}
-
-.p-menubar .p-menuitem {
-  margin: 0;
 }
 
 .p-select-overlay {

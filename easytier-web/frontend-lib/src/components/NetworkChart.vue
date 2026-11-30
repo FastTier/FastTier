@@ -1,21 +1,6 @@
 <template>
-  <div
-    class="bg-gradient-to-br from-blue-50 to-indigo-100 dark:from-blue-900/20 dark:to-indigo-800/20 rounded-xl p-4 border border-blue-200 dark:border-blue-700 shadow-md hover:shadow-lg transition-all duration-300">
-    <div class="flex items-center justify-center mb-3">
-      <div class="flex gap-2 text-sm">
-        <span class="flex items-center gap-1 w-32">
-          <div class="w-2 h-2 bg-green-500 rounded-full"></div>
-          <span class="text-green-600 dark:text-green-400 truncate">{{ t('upload') }}: {{ currentUpload }}/s</span>
-        </span>
-        <span class="flex items-center gap-1 w-32">
-          <div class="w-2 h-2 bg-blue-500 rounded-full"></div>
-          <span class="text-blue-600 dark:text-blue-400 truncate">{{ t('download') }}: {{ currentDownload }}/s</span>
-        </span>
-      </div>
-    </div>
-    <div class="h-32">
-      <canvas ref="chartCanvas"></canvas>
-    </div>
+  <div class="h-36">
+    <canvas ref="chartCanvas"></canvas>
   </div>
 </template>
 
@@ -67,9 +52,6 @@ const uploadHistory: number[] = []
 const downloadHistory: number[] = []
 const timeLabels: string[] = []
 
-const currentUpload = ref('0')
-const currentDownload = ref('0')
-
 // 将带单位的速率字符串转换为字节数
 function parseRateToBytes(rateStr: string): number {
   if (!rateStr || rateStr === '0') return 0
@@ -110,9 +92,6 @@ function formatBytes(bytes: number): string {
 function updateData() {
   const uploadBytes = parseRateToBytes(props.uploadRate)
   const downloadBytes = parseRateToBytes(props.downloadRate)
-
-  currentUpload.value = formatBytes(uploadBytes)
-  currentDownload.value = formatBytes(downloadBytes)
 
   // 添加新数据点
   uploadHistory.push(uploadBytes)
@@ -159,8 +138,8 @@ function initChart() {
         {
           label: t('upload'),
           data: uploadHistory,
-          borderColor: 'rgb(34, 197, 94)',
-          backgroundColor: 'rgba(34, 197, 94, 0.1)',
+          borderColor: 'rgb(99, 102, 241)',
+          backgroundColor: 'rgba(99, 102, 241, 0.12)',
           borderWidth: 2,
           fill: true,
           tension: 0.4,
@@ -170,8 +149,8 @@ function initChart() {
         {
           label: t('download'),
           data: downloadHistory,
-          borderColor: 'rgb(59, 130, 246)',
-          backgroundColor: 'rgba(59, 130, 246, 0.1)',
+          borderColor: 'rgb(6, 182, 212)',
+          backgroundColor: 'rgba(6, 182, 212, 0.12)',
           borderWidth: 2,
           fill: true,
           tension: 0.4,
@@ -206,10 +185,14 @@ function initChart() {
           grid: {
             display: false
           },
+          border: {
+            display: false
+          },
           ticks: {
             maxTicksLimit: 3,
+            color: 'rgba(128, 128, 128, 0.9)',
             font: {
-              size: 8
+              size: 10
             }
           }
         },
@@ -218,14 +201,19 @@ function initChart() {
           beginAtZero: true,
           min: 0,
           grid: {
-            color: 'rgba(0, 0, 0, 0.1)'
+            color: 'rgba(128, 128, 128, 0.18)'
+          },
+          border: {
+            display: false
           },
           ticks: {
+            maxTicksLimit: 4,
+            color: 'rgba(128, 128, 128, 0.9)',
             callback: function (value: any) {
               return formatBytes(value as number)
             },
             font: {
-              size: 8
+              size: 10
             },
           },
         }
