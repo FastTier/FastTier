@@ -31,6 +31,7 @@ use crate::{
     events::{CoreEvent, CoreEventSink},
     foundation::small_map_shard_amount,
     foundation::stats::{LabelSet, LabelType, MetricName, StatsManager},
+    foundation::flow_policy::{FlowMeter, FlowPolicy, FlowPolicyLimiter, FlowPolicyState},
     foundation::token_bucket::{ArcByteLimiter, BucketConfig, TokenBucketManager},
     peers::{
         conn::fec::PeerConnFecMetrics,
@@ -370,6 +371,39 @@ impl CorePeerContext {
         Some(manager.get_or_create(key, BucketConfig::with_default_capacity(bps)))
     }
 
+    /// The configured cumulative-traffic policy shared by all foreign relay
+    /// receive paths. The traffic counter outlives policy edits.
+    fn flow_policy_state(&self) -> Option<Arc<FlowPolicyState>> {
+        let snapshot = self.snapshot();
+        let spec = snapshot.flags.flow_policy.trim();
+        let mut state = self.limiter_state.lock().unwrap();
+        if spec.is_empty() {
+            state.flow = None;
+            return None;
+        }
+        if let Some((current, flow)) = &state.flow
+            && current == spec
+        {
+            return Some(flow.clone());
+        }
+        let policy = match spec.parse::<FlowPolicy>() {
+            Ok(policy) if !policy.is_empty() => policy,
+            Ok(_) => {
+                state.flow = None;
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!(%error, flow_policy = spec, "ignoring invalid flow_policy");
+                state.flow = None;
+                return None;
+            }
+        };
+        let meter = state.flow_meter.get_or_insert_with(FlowMeter::new).clone();
+        let flow = FlowPolicyState::new(policy, meter);
+        state.flow = Some((spec.to_owned(), flow.clone()));
+        Some(flow)
+    }
+
     pub(crate) async fn stop(&self) {
         let manager = {
             let mut state = self.limiter_state.lock().unwrap();
@@ -386,6 +420,8 @@ impl CorePeerContext {
 struct CoreLimiterState {
     manager: Option<TokenBucketManager>,
     stopped: bool,
+    flow: Option<(String, Arc<FlowPolicyState>)>,
+    flow_meter: Option<Arc<FlowMeter>>,
 }
 
 fn config_ipv4(value: &IpPrefix) -> Option<Ipv4Inet> {
@@ -1019,12 +1055,17 @@ impl PeerContext for CorePeerContext {
 
     fn recv_limiter(&self, network_name: &str, is_foreign_network: bool) -> Option<ArcByteLimiter> {
         let limits = self.snapshot().traffic_limits();
-        let (key, bps) = if is_foreign_network && let Some(limit) = limits.foreign_relay_bps {
-            (format!("peer:foreign:{network_name}:recv"), limit)
+        let base = if is_foreign_network && let Some(limit) = limits.foreign_relay_bps {
+            self.get_or_create_limiter(&format!("peer:foreign:{network_name}:recv"), limit)
         } else {
-            ("peer:instance:recv".to_owned(), limits.instance_recv_bps?)
+            limits
+                .instance_recv_bps
+                .and_then(|bps| self.get_or_create_limiter("peer:instance:recv", bps))
         };
-        self.get_or_create_limiter(&key, bps)
+        if is_foreign_network && let Some(flow) = self.flow_policy_state() {
+            return Some(Arc::new(FlowPolicyLimiter::new(flow, base)));
+        }
+        base
     }
 
     fn foreign_forward_limiter(&self, network_name: &str) -> Option<ArcByteLimiter> {
@@ -1453,6 +1494,44 @@ pub(crate) mod tests {
 
         assert!(context.recv_limiter("foreign", true).is_some());
         assert!(context.foreign_forward_limiter("foreign").is_none());
+        context.stop().await;
+    }
+
+    #[tokio::test]
+    async fn flow_policy_counts_all_foreign_networks_and_ignores_local() {
+        let mut snapshot = submitted_snapshot("flow", false);
+        snapshot.flags.flow_policy = "1K:block".to_owned();
+        let config = submitted_config(snapshot);
+        let context = CorePeerContext::new(
+            config,
+            Arc::new(()),
+            test_core_context_adapters(Arc::new(())),
+        );
+
+        let net_a = context.recv_limiter("net-a", true).unwrap();
+        let net_b = context.recv_limiter("net-b", true).unwrap();
+        assert!(net_a.try_consume(600));
+        assert!(net_b.try_consume(424));
+        assert!(!net_a.try_consume(1));
+        assert!(!net_b.try_consume(1));
+        assert_eq!(net_a.metered_bytes(), 1024);
+        // The local network is never subject to the relay policy.
+        assert!(context.recv_limiter("flow", false).is_none());
+        context.stop().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_flow_policy_is_ignored() {
+        let mut snapshot = submitted_snapshot("flow", false);
+        snapshot.flags.flow_policy = "garbage".to_owned();
+        let config = submitted_config(snapshot);
+        let context = CorePeerContext::new(
+            config,
+            Arc::new(()),
+            test_core_context_adapters(Arc::new(())),
+        );
+
+        assert!(context.recv_limiter("net-a", true).is_none());
         context.stop().await;
     }
 

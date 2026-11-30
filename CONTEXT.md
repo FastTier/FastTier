@@ -136,6 +136,19 @@ the sender path spread it out. This does not isolate receiver recovery or
 ACK feedback, and does not justify changing the coding or repair trigger.
 See the performance evidence and comparison rules in the same design document.
 
+## Flow policy
+
+`foundation/flow_policy` owns the optional `flow_policy` flag for shared relay
+nodes. It meters the data-packet bytes received from every foreign network in
+one cumulative counter and applies the rule with the highest reached
+threshold: throttle to a byte rate (`limit=`) or drop (`block`). `reset=`
+restarts the counter on a fixed window. The counter is held by the peer
+context, survives policy edits, and is not persisted across process restarts.
+Control packets are never metered or dropped, local-network traffic is never
+subject to it, and an invalid policy is ignored with a warning (the CLI
+rejects it up front). Connections capture their limiter when they start, so a
+changed policy reaches existing connections only after they reconnect.
+
 ## Web configuration consumers
 
 Central network management and an external Console are alternative consumers

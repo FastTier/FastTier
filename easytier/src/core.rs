@@ -1162,6 +1162,11 @@ fn cli_command() -> clap::Command {
             }
             "encryption_algorithm" => arg(name, name).value_parser(parsed::<EncryptionAlgorithm>),
             "mtu" => arg(name, name).value_parser(parsed::<u16>),
+            "flow_policy" => arg(name, name).value_parser(|value: &str| {
+                value
+                    .parse::<easytier_core::foundation::flow_policy::FlowPolicy>()
+                    .map(|_| json!(value))
+            }),
             "relay_network_whitelist" => arg(name, name)
                 .value_delimiter(',')
                 .num_args(0..)
@@ -2055,6 +2060,17 @@ enabled = true
         assert_eq!(patch.encryption_algorithm, Some("chacha20".to_string()));
         let patch = parse_flags(&["easytier", "--encryption-algorithm", "xor"]).unwrap();
         assert_eq!(patch.encryption_algorithm, Some("xor".to_string()));
+        let patch = parse_flags(&[
+            "easytier",
+            "--flow-policy",
+            "reset=30d,100GB:limit=2MB,500GB:block",
+        ])
+        .unwrap();
+        assert_eq!(
+            patch.flow_policy,
+            Some("reset=30d,100GB:limit=2MB,500GB:block".to_string())
+        );
+        assert!(parse_flags(&["easytier", "--flow-policy", "100GB:drop"]).is_err());
         assert!(parse_flags(&["easytier", "--encryption-algorithm", "rot13"]).is_err());
         assert!(parse_flags(&["easytier", "--encryption-algorithm", "des"]).is_err());
 

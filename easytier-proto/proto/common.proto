@@ -92,6 +92,10 @@ message Flags {
   bool enable_udp_fec = 45 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_quic = 47 [(easytier.flag) = { default: "false" }];
+
+  // Cumulative-traffic policy for foreign network relay, e.g.
+  // "reset=30d,100GB:limit=2MB,500GB:block". Empty means no policy.
+  string flow_policy = 48 [(easytier.flag) = { default: "" }];
 }
 
 

@@ -266,6 +266,9 @@ core_clap:
   foreign_relay_bps_limit:
     en: "the maximum bps limit for foreign network relay, default is no limit. unit: BPS (bytes per second)"
     zh-CN: "作为共享节点时，限制非本地网络的流量转发速率，默认无限制，单位 BPS （字节每秒）"
+  flow_policy:
+    en: "cumulative traffic policy for foreign network relay, e.g. \"reset=30d,100GB:limit=2MB,500GB:block\". Once the traffic in the current window reaches a threshold, further data is throttled to the given bytes per second (limit=) or dropped (block). reset= restarts the counter periodically (s/m/h/d). Empty means no policy."
+    zh-CN: "作为共享节点时，按累计流量触发的转发策略，例如 \"reset=30d,100GB:limit=2MB,500GB:block\"。当前统计周期内流量达到阈值后，后续数据限速到指定字节每秒（limit=）或直接丢弃（block）；reset= 周期性清零计数（s/m/h/d）；留空表示不启用。"
   instance_recv_bps_limit:
     en: "the maximum total receive bps limit for this instance, default is no limit. unit: BPS (bytes per second)"
     zh-CN: "限制当前网络实例整体入站流量的总接收速率，默认无限制，单位 BPS （字节每秒）"
