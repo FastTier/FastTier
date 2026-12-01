@@ -211,8 +211,17 @@ type NetworkConfig struct {
 	EnableUdpFec     *bool                     `protobuf:"varint,78,opt,name=enable_udp_fec,json=enableUdpFec,proto3,oneof" json:"enable_udp_fec,omitempty"`
 	EnableUdpFecKcp  *bool                     `protobuf:"varint,79,opt,name=enable_udp_fec_kcp,json=enableUdpFecKcp,proto3,oneof" json:"enable_udp_fec_kcp,omitempty"`
 	EnableUdpFecQuic *bool                     `protobuf:"varint,80,opt,name=enable_udp_fec_quic,json=enableUdpFecQuic,proto3,oneof" json:"enable_udp_fec_quic,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Numbers from 50001 on belong to this distribution, not to upstream.
+	Sni                              *string `protobuf:"bytes,50001,opt,name=sni,proto3,oneof" json:"sni,omitempty"`
+	TrafficDisguise                  *string `protobuf:"bytes,50002,opt,name=traffic_disguise,json=trafficDisguise,proto3,oneof" json:"traffic_disguise,omitempty"`
+	P2PDisguiseMode                  *string `protobuf:"bytes,50003,opt,name=p2p_disguise_mode,json=p2pDisguiseMode,proto3,oneof" json:"p2p_disguise_mode,omitempty"`
+	ParallelConnections              *uint32 `protobuf:"varint,50005,opt,name=parallel_connections,json=parallelConnections,proto3,oneof" json:"parallel_connections,omitempty"`
+	DisableParallelConnections       *bool   `protobuf:"varint,50006,opt,name=disable_parallel_connections,json=disableParallelConnections,proto3,oneof" json:"disable_parallel_connections,omitempty"`
+	CloseRedundantConnsWhenDisguised *bool   `protobuf:"varint,50007,opt,name=close_redundant_conns_when_disguised,json=closeRedundantConnsWhenDisguised,proto3,oneof" json:"close_redundant_conns_when_disguised,omitempty"`
+	FlowPolicy                       *string `protobuf:"bytes,50008,opt,name=flow_policy,json=flowPolicy,proto3,oneof" json:"flow_policy,omitempty"`
+	FlowStateFile                    *string `protobuf:"bytes,50009,opt,name=flow_state_file,json=flowStateFile,proto3,oneof" json:"flow_state_file,omitempty"`
+	unknownFields                    protoimpl.UnknownFields
+	sizeCache                        protoimpl.SizeCache
 }
 
 func (x *NetworkConfig) Reset() {
@@ -788,6 +797,62 @@ func (x *NetworkConfig) GetEnableUdpFecQuic() bool {
 		return *x.EnableUdpFecQuic
 	}
 	return false
+}
+
+func (x *NetworkConfig) GetSni() string {
+	if x != nil && x.Sni != nil {
+		return *x.Sni
+	}
+	return ""
+}
+
+func (x *NetworkConfig) GetTrafficDisguise() string {
+	if x != nil && x.TrafficDisguise != nil {
+		return *x.TrafficDisguise
+	}
+	return ""
+}
+
+func (x *NetworkConfig) GetP2PDisguiseMode() string {
+	if x != nil && x.P2PDisguiseMode != nil {
+		return *x.P2PDisguiseMode
+	}
+	return ""
+}
+
+func (x *NetworkConfig) GetParallelConnections() uint32 {
+	if x != nil && x.ParallelConnections != nil {
+		return *x.ParallelConnections
+	}
+	return 0
+}
+
+func (x *NetworkConfig) GetDisableParallelConnections() bool {
+	if x != nil && x.DisableParallelConnections != nil {
+		return *x.DisableParallelConnections
+	}
+	return false
+}
+
+func (x *NetworkConfig) GetCloseRedundantConnsWhenDisguised() bool {
+	if x != nil && x.CloseRedundantConnsWhenDisguised != nil {
+		return *x.CloseRedundantConnsWhenDisguised
+	}
+	return false
+}
+
+func (x *NetworkConfig) GetFlowPolicy() string {
+	if x != nil && x.FlowPolicy != nil {
+		return *x.FlowPolicy
+	}
+	return ""
+}
+
+func (x *NetworkConfig) GetFlowStateFile() string {
+	if x != nil && x.FlowStateFile != nil {
+		return *x.FlowStateFile
+	}
+	return ""
 }
 
 type ManagedCredentialConfig struct {
@@ -2254,7 +2319,7 @@ var File_api_manage_proto protoreflect.FileDescriptor
 const file_api_manage_proto_rawDesc = "" +
 	"\n" +
 	"\x10api_manage.proto\x12\n" +
-	"api.manage\x1a\fcommon.proto\x1a\x0epeer_rpc.proto\x1a\x12api_instance.proto\x1a\tacl.proto\x1a\x11core_config.proto\"\xe0'\n" +
+	"api.manage\x1a\fcommon.proto\x1a\x0epeer_rpc.proto\x1a\x12api_instance.proto\x1a\tacl.proto\x1a\x11core_config.proto\"\xc9,\n" +
 	"\rNetworkConfig\x12$\n" +
 	"\vinstance_id\x18\x01 \x01(\tH\x00R\n" +
 	"instanceId\x88\x01\x01\x12\x17\n" +
@@ -2344,7 +2409,16 @@ const file_api_manage_proto_rawDesc = "" +
 	"\x03dns\x18M \x01(\v2\x19.core_config.DnsConfigRawR\x03dns\x12)\n" +
 	"\x0eenable_udp_fec\x18N \x01(\bH>R\fenableUdpFec\x88\x01\x01\x120\n" +
 	"\x12enable_udp_fec_kcp\x18O \x01(\bH?R\x0fenableUdpFecKcp\x88\x01\x01\x122\n" +
-	"\x13enable_udp_fec_quic\x18P \x01(\bH@R\x10enableUdpFecQuic\x88\x01\x01B\x0e\n" +
+	"\x13enable_udp_fec_quic\x18P \x01(\bH@R\x10enableUdpFecQuic\x88\x01\x01\x12\x17\n" +
+	"\x03sni\x18ц\x03 \x01(\tHAR\x03sni\x88\x01\x01\x120\n" +
+	"\x10traffic_disguise\x18҆\x03 \x01(\tHBR\x0ftrafficDisguise\x88\x01\x01\x121\n" +
+	"\x11p2p_disguise_mode\x18ӆ\x03 \x01(\tHCR\x0fp2pDisguiseMode\x88\x01\x01\x128\n" +
+	"\x14parallel_connections\x18Ն\x03 \x01(\rHDR\x13parallelConnections\x88\x01\x01\x12G\n" +
+	"\x1cdisable_parallel_connections\x18ֆ\x03 \x01(\bHER\x1adisableParallelConnections\x88\x01\x01\x12U\n" +
+	"$close_redundant_conns_when_disguised\x18׆\x03 \x01(\bHFR closeRedundantConnsWhenDisguised\x88\x01\x01\x12&\n" +
+	"\vflow_policy\x18؆\x03 \x01(\tHGR\n" +
+	"flowPolicy\x88\x01\x01\x12-\n" +
+	"\x0fflow_state_file\x18ن\x03 \x01(\tHHR\rflowStateFile\x88\x01\x01B\x0e\n" +
 	"\f_instance_idB\a\n" +
 	"\x05_dhcpB\x0f\n" +
 	"\r_virtual_ipv4B\x11\n" +
@@ -2409,7 +2483,15 @@ const file_api_manage_proto_rawDesc = "" +
 	"\x0f_dhcp_ipv6_cidrB\x11\n" +
 	"\x0f_enable_udp_fecB\x15\n" +
 	"\x13_enable_udp_fec_kcpB\x16\n" +
-	"\x14_enable_udp_fec_quic\"\xa3\x02\n" +
+	"\x14_enable_udp_fec_quicB\x06\n" +
+	"\x04_sniB\x13\n" +
+	"\x11_traffic_disguiseB\x14\n" +
+	"\x12_p2p_disguise_modeB\x17\n" +
+	"\x15_parallel_connectionsB\x1f\n" +
+	"\x1d_disable_parallel_connectionsB'\n" +
+	"%_close_redundant_conns_when_disguisedB\x0e\n" +
+	"\f_flow_policyB\x12\n" +
+	"\x10_flow_state_file\"\xa3\x02\n" +
 	"\x17ManagedCredentialConfig\x12#\n" +
 	"\rcredential_id\x18\x01 \x01(\tR\fcredentialId\x12+\n" +
 	"\x11credential_secret\x18\x02 \x01(\tR\x10credentialSecret\x12\x16\n" +

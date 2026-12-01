@@ -1716,8 +1716,10 @@ type SelectPunchListenerRequest struct {
 	PreferPortMapping bool                   `protobuf:"varint,2,opt,name=prefer_port_mapping,json=preferPortMapping,proto3" json:"prefer_port_mapping,omitempty"`
 	// Register source observation before returning the listener address.
 	TransactionId *uint32 `protobuf:"varint,3,opt,name=transaction_id,json=transactionId,proto3,oneof" json:"transaction_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// The connector set need_p2p, which a disable_p2p node still serves.
+	ConnectorNeedP2P bool `protobuf:"varint,50005,opt,name=connector_need_p2p,json=connectorNeedP2p,proto3" json:"connector_need_p2p,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *SelectPunchListenerRequest) Reset() {
@@ -1769,6 +1771,13 @@ func (x *SelectPunchListenerRequest) GetTransactionId() uint32 {
 		return *x.TransactionId
 	}
 	return 0
+}
+
+func (x *SelectPunchListenerRequest) GetConnectorNeedP2P() bool {
+	if x != nil {
+		return x.ConnectorNeedP2P
+	}
+	return false
 }
 
 type SelectPunchListenerResponse struct {
@@ -2247,8 +2256,19 @@ func (x *SendPunchPacketBothEasySymResponse) GetBaseMappedAddr() *common.SocketA
 type TcpHolePunchRequest struct {
 	state               protoimpl.MessageState `protogen:"open.v1"`
 	ConnectorMappedAddr *common.SocketAddr     `protobuf:"bytes,1,opt,name=connector_mapped_addr,json=connectorMappedAddr,proto3" json:"connector_mapped_addr,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Port prediction extension. Fields use high numbers so peers that do not
+	// know them simply ignore them.
+	ConnectorNatType common.NatType `protobuf:"varint,50001,opt,name=connector_nat_type,json=connectorNatType,proto3,enum=common.NatType" json:"connector_nat_type,omitempty"`
+	// How many ports around a mapped port the connector is willing to have
+	// probed; 0 means the connector does not speak the extension.
+	PortPredictionWindow uint32 `protobuf:"varint,50002,opt,name=port_prediction_window,json=portPredictionWindow,proto3" json:"port_prediction_window,omitempty"`
+	// Transport the connector wants for the punched connection: empty is the
+	// plain tcp stream, "wss" wraps it in TLS + WebSocket.
+	TransportScheme string `protobuf:"bytes,50004,opt,name=transport_scheme,json=transportScheme,proto3" json:"transport_scheme,omitempty"`
+	// The connector set need_p2p, which a disable_p2p node still serves.
+	ConnectorNeedP2P bool `protobuf:"varint,50005,opt,name=connector_need_p2p,json=connectorNeedP2p,proto3" json:"connector_need_p2p,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *TcpHolePunchRequest) Reset() {
@@ -2288,11 +2308,48 @@ func (x *TcpHolePunchRequest) GetConnectorMappedAddr() *common.SocketAddr {
 	return nil
 }
 
+func (x *TcpHolePunchRequest) GetConnectorNatType() common.NatType {
+	if x != nil {
+		return x.ConnectorNatType
+	}
+	return common.NatType(0)
+}
+
+func (x *TcpHolePunchRequest) GetPortPredictionWindow() uint32 {
+	if x != nil {
+		return x.PortPredictionWindow
+	}
+	return 0
+}
+
+func (x *TcpHolePunchRequest) GetTransportScheme() string {
+	if x != nil {
+		return x.TransportScheme
+	}
+	return ""
+}
+
+func (x *TcpHolePunchRequest) GetConnectorNeedP2P() bool {
+	if x != nil {
+		return x.ConnectorNeedP2P
+	}
+	return false
+}
+
 type TcpHolePunchResponse struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	ListenerMappedAddr *common.SocketAddr     `protobuf:"bytes,1,opt,name=listener_mapped_addr,json=listenerMappedAddr,proto3" json:"listener_mapped_addr,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	ListenerNatType    common.NatType         `protobuf:"varint,50001,opt,name=listener_nat_type,json=listenerNatType,proto3,enum=common.NatType" json:"listener_nat_type,omitempty"`
+	// Echoes the window the listener will use; 0 means no extension support.
+	PortPredictionWindow uint32 `protobuf:"varint,50002,opt,name=port_prediction_window,json=portPredictionWindow,proto3" json:"port_prediction_window,omitempty"`
+	// Mappings of additional local ports the listener dials from when it sits
+	// behind a predictable symmetric NAT.
+	ExtraListenerMappedAddrs []*common.SocketAddr `protobuf:"bytes,50003,rep,name=extra_listener_mapped_addrs,json=extraListenerMappedAddrs,proto3" json:"extra_listener_mapped_addrs,omitempty"`
+	// The transport the listener accepted; empty means plain tcp, whatever was
+	// asked for.
+	TransportScheme string `protobuf:"bytes,50004,opt,name=transport_scheme,json=transportScheme,proto3" json:"transport_scheme,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *TcpHolePunchResponse) Reset() {
@@ -2330,6 +2387,34 @@ func (x *TcpHolePunchResponse) GetListenerMappedAddr() *common.SocketAddr {
 		return x.ListenerMappedAddr
 	}
 	return nil
+}
+
+func (x *TcpHolePunchResponse) GetListenerNatType() common.NatType {
+	if x != nil {
+		return x.ListenerNatType
+	}
+	return common.NatType(0)
+}
+
+func (x *TcpHolePunchResponse) GetPortPredictionWindow() uint32 {
+	if x != nil {
+		return x.PortPredictionWindow
+	}
+	return 0
+}
+
+func (x *TcpHolePunchResponse) GetExtraListenerMappedAddrs() []*common.SocketAddr {
+	if x != nil {
+		return x.ExtraListenerMappedAddrs
+	}
+	return nil
+}
+
+func (x *TcpHolePunchResponse) GetTransportScheme() string {
+	if x != nil {
+		return x.TransportScheme
+	}
+	return ""
 }
 
 type DirectConnectedPeerInfo struct {
@@ -3542,11 +3627,12 @@ const file_peer_rpc_proto_rawDesc = "" +
 	"\x0econnector_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\rconnectorAddr\x12#\n" +
 	"\rlistener_port\x18\x02 \x01(\rR\flistenerPort\x12>\n" +
 	"\x12preferred_src_ipv6\x18\x03 \x01(\v2\x10.common.Ipv6AddrR\x10preferredSrcIpv6\x12;\n" +
-	"\x0fconnector_addrs\x18\x04 \x03(\v2\x12.common.SocketAddrR\x0econnectorAddrs\"\xa8\x01\n" +
+	"\x0fconnector_addrs\x18\x04 \x03(\v2\x12.common.SocketAddrR\x0econnectorAddrs\"\xd8\x01\n" +
 	"\x1aSelectPunchListenerRequest\x12\x1b\n" +
 	"\tforce_new\x18\x01 \x01(\bR\bforceNew\x12.\n" +
 	"\x13prefer_port_mapping\x18\x02 \x01(\bR\x11preferPortMapping\x12*\n" +
-	"\x0etransaction_id\x18\x03 \x01(\rH\x00R\rtransactionId\x88\x01\x01B\x11\n" +
+	"\x0etransaction_id\x18\x03 \x01(\rH\x00R\rtransactionId\x88\x01\x01\x12.\n" +
+	"\x12connector_need_p2p\x18Ն\x03 \x01(\bR\x10connectorNeedP2pB\x11\n" +
 	"\x0f_transaction_id\"\xa2\x01\n" +
 	"\x1bSelectPunchListenerResponse\x12D\n" +
 	"\x14listener_mapped_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\x12listenerMappedAddr\x12*\n" +
@@ -3588,11 +3674,19 @@ const file_peer_rpc_proto_rawDesc = "" +
 	"waitTimeMs\"{\n" +
 	"\"SendPunchPacketBothEasySymResponse\x12\x17\n" +
 	"\ais_busy\x18\x01 \x01(\bR\x06isBusy\x12<\n" +
-	"\x10base_mapped_addr\x18\x02 \x01(\v2\x12.common.SocketAddrR\x0ebaseMappedAddr\"]\n" +
+	"\x10base_mapped_addr\x18\x02 \x01(\v2\x12.common.SocketAddrR\x0ebaseMappedAddr\"\xb3\x02\n" +
 	"\x13TcpHolePunchRequest\x12F\n" +
-	"\x15connector_mapped_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\x13connectorMappedAddr\"\\\n" +
+	"\x15connector_mapped_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\x13connectorMappedAddr\x12?\n" +
+	"\x12connector_nat_type\x18ц\x03 \x01(\x0e2\x0f.common.NatTypeR\x10connectorNatType\x126\n" +
+	"\x16port_prediction_window\x18҆\x03 \x01(\rR\x14portPredictionWindow\x12+\n" +
+	"\x10transport_scheme\x18Ԇ\x03 \x01(\tR\x0ftransportScheme\x12.\n" +
+	"\x12connector_need_p2p\x18Ն\x03 \x01(\bR\x10connectorNeedP2p\"\xd5\x02\n" +
 	"\x14TcpHolePunchResponse\x12D\n" +
-	"\x14listener_mapped_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\x12listenerMappedAddr\"8\n" +
+	"\x14listener_mapped_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\x12listenerMappedAddr\x12=\n" +
+	"\x11listener_nat_type\x18ц\x03 \x01(\x0e2\x0f.common.NatTypeR\x0flistenerNatType\x126\n" +
+	"\x16port_prediction_window\x18҆\x03 \x01(\rR\x14portPredictionWindow\x12S\n" +
+	"\x1bextra_listener_mapped_addrs\x18ӆ\x03 \x03(\v2\x12.common.SocketAddrR\x18extraListenerMappedAddrs\x12+\n" +
+	"\x10transport_scheme\x18Ԇ\x03 \x01(\tR\x0ftransportScheme\"8\n" +
 	"\x17DirectConnectedPeerInfo\x12\x1d\n" +
 	"\n" +
 	"latency_ms\x18\x01 \x01(\x05R\tlatencyMs\"\xcd\x01\n" +
@@ -3853,65 +3947,68 @@ var file_peer_rpc_proto_depIdxs = []int32{
 	58, // 47: peer_rpc.SendPunchPacketBothEasySymRequest.public_ip:type_name -> common.Ipv4Addr
 	65, // 48: peer_rpc.SendPunchPacketBothEasySymResponse.base_mapped_addr:type_name -> common.SocketAddr
 	65, // 49: peer_rpc.TcpHolePunchRequest.connector_mapped_addr:type_name -> common.SocketAddr
-	65, // 50: peer_rpc.TcpHolePunchResponse.listener_mapped_addr:type_name -> common.SocketAddr
-	54, // 51: peer_rpc.PeerInfoForGlobalMap.direct_peers:type_name -> peer_rpc.PeerInfoForGlobalMap.DirectPeersEntry
-	37, // 52: peer_rpc.ReportPeersRequest.peer_infos:type_name -> peer_rpc.PeerInfoForGlobalMap
-	55, // 53: peer_rpc.GlobalPeerMap.map:type_name -> peer_rpc.GlobalPeerMap.MapEntry
-	56, // 54: peer_rpc.GetGlobalPeerMapResponse.global_peer_map:type_name -> peer_rpc.GetGlobalPeerMapResponse.GlobalPeerMapEntry
-	65, // 55: peer_rpc.KcpConnData.src:type_name -> common.SocketAddr
-	65, // 56: peer_rpc.KcpConnData.dst:type_name -> common.SocketAddr
-	57, // 57: peer_rpc.PeerConnNoiseMsg1Pb.a_conn_id:type_name -> common.UUID
-	3,  // 58: peer_rpc.PeerConnNoiseMsg2Pb.action:type_name -> peer_rpc.PeerConnSessionActionPb
-	57, // 59: peer_rpc.PeerConnNoiseMsg2Pb.b_conn_id:type_name -> common.UUID
-	57, // 60: peer_rpc.PeerConnNoiseMsg2Pb.a_conn_id_echo:type_name -> common.UUID
-	57, // 61: peer_rpc.RelayNoiseMsg1Pb.a_conn_id:type_name -> common.UUID
-	3,  // 62: peer_rpc.RelayNoiseMsg2Pb.action:type_name -> peer_rpc.PeerConnSessionActionPb
-	57, // 63: peer_rpc.RelayNoiseMsg2Pb.b_conn_id:type_name -> common.UUID
-	57, // 64: peer_rpc.RelayNoiseMsg2Pb.a_conn_id_echo:type_name -> common.UUID
-	57, // 65: peer_rpc.PeerConnNoiseMsg3Pb.a_conn_id_echo:type_name -> common.UUID
-	57, // 66: peer_rpc.PeerConnNoiseMsg3Pb.b_conn_id_echo:type_name -> common.UUID
-	7,  // 67: peer_rpc.RouteConnPeerList.PeerConnInfo.peer_id:type_name -> peer_rpc.PeerIdVersion
-	11, // 68: peer_rpc.RouteForeignNetworkInfos.Info.key:type_name -> peer_rpc.ForeignNetworkRouteInfoKey
-	12, // 69: peer_rpc.RouteForeignNetworkInfos.Info.value:type_name -> peer_rpc.ForeignNetworkRouteInfoEntry
-	52, // 70: peer_rpc.RouteForeignNetworkSummary.InfoMapEntry.value:type_name -> peer_rpc.RouteForeignNetworkSummary.Info
-	36, // 71: peer_rpc.PeerInfoForGlobalMap.DirectPeersEntry.value:type_name -> peer_rpc.DirectConnectedPeerInfo
-	37, // 72: peer_rpc.GlobalPeerMap.MapEntry.value:type_name -> peer_rpc.PeerInfoForGlobalMap
-	37, // 73: peer_rpc.GetGlobalPeerMapResponse.GlobalPeerMapEntry.value:type_name -> peer_rpc.PeerInfoForGlobalMap
-	16, // 74: peer_rpc.OspfRouteRpc.SyncRouteInfo:input_type -> peer_rpc.SyncRouteInfoRequest
-	18, // 75: peer_rpc.PublicIpv6AddrRpc.AcquireLease:input_type -> peer_rpc.AcquireIpv6PublicAddrLeaseRequest
-	19, // 76: peer_rpc.PublicIpv6AddrRpc.RenewLease:input_type -> peer_rpc.RenewIpv6PublicAddrLeaseRequest
-	20, // 77: peer_rpc.PublicIpv6AddrRpc.ReleaseLease:input_type -> peer_rpc.ReleaseIpv6PublicAddrLeaseRequest
-	21, // 78: peer_rpc.PublicIpv6AddrRpc.GetLease:input_type -> peer_rpc.GetIpv6PublicAddrLeaseRequest
-	23, // 79: peer_rpc.DirectConnectorRpc.GetIpList:input_type -> peer_rpc.GetIpListRequest
-	25, // 80: peer_rpc.DirectConnectorRpc.SendUdpHolePunchPacket:input_type -> peer_rpc.SendUdpHolePunchPacketRequest
-	26, // 81: peer_rpc.UdpHolePunchRpc.SelectPunchListener:input_type -> peer_rpc.SelectPunchListenerRequest
-	28, // 82: peer_rpc.UdpHolePunchRpc.SendPunchPacketCone:input_type -> peer_rpc.SendPunchPacketConeRequest
-	29, // 83: peer_rpc.UdpHolePunchRpc.SendPunchPacketHardSym:input_type -> peer_rpc.SendPunchPacketHardSymRequest
-	31, // 84: peer_rpc.UdpHolePunchRpc.SendPunchPacketEasySym:input_type -> peer_rpc.SendPunchPacketEasySymRequest
-	32, // 85: peer_rpc.UdpHolePunchRpc.SendPunchPacketBothEasySym:input_type -> peer_rpc.SendPunchPacketBothEasySymRequest
-	34, // 86: peer_rpc.TcpHolePunchRpc.ExchangeMappedAddr:input_type -> peer_rpc.TcpHolePunchRequest
-	38, // 87: peer_rpc.PeerCenterRpc.ReportPeers:input_type -> peer_rpc.ReportPeersRequest
-	41, // 88: peer_rpc.PeerCenterRpc.GetGlobalPeerMap:input_type -> peer_rpc.GetGlobalPeerMapRequest
-	17, // 89: peer_rpc.OspfRouteRpc.SyncRouteInfo:output_type -> peer_rpc.SyncRouteInfoResponse
-	22, // 90: peer_rpc.PublicIpv6AddrRpc.AcquireLease:output_type -> peer_rpc.Ipv6PublicAddrLeaseReply
-	22, // 91: peer_rpc.PublicIpv6AddrRpc.RenewLease:output_type -> peer_rpc.Ipv6PublicAddrLeaseReply
-	66, // 92: peer_rpc.PublicIpv6AddrRpc.ReleaseLease:output_type -> common.Void
-	22, // 93: peer_rpc.PublicIpv6AddrRpc.GetLease:output_type -> peer_rpc.Ipv6PublicAddrLeaseReply
-	24, // 94: peer_rpc.DirectConnectorRpc.GetIpList:output_type -> peer_rpc.GetIpListResponse
-	66, // 95: peer_rpc.DirectConnectorRpc.SendUdpHolePunchPacket:output_type -> common.Void
-	27, // 96: peer_rpc.UdpHolePunchRpc.SelectPunchListener:output_type -> peer_rpc.SelectPunchListenerResponse
-	66, // 97: peer_rpc.UdpHolePunchRpc.SendPunchPacketCone:output_type -> common.Void
-	30, // 98: peer_rpc.UdpHolePunchRpc.SendPunchPacketHardSym:output_type -> peer_rpc.SendPunchPacketHardSymResponse
-	66, // 99: peer_rpc.UdpHolePunchRpc.SendPunchPacketEasySym:output_type -> common.Void
-	33, // 100: peer_rpc.UdpHolePunchRpc.SendPunchPacketBothEasySym:output_type -> peer_rpc.SendPunchPacketBothEasySymResponse
-	35, // 101: peer_rpc.TcpHolePunchRpc.ExchangeMappedAddr:output_type -> peer_rpc.TcpHolePunchResponse
-	39, // 102: peer_rpc.PeerCenterRpc.ReportPeers:output_type -> peer_rpc.ReportPeersResponse
-	42, // 103: peer_rpc.PeerCenterRpc.GetGlobalPeerMap:output_type -> peer_rpc.GetGlobalPeerMapResponse
-	89, // [89:104] is the sub-list for method output_type
-	74, // [74:89] is the sub-list for method input_type
-	74, // [74:74] is the sub-list for extension type_name
-	74, // [74:74] is the sub-list for extension extendee
-	0,  // [0:74] is the sub-list for field type_name
+	59, // 50: peer_rpc.TcpHolePunchRequest.connector_nat_type:type_name -> common.NatType
+	65, // 51: peer_rpc.TcpHolePunchResponse.listener_mapped_addr:type_name -> common.SocketAddr
+	59, // 52: peer_rpc.TcpHolePunchResponse.listener_nat_type:type_name -> common.NatType
+	65, // 53: peer_rpc.TcpHolePunchResponse.extra_listener_mapped_addrs:type_name -> common.SocketAddr
+	54, // 54: peer_rpc.PeerInfoForGlobalMap.direct_peers:type_name -> peer_rpc.PeerInfoForGlobalMap.DirectPeersEntry
+	37, // 55: peer_rpc.ReportPeersRequest.peer_infos:type_name -> peer_rpc.PeerInfoForGlobalMap
+	55, // 56: peer_rpc.GlobalPeerMap.map:type_name -> peer_rpc.GlobalPeerMap.MapEntry
+	56, // 57: peer_rpc.GetGlobalPeerMapResponse.global_peer_map:type_name -> peer_rpc.GetGlobalPeerMapResponse.GlobalPeerMapEntry
+	65, // 58: peer_rpc.KcpConnData.src:type_name -> common.SocketAddr
+	65, // 59: peer_rpc.KcpConnData.dst:type_name -> common.SocketAddr
+	57, // 60: peer_rpc.PeerConnNoiseMsg1Pb.a_conn_id:type_name -> common.UUID
+	3,  // 61: peer_rpc.PeerConnNoiseMsg2Pb.action:type_name -> peer_rpc.PeerConnSessionActionPb
+	57, // 62: peer_rpc.PeerConnNoiseMsg2Pb.b_conn_id:type_name -> common.UUID
+	57, // 63: peer_rpc.PeerConnNoiseMsg2Pb.a_conn_id_echo:type_name -> common.UUID
+	57, // 64: peer_rpc.RelayNoiseMsg1Pb.a_conn_id:type_name -> common.UUID
+	3,  // 65: peer_rpc.RelayNoiseMsg2Pb.action:type_name -> peer_rpc.PeerConnSessionActionPb
+	57, // 66: peer_rpc.RelayNoiseMsg2Pb.b_conn_id:type_name -> common.UUID
+	57, // 67: peer_rpc.RelayNoiseMsg2Pb.a_conn_id_echo:type_name -> common.UUID
+	57, // 68: peer_rpc.PeerConnNoiseMsg3Pb.a_conn_id_echo:type_name -> common.UUID
+	57, // 69: peer_rpc.PeerConnNoiseMsg3Pb.b_conn_id_echo:type_name -> common.UUID
+	7,  // 70: peer_rpc.RouteConnPeerList.PeerConnInfo.peer_id:type_name -> peer_rpc.PeerIdVersion
+	11, // 71: peer_rpc.RouteForeignNetworkInfos.Info.key:type_name -> peer_rpc.ForeignNetworkRouteInfoKey
+	12, // 72: peer_rpc.RouteForeignNetworkInfos.Info.value:type_name -> peer_rpc.ForeignNetworkRouteInfoEntry
+	52, // 73: peer_rpc.RouteForeignNetworkSummary.InfoMapEntry.value:type_name -> peer_rpc.RouteForeignNetworkSummary.Info
+	36, // 74: peer_rpc.PeerInfoForGlobalMap.DirectPeersEntry.value:type_name -> peer_rpc.DirectConnectedPeerInfo
+	37, // 75: peer_rpc.GlobalPeerMap.MapEntry.value:type_name -> peer_rpc.PeerInfoForGlobalMap
+	37, // 76: peer_rpc.GetGlobalPeerMapResponse.GlobalPeerMapEntry.value:type_name -> peer_rpc.PeerInfoForGlobalMap
+	16, // 77: peer_rpc.OspfRouteRpc.SyncRouteInfo:input_type -> peer_rpc.SyncRouteInfoRequest
+	18, // 78: peer_rpc.PublicIpv6AddrRpc.AcquireLease:input_type -> peer_rpc.AcquireIpv6PublicAddrLeaseRequest
+	19, // 79: peer_rpc.PublicIpv6AddrRpc.RenewLease:input_type -> peer_rpc.RenewIpv6PublicAddrLeaseRequest
+	20, // 80: peer_rpc.PublicIpv6AddrRpc.ReleaseLease:input_type -> peer_rpc.ReleaseIpv6PublicAddrLeaseRequest
+	21, // 81: peer_rpc.PublicIpv6AddrRpc.GetLease:input_type -> peer_rpc.GetIpv6PublicAddrLeaseRequest
+	23, // 82: peer_rpc.DirectConnectorRpc.GetIpList:input_type -> peer_rpc.GetIpListRequest
+	25, // 83: peer_rpc.DirectConnectorRpc.SendUdpHolePunchPacket:input_type -> peer_rpc.SendUdpHolePunchPacketRequest
+	26, // 84: peer_rpc.UdpHolePunchRpc.SelectPunchListener:input_type -> peer_rpc.SelectPunchListenerRequest
+	28, // 85: peer_rpc.UdpHolePunchRpc.SendPunchPacketCone:input_type -> peer_rpc.SendPunchPacketConeRequest
+	29, // 86: peer_rpc.UdpHolePunchRpc.SendPunchPacketHardSym:input_type -> peer_rpc.SendPunchPacketHardSymRequest
+	31, // 87: peer_rpc.UdpHolePunchRpc.SendPunchPacketEasySym:input_type -> peer_rpc.SendPunchPacketEasySymRequest
+	32, // 88: peer_rpc.UdpHolePunchRpc.SendPunchPacketBothEasySym:input_type -> peer_rpc.SendPunchPacketBothEasySymRequest
+	34, // 89: peer_rpc.TcpHolePunchRpc.ExchangeMappedAddr:input_type -> peer_rpc.TcpHolePunchRequest
+	38, // 90: peer_rpc.PeerCenterRpc.ReportPeers:input_type -> peer_rpc.ReportPeersRequest
+	41, // 91: peer_rpc.PeerCenterRpc.GetGlobalPeerMap:input_type -> peer_rpc.GetGlobalPeerMapRequest
+	17, // 92: peer_rpc.OspfRouteRpc.SyncRouteInfo:output_type -> peer_rpc.SyncRouteInfoResponse
+	22, // 93: peer_rpc.PublicIpv6AddrRpc.AcquireLease:output_type -> peer_rpc.Ipv6PublicAddrLeaseReply
+	22, // 94: peer_rpc.PublicIpv6AddrRpc.RenewLease:output_type -> peer_rpc.Ipv6PublicAddrLeaseReply
+	66, // 95: peer_rpc.PublicIpv6AddrRpc.ReleaseLease:output_type -> common.Void
+	22, // 96: peer_rpc.PublicIpv6AddrRpc.GetLease:output_type -> peer_rpc.Ipv6PublicAddrLeaseReply
+	24, // 97: peer_rpc.DirectConnectorRpc.GetIpList:output_type -> peer_rpc.GetIpListResponse
+	66, // 98: peer_rpc.DirectConnectorRpc.SendUdpHolePunchPacket:output_type -> common.Void
+	27, // 99: peer_rpc.UdpHolePunchRpc.SelectPunchListener:output_type -> peer_rpc.SelectPunchListenerResponse
+	66, // 100: peer_rpc.UdpHolePunchRpc.SendPunchPacketCone:output_type -> common.Void
+	30, // 101: peer_rpc.UdpHolePunchRpc.SendPunchPacketHardSym:output_type -> peer_rpc.SendPunchPacketHardSymResponse
+	66, // 102: peer_rpc.UdpHolePunchRpc.SendPunchPacketEasySym:output_type -> common.Void
+	33, // 103: peer_rpc.UdpHolePunchRpc.SendPunchPacketBothEasySym:output_type -> peer_rpc.SendPunchPacketBothEasySymResponse
+	35, // 104: peer_rpc.TcpHolePunchRpc.ExchangeMappedAddr:output_type -> peer_rpc.TcpHolePunchResponse
+	39, // 105: peer_rpc.PeerCenterRpc.ReportPeers:output_type -> peer_rpc.ReportPeersResponse
+	42, // 106: peer_rpc.PeerCenterRpc.GetGlobalPeerMap:output_type -> peer_rpc.GetGlobalPeerMapResponse
+	92, // [92:107] is the sub-list for method output_type
+	77, // [77:92] is the sub-list for method input_type
+	77, // [77:77] is the sub-list for extension type_name
+	77, // [77:77] is the sub-list for extension extendee
+	0,  // [0:77] is the sub-list for field type_name
 }
 
 func init() { file_peer_rpc_proto_init() }

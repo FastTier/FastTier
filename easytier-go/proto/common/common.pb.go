@@ -268,8 +268,37 @@ type Flags struct {
 	EnableUdpFec     bool `protobuf:"varint,45,opt,name=enable_udp_fec,json=enableUdpFec,proto3" json:"enable_udp_fec,omitempty"`
 	EnableUdpFecKcp  bool `protobuf:"varint,46,opt,name=enable_udp_fec_kcp,json=enableUdpFecKcp,proto3" json:"enable_udp_fec_kcp,omitempty"`
 	EnableUdpFecQuic bool `protobuf:"varint,47,opt,name=enable_udp_fec_quic,json=enableUdpFecQuic,proto3" json:"enable_udp_fec_quic,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Cumulative-traffic policy for foreign network relay, e.g.
+	// "reset=30d,100GB:limit=2MB,500GB:block" (actions: limit=, block, disconnect). Empty means no policy.
+	FlowPolicy string `protobuf:"bytes,48,opt,name=flow_policy,json=flowPolicy,proto3" json:"flow_policy,omitempty"`
+	// Fields below 50000 belong to the upstream numbering; the ones from 50001
+	// on are specific to this distribution.
+	// Server name sent in the TLS handshake of outbound wss connections. A
+	// `sni=` query parameter on the connection URL takes precedence.
+	Sni string `protobuf:"bytes,50001,opt,name=sni,proto3" json:"sni,omitempty"`
+	// Traffic style of the ws/wss upgrade request: "speedtest" or "video".
+	// Empty keeps the plain upgrade request.
+	TrafficDisguise string `protobuf:"bytes,50002,opt,name=traffic_disguise,json=trafficDisguise,proto3" json:"traffic_disguise,omitempty"`
+	// How automatic peer-to-peer connections use disguised transports (wss
+	// after a TCP hole punch, ws/wss/http3 for direct connections): "prefer",
+	// "off" (do not ask, but accept a peer asking), "disabled" or "only".
+	P2PDisguiseMode string `protobuf:"bytes,50003,opt,name=p2p_disguise_mode,json=p2pDisguiseMode,proto3" json:"p2p_disguise_mode,omitempty"`
+	// Desired number of physical tunnels to a peer, 1 to 16. When both ends
+	// support it the target is the average of the two, rounded half up.
+	ParallelConnections uint32 `protobuf:"varint,50005,opt,name=parallel_connections,json=parallelConnections,proto3" json:"parallel_connections,omitempty"`
+	// Keeps a single tunnel per peer while leaving `parallel_connections`
+	// untouched. Either end disabling it is enough.
+	DisableParallelConnections bool `protobuf:"varint,50006,opt,name=disable_parallel_connections,json=disableParallelConnections,proto3" json:"disable_parallel_connections,omitempty"`
+	// Once a disguised (wss/http3) automatic connection to a peer has proven
+	// itself, close the plain automatic connections to the same peer. Manually
+	// configured and listener connections are never closed this way, and it is
+	// inactive while `p2p_disguise_mode` is "disabled".
+	CloseRedundantConnsWhenDisguised bool `protobuf:"varint,50007,opt,name=close_redundant_conns_when_disguised,json=closeRedundantConnsWhenDisguised,proto3" json:"close_redundant_conns_when_disguised,omitempty"`
+	// File that keeps the cumulative `flow_policy` counter across restarts.
+	// Empty keeps it in memory only.
+	FlowStateFile string `protobuf:"bytes,50009,opt,name=flow_state_file,json=flowStateFile,proto3" json:"flow_state_file,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Flags) Reset() {
@@ -624,6 +653,62 @@ func (x *Flags) GetEnableUdpFecQuic() bool {
 		return x.EnableUdpFecQuic
 	}
 	return false
+}
+
+func (x *Flags) GetFlowPolicy() string {
+	if x != nil {
+		return x.FlowPolicy
+	}
+	return ""
+}
+
+func (x *Flags) GetSni() string {
+	if x != nil {
+		return x.Sni
+	}
+	return ""
+}
+
+func (x *Flags) GetTrafficDisguise() string {
+	if x != nil {
+		return x.TrafficDisguise
+	}
+	return ""
+}
+
+func (x *Flags) GetP2PDisguiseMode() string {
+	if x != nil {
+		return x.P2PDisguiseMode
+	}
+	return ""
+}
+
+func (x *Flags) GetParallelConnections() uint32 {
+	if x != nil {
+		return x.ParallelConnections
+	}
+	return 0
+}
+
+func (x *Flags) GetDisableParallelConnections() bool {
+	if x != nil {
+		return x.DisableParallelConnections
+	}
+	return false
+}
+
+func (x *Flags) GetCloseRedundantConnsWhenDisguised() bool {
+	if x != nil {
+		return x.CloseRedundantConnsWhenDisguised
+	}
+	return false
+}
+
+func (x *Flags) GetFlowStateFile() string {
+	if x != nil {
+		return x.FlowStateFile
+	}
+	return ""
 }
 
 type RpcDescriptor struct {
@@ -2224,7 +2309,7 @@ var File_common_proto protoreflect.FileDescriptor
 
 const file_common_proto_rawDesc = "" +
 	"\n" +
-	"\fcommon.proto\x12\x06common\x1a\x11annotations.proto\x1a\verror.proto\"\xb0\x15\n" +
+	"\fcommon.proto\x12\x06common\x1a\x11annotations.proto\x1a\verror.proto\"\x85\x19\n" +
 	"\x05Flags\x124\n" +
 	"\x10default_protocol\x18\x01 \x01(\tB\t\x8a\xb5\x18\x05\n" +
 	"\x03tcpR\x0fdefaultProtocol\x12#\n" +
@@ -2332,7 +2417,25 @@ const file_common_proto_rawDesc = "" +
 	"\x12enable_udp_fec_kcp\x18. \x01(\bB\v\x8a\xb5\x18\a\n" +
 	"\x05falseR\x0fenableUdpFecKcp\x12:\n" +
 	"\x13enable_udp_fec_quic\x18/ \x01(\bB\v\x8a\xb5\x18\a\n" +
-	"\x05falseR\x10enableUdpFecQuicB\x0e\n" +
+	"\x05falseR\x10enableUdpFecQuic\x12'\n" +
+	"\vflow_policy\x180 \x01(\tB\x06\x8a\xb5\x18\x02\n" +
+	"\x00R\n" +
+	"flowPolicy\x12\x1a\n" +
+	"\x03sni\x18ц\x03 \x01(\tB\x06\x8a\xb5\x18\x02\n" +
+	"\x00R\x03sni\x123\n" +
+	"\x10traffic_disguise\x18҆\x03 \x01(\tB\x06\x8a\xb5\x18\x02\n" +
+	"\x00R\x0ftrafficDisguise\x12:\n" +
+	"\x11p2p_disguise_mode\x18ӆ\x03 \x01(\tB\f\x8a\xb5\x18\b\n" +
+	"\x06preferR\x0fp2pDisguiseMode\x12<\n" +
+	"\x14parallel_connections\x18Ն\x03 \x01(\rB\a\x8a\xb5\x18\x03\n" +
+	"\x011R\x13parallelConnections\x12O\n" +
+	"\x1cdisable_parallel_connections\x18ֆ\x03 \x01(\bB\v\x8a\xb5\x18\a\n" +
+	"\x05falseR\x1adisableParallelConnections\x12\\\n" +
+	"$close_redundant_conns_when_disguised\x18׆\x03 \x01(\bB\n" +
+	"\x8a\xb5\x18\x06\n" +
+	"\x04trueR closeRedundantConnsWhenDisguised\x120\n" +
+	"\x0fflow_state_file\x18ن\x03 \x01(\tB\x06\x8a\xb5\x18\x02\n" +
+	"\x00R\rflowStateFileB\x0e\n" +
 	"\f_socket_mark\"\x95\x01\n" +
 	"\rRpcDescriptor\x12\x1f\n" +
 	"\vdomain_name\x18\x01 \x01(\tR\n" +
