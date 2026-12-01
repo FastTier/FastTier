@@ -8,9 +8,9 @@ use async_trait::async_trait;
 use super::super::{HolePunchTunnelSink, port_mapping::UdpPortMappingLease};
 
 use crate::{
-    config::P2pPolicyFlags,
+    config::{P2pDisguiseMode, P2pPolicyFlags},
     connectivity::{
-        protocol::ClientProtocolUpgrader,
+        protocol::{ClientProtocolUpgrader, PUNCH_ROLE_PARAM},
         transport::{ConnectedTransport, ConnectedUdpSession},
     },
     foundation::task::ExternalTaskSignal,
@@ -33,6 +33,7 @@ pub trait UdpPunchAcceptor: Send {
 pub struct UdpPunchSocket {
     session: UdpSession,
     requested_remote_addr: SocketAddr,
+    native_http3: bool,
     lifetime_guard: Box<dyn Send + Sync>,
 }
 
@@ -44,14 +45,22 @@ impl UdpPunchSocket {
         Self {
             session,
             requested_remote_addr,
+            native_http3: false,
             lifetime_guard: Box::new(lifetime_guard),
         }
+    }
+
+    /// The session carries native HTTP/3 datagrams instead of EasyTier's udp
+    /// framing.
+    pub fn with_native_http3(mut self) -> Self {
+        self.native_http3 = true;
+        self
     }
 
     pub(crate) fn into_connected(self) -> (ConnectedUdpSession, url::Url) {
         (
             ConnectedUdpSession::new(self.session, self.lifetime_guard),
-            udp_url(self.requested_remote_addr),
+            punch_url(self.requested_remote_addr, self.native_http3),
         )
     }
 }
@@ -61,17 +70,81 @@ impl std::fmt::Debug for UdpPunchSocket {
         f.debug_struct("UdpPunchSocket")
             .field("session", &self.session)
             .field("requested_remote_addr", &self.requested_remote_addr)
+            .field("native_http3", &self.native_http3)
             .finish_non_exhaustive()
     }
 }
 
-fn udp_url(addr: SocketAddr) -> url::Url {
-    let mut url = url::Url::parse("udp://0.0.0.0").expect("static UDP URL should be valid");
+fn punch_url(addr: SocketAddr, native_http3: bool) -> url::Url {
+    let scheme = if native_http3 {
+        UDP_PUNCH_DISGUISE_SCHEME
+    } else {
+        "udp"
+    };
+    let mut url = url::Url::parse(&format!("{scheme}://0.0.0.0"))
+        .expect("static punch URL should be valid");
     url.set_ip_host(addr.ip())
         .expect("socket IP should be a valid URL host");
     url.set_port(Some(addr.port()))
-        .expect("UDP URL should accept a port");
+        .expect("punch URL should accept a port");
     url
+}
+
+/// Scheme of the disguised transport a punched UDP session can carry.
+pub const UDP_PUNCH_DISGUISE_SCHEME: &str = "http3";
+
+/// What the local node can offer for disguised (native HTTP/3) punch sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpPunchDisguise {
+    pub mode: P2pDisguiseMode,
+    /// The client protocol upgrader can speak HTTP/3 on a punched session.
+    pub supported: bool,
+}
+
+impl UdpPunchDisguise {
+    pub const PLAIN_ONLY: Self = Self {
+        mode: P2pDisguiseMode::Disabled,
+        supported: false,
+    };
+
+    /// What the connector asks for. Empty is the plain udp session; a
+    /// recent HTTP/3 failure downgrades `prefer` but never `only`.
+    pub fn proposal(self, recent_failure: bool) -> &'static str {
+        if !(self.supported && self.mode.proposes()) {
+            return "";
+        }
+        if recent_failure && self.mode.allows_plain() {
+            return "";
+        }
+        UDP_PUNCH_DISGUISE_SCHEME
+    }
+
+    /// The listener's answer to a proposal; `None` refuses the punch.
+    pub fn accepted(self, proposal: &str) -> Option<&'static str> {
+        if proposal == UDP_PUNCH_DISGUISE_SCHEME && self.supported && self.mode.allows_disguised()
+        {
+            return Some(UDP_PUNCH_DISGUISE_SCHEME);
+        }
+        self.mode.allows_plain().then_some("")
+    }
+
+    /// The scheme the connector ends up with once the listener answered.
+    pub fn finalized(self, answer: &str) -> Option<&'static str> {
+        if answer == UDP_PUNCH_DISGUISE_SCHEME && self.supported {
+            return Some(UDP_PUNCH_DISGUISE_SCHEME);
+        }
+        self.mode.allows_plain().then_some("")
+    }
+
+    /// Whether listeners should take plain EasyTier udp sessions.
+    pub fn accepts_plain(self) -> bool {
+        self.mode.allows_plain()
+    }
+
+    /// Whether listeners should take native HTTP/3 sessions.
+    pub fn accepts_disguised(self) -> bool {
+        self.supported && self.mode.allows_disguised()
+    }
 }
 
 pub struct UdpPunchListener<S> {
@@ -93,12 +166,16 @@ pub struct SelectPunchListener {
     pub force_new: bool,
     pub prefer_port_mapping: bool,
     pub transaction_id: Option<u32>,
+    /// Empty asks for the plain udp session, `http3` for native HTTP/3.
+    pub transport_scheme: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectPunchListenerResponse {
     pub listener_mapped_addr: SocketAddr,
     pub transaction_id: Option<u32>,
+    /// What the listener accepted; empty is the plain udp session.
+    pub transport_scheme: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,9 +337,16 @@ impl<TcpSocket: 'static, T> ProtocolUdpHolePunchTransportSink<TcpSocket, T> {
         connected: ConnectedUdpSession,
         requested_url: url::Url,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
-        self.protocol
-            .upgrade_client(ConnectedTransport::Udp(connected), requested_url)
-            .await
+        let timeout = self.protocol.connect_timeout(requested_url.scheme());
+        let upgrade = self
+            .protocol
+            .upgrade_client(ConnectedTransport::Udp(connected), requested_url);
+        match timeout {
+            Some(timeout) => crate::foundation::time::timeout(timeout, upgrade)
+                .await
+                .map_err(|_| anyhow::anyhow!("udp hole-punch upgrade timed out"))?,
+            None => upgrade.await,
+        }
     }
 }
 
@@ -286,8 +370,15 @@ where
     async fn add_server_transport(
         &self,
         connected: ConnectedUdpSession,
-        requested_url: url::Url,
+        mut requested_url: url::Url,
     ) -> anyhow::Result<()> {
+        // Native HTTP/3 needs a TLS server; the listening end of the punched
+        // pair takes that role.
+        if requested_url.scheme() != "udp" {
+            requested_url
+                .query_pairs_mut()
+                .append_pair(PUNCH_ROLE_PARAM, "server");
+        }
         let tunnel = self.upgrade(connected, requested_url).await?;
         self.tunnel_sink
             .add_server_tunnel(tunnel, PeerConnectionOrigin::UdpHolePunch)
@@ -349,7 +440,21 @@ pub trait UdpHolePunchRuntime: Send + Sync + 'static {
         &self,
         socket: Arc<Self::Socket>,
         remote: SocketAddr,
+        native_http3: bool,
     ) -> anyhow::Result<UdpPunchSocket>;
+
+    /// What this node offers for native HTTP/3 on punched sessions.
+    fn punch_disguise(&self) -> UdpPunchDisguise {
+        UdpPunchDisguise::PLAIN_ONLY
+    }
+
+    /// A native HTTP/3 punch to `peer` failed recently, so `prefer` falls
+    /// back to the plain session for a while.
+    fn native_http3_recently_failed(&self, _peer: crate::config::PeerId) -> bool {
+        false
+    }
+
+    fn note_native_http3_failure(&self, _peer: crate::config::PeerId) {}
 }
 
 #[async_trait]
@@ -488,6 +593,75 @@ mod tests {
         assert_eq!(protocol.upgrades.load(Ordering::Relaxed), 2);
         assert_eq!(tunnel_sink.clients.load(Ordering::Relaxed), 1);
         assert_eq!(tunnel_sink.servers.load(Ordering::Relaxed), 1);
+    }
+
+    #[derive(Default)]
+    struct RecordingProtocol {
+        urls: std::sync::Mutex<Vec<url::Url>>,
+    }
+
+    #[async_trait]
+    impl ClientProtocolUpgrader<()> for RecordingProtocol {
+        fn supports_scheme(&self, scheme: &str) -> bool {
+            scheme == "http3"
+        }
+
+        async fn upgrade_client(
+            &self,
+            _connected: ConnectedTransport<()>,
+            requested_url: url::Url,
+        ) -> anyhow::Result<Box<dyn Tunnel>> {
+            self.urls.lock().unwrap().push(requested_url);
+            anyhow::bail!("recorded")
+        }
+    }
+
+    #[tokio::test]
+    async fn native_http3_punch_gives_the_listening_end_the_server_role() {
+        let protocol = Arc::new(RecordingProtocol::default());
+        let sink = ProtocolUdpHolePunchTransportSink::<(), _>::new(
+            protocol.clone(),
+            Arc::new(MockTunnelSink::default()),
+        );
+
+        let (client, client_url) = punched_socket(1000, 2000).with_native_http3().into_connected();
+        assert!(sink.add_client_transport(client, client_url).await.is_err());
+        let (server, server_url) = punched_socket(1001, 2001).with_native_http3().into_connected();
+        assert!(sink.add_server_transport(server, server_url).await.is_err());
+
+        let urls = protocol.urls.lock().unwrap();
+        assert_eq!(urls.len(), 2);
+        assert!(urls.iter().all(|url| url.scheme() == "http3"));
+        assert_eq!(urls[0].query(), None);
+        assert_eq!(urls[1].query(), Some("punch_role=server"));
+    }
+
+    #[test]
+    fn disguise_policy_matrix() {
+        let with = |mode, supported| UdpPunchDisguise { mode, supported };
+        let prefer = with(P2pDisguiseMode::Prefer, true);
+        assert_eq!(prefer.proposal(false), "http3");
+        assert_eq!(prefer.proposal(true), "");
+        assert_eq!(with(P2pDisguiseMode::Only, true).proposal(true), "http3");
+        assert_eq!(with(P2pDisguiseMode::Only, false).proposal(false), "");
+        assert_eq!(with(P2pDisguiseMode::Off, true).proposal(false), "");
+        assert_eq!(with(P2pDisguiseMode::Prefer, false).proposal(false), "");
+
+        assert_eq!(prefer.accepted("http3"), Some("http3"));
+        assert_eq!(prefer.accepted(""), Some(""));
+        assert_eq!(prefer.accepted("quic"), Some(""));
+        assert_eq!(with(P2pDisguiseMode::Only, true).accepted(""), None);
+        assert_eq!(with(P2pDisguiseMode::Disabled, true).accepted("http3"), Some(""));
+
+        assert_eq!(prefer.finalized("http3"), Some("http3"));
+        assert_eq!(prefer.finalized(""), Some(""));
+        assert_eq!(with(P2pDisguiseMode::Only, true).finalized(""), None);
+        assert_eq!(with(P2pDisguiseMode::Prefer, false).finalized("http3"), Some(""));
+
+        assert!(with(P2pDisguiseMode::Only, true).accepts_disguised());
+        assert!(!with(P2pDisguiseMode::Only, true).accepts_plain());
+        assert!(!with(P2pDisguiseMode::Disabled, true).accepts_disguised());
+        assert!(!with(P2pDisguiseMode::Prefer, false).accepts_disguised());
     }
 
     #[tokio::test]

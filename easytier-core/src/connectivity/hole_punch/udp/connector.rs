@@ -177,6 +177,7 @@ where
     #[tracing::instrument(skip(self))]
     async fn handle_punch_result(
         &self,
+        dst_peer_id: PeerId,
         ret: Result<Option<UdpPunchSocket>, Error>,
         backoff: Option<&mut BackOff>,
         round: Option<&mut u32>,
@@ -197,12 +198,16 @@ where
         match ret {
             Ok(Some(socket)) => {
                 let (connected, requested_url) = socket.into_connected();
+                let native_http3 = requested_url.scheme() != "udp";
                 if let Err(err) = self
                     .transport_sink
                     .add_client_transport(connected, requested_url)
                     .await
                 {
                     tracing::warn!(?err, "upgrade or add UDP hole-punch transport failed");
+                    if native_http3 {
+                        self.runtime.note_native_http3_failure(dst_peer_id);
+                    }
                     op(true);
                     false
                 } else {
@@ -245,7 +250,7 @@ where
             let ret = self.map_client_result(task_info.dst_peer_id, ret);
 
             if self
-                .handle_punch_result(ret, Some(&mut backoff), None)
+                .handle_punch_result(task_info.dst_peer_id, ret, Some(&mut backoff), None)
                 .await
             {
                 break;
@@ -277,7 +282,7 @@ where
                 )
                 .await;
                 let ret = self.map_client_result(task_info.dst_peer_id, ret);
-                if self.handle_punch_result(ret, None, None).await {
+                if self.handle_punch_result(task_info.dst_peer_id, ret, None, None).await {
                     break;
                 }
                 if self.should_skip_blacklisted(task_info.dst_peer_id) {
@@ -299,7 +304,7 @@ where
             let ret = self.map_client_result(task_info.dst_peer_id, ret);
 
             if self
-                .handle_punch_result(ret, Some(&mut backoff), Some(&mut round))
+                .handle_punch_result(task_info.dst_peer_id, ret, Some(&mut backoff), Some(&mut round))
                 .await
             {
                 break;
@@ -329,7 +334,7 @@ where
                 )
                 .await;
                 let ret = self.map_client_result(task_info.dst_peer_id, ret);
-                if self.handle_punch_result(ret, None, None).await {
+                if self.handle_punch_result(task_info.dst_peer_id, ret, None, None).await {
                     break;
                 }
                 if self.should_skip_blacklisted(task_info.dst_peer_id) {
@@ -354,7 +359,7 @@ where
             if is_busy {
                 backoff.rollback();
             } else if self
-                .handle_punch_result(ret, Some(&mut backoff), None)
+                .handle_punch_result(task_info.dst_peer_id, ret, Some(&mut backoff), None)
                 .await
             {
                 break;

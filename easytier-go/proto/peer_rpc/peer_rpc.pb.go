@@ -1718,8 +1718,11 @@ type SelectPunchListenerRequest struct {
 	TransactionId *uint32 `protobuf:"varint,3,opt,name=transaction_id,json=transactionId,proto3,oneof" json:"transaction_id,omitempty"`
 	// The connector set need_p2p, which a disable_p2p node still serves.
 	ConnectorNeedP2P bool `protobuf:"varint,50005,opt,name=connector_need_p2p,json=connectorNeedP2p,proto3" json:"connector_need_p2p,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Transport the connector wants for the punched session: empty is the plain
+	// EasyTier udp session, "http3" runs native HTTP/3 on the punched socket.
+	TransportScheme string `protobuf:"bytes,50004,opt,name=transport_scheme,json=transportScheme,proto3" json:"transport_scheme,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *SelectPunchListenerRequest) Reset() {
@@ -1780,13 +1783,23 @@ func (x *SelectPunchListenerRequest) GetConnectorNeedP2P() bool {
 	return false
 }
 
+func (x *SelectPunchListenerRequest) GetTransportScheme() string {
+	if x != nil {
+		return x.TransportScheme
+	}
+	return ""
+}
+
 type SelectPunchListenerResponse struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	ListenerMappedAddr *common.SocketAddr     `protobuf:"bytes,1,opt,name=listener_mapped_addr,json=listenerMappedAddr,proto3" json:"listener_mapped_addr,omitempty"`
 	// Echoed only after source observation is registered; absent on older peers.
 	TransactionId *uint32 `protobuf:"varint,2,opt,name=transaction_id,json=transactionId,proto3,oneof" json:"transaction_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// The transport the listener accepted; empty (also from older peers) means
+	// the plain EasyTier udp session, whatever was asked for.
+	TransportScheme string `protobuf:"bytes,50004,opt,name=transport_scheme,json=transportScheme,proto3" json:"transport_scheme,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *SelectPunchListenerResponse) Reset() {
@@ -1831,6 +1844,13 @@ func (x *SelectPunchListenerResponse) GetTransactionId() uint32 {
 		return *x.TransactionId
 	}
 	return 0
+}
+
+func (x *SelectPunchListenerResponse) GetTransportScheme() string {
+	if x != nil {
+		return x.TransportScheme
+	}
+	return ""
 }
 
 type SendPunchPacketConeRequest struct {
@@ -3627,16 +3647,18 @@ const file_peer_rpc_proto_rawDesc = "" +
 	"\x0econnector_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\rconnectorAddr\x12#\n" +
 	"\rlistener_port\x18\x02 \x01(\rR\flistenerPort\x12>\n" +
 	"\x12preferred_src_ipv6\x18\x03 \x01(\v2\x10.common.Ipv6AddrR\x10preferredSrcIpv6\x12;\n" +
-	"\x0fconnector_addrs\x18\x04 \x03(\v2\x12.common.SocketAddrR\x0econnectorAddrs\"\xd8\x01\n" +
+	"\x0fconnector_addrs\x18\x04 \x03(\v2\x12.common.SocketAddrR\x0econnectorAddrs\"\x85\x02\n" +
 	"\x1aSelectPunchListenerRequest\x12\x1b\n" +
 	"\tforce_new\x18\x01 \x01(\bR\bforceNew\x12.\n" +
 	"\x13prefer_port_mapping\x18\x02 \x01(\bR\x11preferPortMapping\x12*\n" +
 	"\x0etransaction_id\x18\x03 \x01(\rH\x00R\rtransactionId\x88\x01\x01\x12.\n" +
-	"\x12connector_need_p2p\x18Ն\x03 \x01(\bR\x10connectorNeedP2pB\x11\n" +
-	"\x0f_transaction_id\"\xa2\x01\n" +
+	"\x12connector_need_p2p\x18Ն\x03 \x01(\bR\x10connectorNeedP2p\x12+\n" +
+	"\x10transport_scheme\x18Ԇ\x03 \x01(\tR\x0ftransportSchemeB\x11\n" +
+	"\x0f_transaction_id\"\xcf\x01\n" +
 	"\x1bSelectPunchListenerResponse\x12D\n" +
 	"\x14listener_mapped_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\x12listenerMappedAddr\x12*\n" +
-	"\x0etransaction_id\x18\x02 \x01(\rH\x00R\rtransactionId\x88\x01\x01B\x11\n" +
+	"\x0etransaction_id\x18\x02 \x01(\rH\x00R\rtransactionId\x88\x01\x01\x12+\n" +
+	"\x10transport_scheme\x18Ԇ\x03 \x01(\tR\x0ftransportSchemeB\x11\n" +
 	"\x0f_transaction_id\"\xcb\x02\n" +
 	"\x1aSendPunchPacketConeRequest\x12D\n" +
 	"\x14listener_mapped_addr\x18\x01 \x01(\v2\x12.common.SocketAddrR\x12listenerMappedAddr\x12/\n" +

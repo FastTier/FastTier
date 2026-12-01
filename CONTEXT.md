@@ -243,13 +243,27 @@ certificate is self-signed and not verified, like `wss://`.
 The `p2p_disguise_mode` flag (protobuf 50003, default `prefer`) lets two nodes
 upgrade a TCP hole punch to a disguised transport. `prefer` asks the peer for
 `wss`, `off` does not ask but accepts a peer that asks, `disabled` never uses a
-disguised transport and `only` accepts nothing else and turns UDP hole punching
-off. The proposal rides on `TcpHolePunchRequest.transport_scheme` and the answer
-on `TcpHolePunchResponse.transport_scheme` (both 50004); an old peer ignores the
+disguised transport and `only` accepts nothing else. The proposal rides on
+`TcpHolePunchRequest.transport_scheme` and the answer on
+`TcpHolePunchResponse.transport_scheme` (both 50004); an old peer ignores the
 field and answers with the plain scheme, so the punch falls back to raw TCP. The
 accepted side serves the punched socket as a TLS/WebSocket server (URL
-parameter `punch_role=server`) while the initiator connects as a client. Direct
-connection ranking prefers `http3` when `default_protocol` is `udp` and `wss`
+parameter `punch_role=server`) while the initiator connects as a client.
+
+UDP hole punches negotiate the same way through `SelectPunchListenerRequest` and
+`SelectPunchListenerResponse` (`transport_scheme`, 50004), with the scheme `http3`.
+A disguised punch runs QUIC directly on the punched socket as a `Quic` classified
+session, without the EasyTier UDP session handshake; the listening end answers the
+QUIC handshake (`punch_role=server`) and the other end dials. The listener of a
+punch socket takes plain and native sessions according to the mode. After a
+failed native punch `prefer` uses the plain session for that peer for five
+minutes; `only` never falls back and, when the peer answers plain (an old peer),
+the punch fails and is retried with backoff. `only` also refuses the
+plain-session path where both ends are easy-symmetric, and switches UDP hole
+punching off on a node without native HTTP/3. Verified by unit tests and
+a loopback QUIC session test only, not across a real NAT.
+
+Direct connection ranking prefers `http3` when `default_protocol` is `udp` and `wss`
 otherwise. With `close_redundant_conns_when_disguised` (50007, default on) a
 direct or hole-punched `wss`/`http3` connection with a measured round trip makes
 the peer's plain direct or hole-punched connections redundant and they are closed

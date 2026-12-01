@@ -61,6 +61,7 @@ fn select_listener_request_to_rpc(
         force_new: request.force_new,
         prefer_port_mapping: request.prefer_port_mapping,
         transaction_id: request.transaction_id,
+        transport_scheme: request.transport_scheme,
     }
 }
 
@@ -69,6 +70,7 @@ fn select_listener_request_from_rpc(input: SelectPunchListenerRequest) -> Select
         force_new: input.force_new,
         prefer_port_mapping: input.prefer_port_mapping,
         transaction_id: input.transaction_id,
+        transport_scheme: input.transport_scheme,
     }
 }
 
@@ -77,6 +79,7 @@ fn select_listener_response_from_rpc(
 ) -> Result<CoreSelectPunchListenerResponse, UdpHolePunchSignalError> {
     Ok(CoreSelectPunchListenerResponse {
         transaction_id: response.transaction_id,
+        transport_scheme: response.transport_scheme,
         listener_mapped_addr: SocketAddr::from(
             response
                 .listener_mapped_addr
@@ -91,6 +94,7 @@ fn select_listener_response_to_rpc(
     SelectPunchListenerResponse {
         listener_mapped_addr: Some(response.listener_mapped_addr.into()),
         transaction_id: response.transaction_id,
+        transport_scheme: response.transport_scheme,
     }
 }
 
@@ -604,6 +608,7 @@ mod tests {
                 force_new: true,
                 prefer_port_mapping: false,
                 transaction_id: Some(0),
+                transport_scheme: String::new(),
             },
             false,
         );
@@ -627,6 +632,7 @@ mod tests {
         let response = select_listener_response_to_rpc(CoreSelectPunchListenerResponse {
             listener_mapped_addr: mapped_addr,
             transaction_id: Some(0),
+            transport_scheme: String::new(),
         });
         let legacy_response =
             LegacySelectPunchListenerResponse::decode(response.encode_to_vec().as_slice()).unwrap();
@@ -652,16 +658,19 @@ mod tests {
             force_new: true,
             prefer_port_mapping: false,
             transaction_id: Some(0),
+            transport_scheme: "http3".to_owned(),
         };
         let rpc_request = select_listener_request_to_rpc(domain_request.clone(), false);
         assert!(rpc_request.force_new);
         assert!(!rpc_request.prefer_port_mapping);
         assert_eq!(rpc_request.transaction_id, Some(0));
+        assert_eq!(rpc_request.transport_scheme, "http3");
         assert_eq!(
             select_listener_request_from_rpc(SelectPunchListenerRequest {
                 force_new: true,
                 prefer_port_mapping: false,
                 transaction_id: Some(0),
+                transport_scheme: "http3".to_owned(),
                 ..Default::default()
             }),
             domain_request
@@ -671,6 +680,7 @@ mod tests {
         let core_response = CoreSelectPunchListenerResponse {
             listener_mapped_addr: mapped_addr,
             transaction_id: Some(0),
+            transport_scheme: "http3".to_owned(),
         };
         let rpc_response = select_listener_response_to_rpc(core_response.clone());
         assert_eq!(

@@ -7,8 +7,10 @@ use std::{
 
 use anyhow::Context as _;
 use async_trait::async_trait;
+use dashmap::DashMap;
 
 use crate::{
+    config::PeerId,
     connectivity::{
         direct::DirectConnectorHost,
         hole_punch::port_mapping::{UdpPortMappingPlatform, start_udp_port_mapping},
@@ -21,8 +23,8 @@ use crate::{
         IpVersion, ListenerConnectionCounter, SocketContext,
         tcp::VirtualTcpSocketFactory,
         udp::{
-            UdpBindOptions, UdpSessionLayer, UdpSessionSocket, UdpSessionStunResponder,
-            VirtualUdpSocket, VirtualUdpSocketFactory,
+            UdpBindOptions, UdpSessionLayer, UdpSessionProtocol, UdpSessionSocket,
+            UdpSessionStunResponder, VirtualUdpSocket, VirtualUdpSocketFactory,
         },
     },
 };
@@ -31,6 +33,7 @@ use super::{
     ProtocolUdpHolePunchTransportSink, UdpHolePunchConnector, UdpHolePunchPeerSource,
     UdpHolePunchRuntime, UdpPunchAcceptor, UdpPunchListener, UdpPunchSocket, UdpResolvedPublicAddr,
     UdpSymPunchLock,
+    runtime::UdpPunchDisguise,
     rpc::{PeerRpcUdpHolePunchSignaling, UdpHolePunchRpcEndpoint, UdpHolePunchRpcSource},
 };
 
@@ -120,6 +123,7 @@ where
     server: Arc<CoreUdpHolePunchEndpoint<H, P>>,
     client: CoreUdpHolePunchConnector<H, P>,
     peer_source: Arc<P>,
+    native_http3_supported: bool,
 }
 
 impl<H, P> CoreUdpHolePunchService<H, P>
@@ -141,6 +145,7 @@ where
         socket_context: SocketContext,
         protocol: Arc<dyn ClientProtocolUpgrader<HostTcpSocket<H>>>,
     ) -> Self {
+        let native_http3_supported = protocol.supports_scheme(super::runtime::UDP_PUNCH_DISGUISE_SCHEME);
         let stun_mapper = stun.clone();
         let stun_info: Arc<dyn StunInfoProvider> = stun;
         let transport_sink = Arc::new(ProtocolUdpHolePunchTransportSink::new(
@@ -154,6 +159,7 @@ where
             platform,
             events,
             socket_context,
+            native_http3_supported,
         ));
         let sym_punch_lock = UdpSymPunchLock::default();
         let client = UdpHolePunchConnector::new(
@@ -182,14 +188,16 @@ where
             ),
             client,
             peer_source,
+            native_http3_supported,
         }
     }
 
     pub(crate) async fn start(&self) -> anyhow::Result<()> {
-        if self
-            .peer_source
-            .p2p_policy_flags()
-            .disable_udp_hole_punching
+        let flags = self.peer_source.p2p_policy_flags();
+        // Disguise-only needs native HTTP/3 on punched sessions; without it
+        // no UDP punch can satisfy the policy.
+        if flags.disable_udp_hole_punching
+            || (!flags.disguise.allows_plain() && !self.native_http3_supported)
         {
             return Ok(());
         }
@@ -216,6 +224,7 @@ where
     HostUdpSocket<H>: VirtualUdpSocket,
 {
     layer: Arc<CoreUdpSessionLayer<H>>,
+    disguise: UdpPunchDisguise,
 }
 
 #[async_trait]
@@ -225,13 +234,25 @@ where
     HostUdpSocket<H>: VirtualUdpSocket + 'static,
 {
     async fn accept(&mut self) -> anyhow::Result<UdpPunchSocket> {
-        let session = self.layer.accept().await?;
+        let plain = self.disguise.accepts_plain();
+        let native = self.disguise.accepts_disguised();
+        let layer = self.layer.clone();
+        // Plain EasyTier sessions and native HTTP/3 (QUIC) sessions share the
+        // punched socket; the policy decides which of them are taken.
+        let (session, native_http3) = tokio::select! {
+            session = layer.accept(), if plain => (session?, false),
+            session = layer.accept_classified_session(UdpSessionProtocol::Quic), if native => {
+                (session?, true)
+            }
+            else => std::future::pending().await,
+        };
         let remote_addr = session.peer_addr()?;
-        Ok(UdpPunchSocket::new(
-            session,
-            remote_addr,
-            self.layer.clone(),
-        ))
+        let socket = UdpPunchSocket::new(session, remote_addr, layer);
+        Ok(if native_http3 {
+            socket.with_native_http3()
+        } else {
+            socket
+        })
     }
 }
 
@@ -264,7 +285,9 @@ where
         Some(
             self.layer
                 .upgrade()
-                .map(|layer| layer.active_session_count() as u32)
+                .map(|layer| {
+                    (layer.active_session_count() + layer.active_classified_session_count()) as u32
+                })
                 .unwrap_or(0),
         )
     }
@@ -281,7 +304,13 @@ where
     platform: Option<Arc<dyn UdpPortMappingPlatform>>,
     events: Arc<dyn crate::events::CoreEventSink>,
     socket_context: SocketContext,
+    native_http3_supported: bool,
+    native_http3_failures: DashMap<PeerId, quanta::Instant>,
 }
+
+/// After a failed native HTTP/3 punch, `prefer` uses the plain session for
+/// this long before trying HTTP/3 again.
+const NATIVE_HTTP3_FALLBACK: std::time::Duration = std::time::Duration::from_secs(300);
 
 impl<H, P> CoreUdpHolePunchRuntime<H, P>
 where
@@ -296,6 +325,7 @@ where
         platform: Option<Arc<dyn UdpPortMappingPlatform>>,
         events: Arc<dyn crate::events::CoreEventSink>,
         socket_context: SocketContext,
+        native_http3_supported: bool,
     ) -> Self {
         Self {
             host,
@@ -304,6 +334,8 @@ where
             platform,
             events,
             socket_context,
+            native_http3_supported,
+            native_http3_failures: DashMap::new(),
         }
     }
 
@@ -312,6 +344,13 @@ where
             socket,
             self.host.clone(),
         ))
+    }
+
+    fn punch_disguise(&self) -> UdpPunchDisguise {
+        UdpPunchDisguise {
+            mode: self.peer_source.p2p_policy_flags().disguise,
+            supported: self.native_http3_supported,
+        }
     }
 
     async fn create_listener_with_mapping(
@@ -342,7 +381,10 @@ where
         let conn_counter = Arc::new(CoreUdpPunchConnCounter {
             layer: Arc::downgrade(&layer),
         });
-        let acceptor = Box::new(CoreUdpPunchAcceptor { layer });
+        let acceptor = Box::new(CoreUdpPunchAcceptor {
+            layer,
+            disguise: self.punch_disguise(),
+        });
 
         Ok(UdpPunchListener {
             socket,
@@ -448,11 +490,17 @@ where
         &self,
         socket: Arc<Self::Socket>,
         remote: SocketAddr,
+        native_http3: bool,
     ) -> anyhow::Result<UdpPunchSocket> {
         self.validate_socket_route(socket.socket_context(), remote)
             .await?;
         let layer = self.session_layer(socket);
-        let session = layer.connect(remote).await?;
+        let session = if native_http3 {
+            // QUIC provides its own handshake, so the session opens at once.
+            layer.open_classified_session(UdpSessionProtocol::Quic, remote)?
+        } else {
+            layer.connect(remote).await?
+        };
         if session.peer_addr()? != remote {
             tracing::debug!(
                 recv_addr = ?session.peer_addr()?,
@@ -460,7 +508,32 @@ where
                 "udp connect addr not match"
             );
         }
-        Ok(UdpPunchSocket::new(session, remote, layer))
+        let socket = UdpPunchSocket::new(session, remote, layer);
+        Ok(if native_http3 {
+            socket.with_native_http3()
+        } else {
+            socket
+        })
+    }
+
+    fn punch_disguise(&self) -> UdpPunchDisguise {
+        CoreUdpHolePunchRuntime::punch_disguise(self)
+    }
+
+    fn native_http3_recently_failed(&self, peer: PeerId) -> bool {
+        let Some(failed_at) = self.native_http3_failures.get(&peer).map(|entry| *entry) else {
+            return false;
+        };
+        if failed_at.elapsed() < NATIVE_HTTP3_FALLBACK {
+            true
+        } else {
+            self.native_http3_failures.remove(&peer);
+            false
+        }
+    }
+
+    fn note_native_http3_failure(&self, peer: PeerId) {
+        self.native_http3_failures.insert(peer, quanta::Instant::now());
     }
 }
 

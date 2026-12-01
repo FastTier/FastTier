@@ -48,6 +48,33 @@ pub fn apply_peer_easy_sym_port_offset(base_port: u16, peer_is_incremental: bool
     }
 }
 
+/// The transport to propose to `dst_peer_id`, or an error when `only` cannot
+/// be satisfied.
+fn punch_proposal<R: UdpHolePunchRuntime>(
+    runtime: &R,
+    dst_peer_id: PeerId,
+) -> anyhow::Result<&'static str> {
+    let disguise = runtime.punch_disguise();
+    let proposal = disguise.proposal(runtime.native_http3_recently_failed(dst_peer_id));
+    if !disguise.mode.allows_plain() && proposal.is_empty() {
+        anyhow::bail!("p2p_disguise_mode is only but native http3 is not available");
+    }
+    Ok(proposal)
+}
+
+/// Whether the punched session carries native HTTP/3, given the listener's
+/// answer.
+fn negotiated_native_http3<R: UdpHolePunchRuntime>(
+    runtime: &R,
+    answer: &str,
+) -> anyhow::Result<bool> {
+    runtime
+        .punch_disguise()
+        .finalized(answer)
+        .map(|scheme| !scheme.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("udp hole punch peer does not offer native http3"))
+}
+
 #[tracing::instrument(skip(runtime, signaling), fields(dst_peer_id), err)]
 pub async fn punch_cone_to_cone<R, S>(
     runtime: Arc<R>,
@@ -61,6 +88,7 @@ where
     tracing::info!(?dst_peer_id, "start hole punching");
     let tid = rand::random();
 
+    let proposal = punch_proposal(runtime.as_ref(), dst_peer_id)?;
     let resp = signaling
         .select_punch_listener(
             dst_peer_id,
@@ -68,9 +96,11 @@ where
                 force_new: false,
                 prefer_port_mapping: true,
                 transaction_id: Some(tid),
+                transport_scheme: proposal.to_owned(),
             },
         )
         .await?;
+    let native_http3 = negotiated_native_http3(runtime.as_ref(), &resp.transport_scheme)?;
     if resp
         .transaction_id
         .is_some_and(|registered| registered != tid)
@@ -134,7 +164,7 @@ where
     // The session layer owns receive while connecting. A reachable listener can
     // reply to SYN's actual source even when the STUN candidate differs.
     for _ in 0..2 {
-        let connect = runtime.connect_with_socket(local_socket.clone(), remote_mapped_addr);
+        let connect = runtime.connect_with_socket(local_socket.clone(), remote_mapped_addr, native_http3);
         tokio::pin!(connect);
         loop {
             tokio::select! {
@@ -299,6 +329,7 @@ where
         packet: &[u8],
         tid: u32,
         remote_mapped_addr: SocketAddr,
+        native_http3: bool,
         punch_task: &AbortOnDropHandle<T>,
     ) -> anyhow::Result<Option<UdpPunchSocket>> {
         let mut ret_socket = None;
@@ -319,7 +350,7 @@ where
 
             match self
                 .runtime
-                .connect_with_socket(socket.socket.clone(), remote_mapped_addr)
+                .connect_with_socket(socket.socket.clone(), remote_mapped_addr, native_http3)
                 .await
             {
                 Ok(socket) => {
@@ -347,6 +378,7 @@ where
     ) -> UdpHolePunchClientResult<Option<UdpPunchSocket>> {
         let udp_array = self.prepare_udp_array().await?;
 
+        let proposal = punch_proposal(self.runtime.as_ref(), dst_peer_id)?;
         let resp = self
             .signaling
             .select_punch_listener(
@@ -355,9 +387,11 @@ where
                     force_new: false,
                     prefer_port_mapping: true,
                     transaction_id: None,
+                    transport_scheme: proposal.to_owned(),
                 },
             )
             .await?;
+        let native_http3 = negotiated_native_http3(self.runtime.as_ref(), &resp.transport_scheme)?;
 
         let remote_mapped_addr = resp.listener_mapped_addr;
 
@@ -365,7 +399,7 @@ where
             let socket = self.runtime.bind_direct_connect_udp().await?;
             if let Ok(socket) = self
                 .runtime
-                .connect_with_socket(socket, remote_mapped_addr)
+                .connect_with_socket(socket, remote_mapped_addr, native_http3)
                 .await
             {
                 return Ok(Some(socket));
@@ -405,7 +439,14 @@ where
                 ),
             ));
             let ret_socket = self
-                .check_hole_punch_result(&udp_array, &packet, tid, remote_mapped_addr, &punch_task)
+                .check_hole_punch_result(
+                    &udp_array,
+                    &packet,
+                    tid,
+                    remote_mapped_addr,
+                    native_http3,
+                    &punch_task,
+                )
                 .await?;
 
             let task_ret = punch_task.await;
@@ -427,7 +468,14 @@ where
                 port_index,
             )));
         let ret_socket = self
-            .check_hole_punch_result(&udp_array, &packet, tid, remote_mapped_addr, &punch_task)
+            .check_hole_punch_result(
+                    &udp_array,
+                    &packet,
+                    tid,
+                    remote_mapped_addr,
+                    native_http3,
+                    &punch_task,
+                )
             .await?;
 
         let punch_task_result = punch_task.await;
@@ -475,6 +523,12 @@ where
         is_busy: &mut bool,
     ) -> UdpHolePunchClientResult<Option<UdpPunchSocket>> {
         *is_busy = false;
+        if !self.runtime.punch_disguise().mode.allows_plain() {
+            return Err(anyhow::anyhow!(
+                "p2p_disguise_mode is only: easy-symmetric punching on both ends cannot negotiate native http3"
+            )
+            .into());
+        }
 
         let udp_array = UdpSocketArray::new_with_context(
             UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM,
@@ -567,7 +621,7 @@ where
                 send_from_local(socket.socket.as_ref(), &punch_packet, remote_mapped_addr).await?;
                 let connect = self
                     .runtime
-                    .connect_with_socket(socket.socket.clone(), remote_mapped_addr);
+                    .connect_with_socket(socket.socket.clone(), remote_mapped_addr, false);
                 tokio::pin!(connect);
                 loop {
                     tokio::select! {
@@ -686,6 +740,8 @@ mod tests {
         sockets: std::sync::Mutex<Vec<std::sync::Weak<MockSocket>>>,
         drop_syn_packets: usize,
         required_punch_packets: usize,
+        disguise: super::super::runtime::UdpPunchDisguise,
+        native_connects: std::sync::Mutex<Vec<bool>>,
     }
 
     impl MockRuntime {
@@ -697,6 +753,8 @@ mod tests {
                 sockets: std::sync::Mutex::new(Vec::new()),
                 drop_syn_packets: 0,
                 required_punch_packets: 0,
+                disguise: super::super::runtime::UdpPunchDisguise::PLAIN_ONLY,
+                native_connects: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -750,10 +808,21 @@ mod tests {
             &self,
             socket: Arc<Self::Socket>,
             remote: SocketAddr,
+            native_http3: bool,
         ) -> anyhow::Result<UdpPunchSocket> {
+            self.native_connects.lock().unwrap().push(native_http3);
             let layer = Arc::new(crate::socket::udp::UdpSessionLayer::new(socket));
             let session = layer.connect(remote).await?;
-            Ok(UdpPunchSocket::new(session, remote, layer))
+            let socket = UdpPunchSocket::new(session, remote, layer);
+            Ok(if native_http3 {
+                socket.with_native_http3()
+            } else {
+                socket
+            })
+        }
+
+        fn punch_disguise(&self) -> super::super::runtime::UdpPunchDisguise {
+            self.disguise
         }
     }
 
@@ -915,6 +984,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cone_proposes_native_http3_and_follows_the_listener_answer() {
+        use super::super::runtime::UdpPunchDisguise;
+        use crate::config::P2pDisguiseMode;
+
+        for (mode, supported, expected) in [
+            (P2pDisguiseMode::Prefer, true, "http3"),
+            (P2pDisguiseMode::Only, true, "http3"),
+            (P2pDisguiseMode::Prefer, false, ""),
+            (P2pDisguiseMode::Off, true, ""),
+            (P2pDisguiseMode::Disabled, true, ""),
+        ] {
+            let mut runtime = MockRuntime::new();
+            runtime.disguise = UdpPunchDisguise { mode, supported };
+            let runtime = Arc::new(runtime);
+            let signaling = Arc::new(RecordingSignaling::new(0));
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                punch_cone_to_cone(runtime.clone(), signaling.clone(), 2),
+            )
+            .await
+            .unwrap();
+            let socket = result.unwrap().unwrap();
+            assert_eq!(
+                signaling.listener_requests.lock().await[0].transport_scheme,
+                expected,
+                "{mode:?} supported={supported}"
+            );
+            assert_eq!(
+                runtime.native_connects.lock().unwrap().as_slice(),
+                &[!expected.is_empty()]
+            );
+            let (_, url) = socket.into_connected();
+            assert_eq!(url.scheme(), if expected.is_empty() { "udp" } else { "http3" });
+        }
+    }
+
+    #[tokio::test]
+    async fn cone_only_without_native_http3_refuses_before_any_rpc() {
+        use super::super::runtime::UdpPunchDisguise;
+        use crate::config::P2pDisguiseMode;
+
+        let mut runtime = MockRuntime::new();
+        runtime.disguise = UdpPunchDisguise {
+            mode: P2pDisguiseMode::Only,
+            supported: false,
+        };
+        let signaling = Arc::new(RecordingSignaling::new(0));
+        let result = punch_cone_to_cone(Arc::new(runtime), signaling.clone(), 2).await;
+        assert!(result.is_err());
+        assert!(signaling.listener_requests.lock().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn cancelling_cone_connect_releases_socket_and_receive_task() {
         let mut runtime = MockRuntime::new();
         runtime.drop_syn_packets = usize::MAX;
@@ -995,10 +1117,12 @@ mod tests {
                 .confirm_transaction_id
                 .then_some(request.transaction_id)
                 .flatten();
+            let request_scheme = request.transport_scheme.clone();
             self.listener_requests.lock().await.push(request);
             Ok(super::super::SelectPunchListenerResponse {
                 listener_mapped_addr: SocketAddr::from(([127, 0, 0, 1], 30000)),
                 transaction_id,
+                transport_scheme: request_scheme,
             })
         }
 
@@ -1175,7 +1299,7 @@ mod tests {
             .unwrap();
             array.remove_interest_tid(tid);
             let connected = runtime
-                .connect_with_socket(punched.socket, remote)
+                .connect_with_socket(punched.socket, remote, false)
                 .await
                 .unwrap();
             // Model a successful UDP handshake followed by failed peer admission.

@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use easytier_core::{
     connectivity::{
         protocol::{
-            ClientProtocolUpgrader, ServerProtocolAdmission, ServerProtocolUpgrade,
-            ServerProtocolUpgrader,
+            ClientProtocolUpgrader, PUNCH_ROLE_PARAM, ServerProtocolAdmission,
+            ServerProtocolUpgrade, ServerProtocolUpgrader,
         },
         transport::ConnectedTransport,
     },
@@ -17,7 +17,7 @@ use crate::{
     common::global_ctx::ArcGlobalCtx,
     socket::tcp::RuntimeTcpSocket,
     tunnel::{
-        http3::{CONNECT_TIMEOUT, Http3AcceptedSession, upgrade_connected},
+        http3::{CONNECT_TIMEOUT, Http3AcceptedSession, accept_connected, upgrade_connected},
         websocket::WsDisguiseDefaults,
     },
 };
@@ -61,6 +61,14 @@ impl ClientProtocolUpgrader<RuntimeTcpSocket> for Http3Adapter {
         let ConnectedTransport::Udp(session) = connected else {
             anyhow::bail!("HTTP/3 protocol requires a UDP session");
         };
+        // A punched session has no natural client: the end that accepted the
+        // listener role answers the QUIC handshake instead.
+        if requested_url
+            .query_pairs()
+            .any(|(key, value)| key == PUNCH_ROLE_PARAM && value == "server")
+        {
+            return Ok(accept_connected(session).await?);
+        }
         Ok(upgrade_connected(session, requested_url, &self.disguise).await?)
     }
 }

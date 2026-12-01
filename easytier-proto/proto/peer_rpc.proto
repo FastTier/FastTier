@@ -208,12 +208,18 @@ message SelectPunchListenerRequest {
   optional uint32 transaction_id = 3;
   // The connector set need_p2p, which a disable_p2p node still serves.
   bool connector_need_p2p = 50005;
+  // Transport the connector wants for the punched session: empty is the plain
+  // EasyTier udp session, "http3" runs native HTTP/3 on the punched socket.
+  string transport_scheme = 50004;
 }
 
 message SelectPunchListenerResponse {
   common.SocketAddr listener_mapped_addr = 1;
   // Echoed only after source observation is registered; absent on older peers.
   optional uint32 transaction_id = 2;
+  // The transport the listener accepted; empty (also from older peers) means
+  // the plain EasyTier udp session, whatever was asked for.
+  string transport_scheme = 50004;
 }
 
 message SendPunchPacketConeRequest {

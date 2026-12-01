@@ -448,6 +448,44 @@ async fn run_accepted_session(
     }
 }
 
+/// Takes the TLS/QUIC server role on a hole-punched session whose peer dials
+/// as the client, and completes the first HTTP/3 tunnel on it.
+pub(crate) async fn accept_connected(
+    connected: ConnectedUdpSession,
+) -> Result<Box<dyn Tunnel>, TunnelError> {
+    let socket = Arc::new(QuicUdpSessionSocket::new(connected)?);
+    let local_addr = socket.local_addr()?;
+    let runtime = default_runtime().ok_or(TunnelError::InternalError(
+        "no async runtime found".to_owned(),
+    ))?;
+    let endpoint = Endpoint::new_with_abstract_socket(
+        endpoint_config(),
+        Some(server_config()?),
+        socket,
+        runtime,
+    )?;
+    let incoming = tokio::time::timeout(ACCEPT_COMPLETION_TIMEOUT, endpoint.accept())
+        .await
+        .map_err(TunnelError::Timeout)?
+        .ok_or_else(|| h3_error("endpoint closed before a connection arrived"))?;
+    let remote_addr = incoming.remote_address();
+    let connecting = incoming
+        .accept()
+        .map_err(|error| h3_error(format!("accept connection failed: {error}")))?;
+    let handshake_permit = Arc::new(Semaphore::new(1))
+        .acquire_owned()
+        .await
+        .map_err(h3_error)?;
+    finish_http3_tunnel(PendingHttp3Tunnel {
+        connecting,
+        endpoint,
+        local_url: super::build_url_from_socket_addr(&local_addr.to_string(), "http3"),
+        remote_addr,
+        _handshake_permit: handshake_permit,
+    })
+    .await
+}
+
 pub(crate) struct Http3AcceptedSession {
     completed: Receiver<Result<Box<dyn Tunnel>, TunnelError>>,
     _accept_task: AbortOnDropHandle<()>,
@@ -593,6 +631,48 @@ mod tests {
             let (mut reader, mut writer) = tunnel.split();
             for round in 0..64u32 {
                 let payload = vec![round as u8; 1 + (round as usize * 37) % 3000];
+                writer
+                    .send(ZCPacket::new_with_payload(&payload))
+                    .await
+                    .unwrap();
+                let echoed = reader.next().await.unwrap().unwrap();
+                assert_eq!(echoed.payload(), payload.as_slice());
+            }
+            drop(writer);
+            drop(reader);
+            server.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn punched_session_takes_the_server_role_without_a_listener() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut listener, remote_addr, _) = listen().await;
+            let server = tokio::spawn(async move {
+                let session = listener.accept().await.unwrap();
+                let tunnel = accept_connected(ConnectedUdpSession::new(session, ()))
+                    .await
+                    .unwrap();
+                assert_eq!(tunnel.info().unwrap().tunnel_type, "http3");
+                let (mut reader, mut writer) = tunnel.split();
+                while let Some(Ok(packet)) = reader.next().await {
+                    writer.send(packet).await.unwrap();
+                }
+                drop(listener);
+            });
+
+            let url: url::Url = format!("http3://127.0.0.1:{}", remote_addr.port())
+                .parse()
+                .unwrap();
+            let tunnel =
+                upgrade_connected(dial(remote_addr).await, url, &WsDisguiseDefaults::default())
+                    .await
+                    .unwrap();
+            let (mut reader, mut writer) = tunnel.split();
+            for round in 0..16u32 {
+                let payload = vec![round as u8; 1 + (round as usize * 101) % 3000];
                 writer
                     .send(ZCPacket::new_with_payload(&payload))
                     .await

@@ -267,6 +267,16 @@ where
         request: SelectPunchListener,
     ) -> Result<SelectPunchListenerResponse, UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
+        let transport_scheme = self
+            .common
+            .runtime
+            .punch_disguise()
+            .accepted(&request.transport_scheme)
+            .ok_or_else(|| {
+                UdpHolePunchSignalError::RemoteRejected(
+                    "udp hole punch refused: transport policy does not match the connector".into(),
+                )
+            })?;
         let selected = self
             .common
             .select_listener(request.force_new, request.prefer_port_mapping)
@@ -285,6 +295,7 @@ where
         Ok(SelectPunchListenerResponse {
             listener_mapped_addr: selected.mapped_addr,
             transaction_id: request.transaction_id,
+            transport_scheme: transport_scheme.to_owned(),
         })
     }
 
@@ -336,6 +347,13 @@ where
         request: SendPunchPacketBothEasySym,
     ) -> Result<SendPunchPacketBothEasySymResponse, UdpHolePunchSignalError> {
         let _admission = self.admit().await?;
+        // Both ends of this method punch with plain EasyTier sessions, which a
+        // disguise-only policy refuses.
+        if !self.common.runtime.punch_disguise().accepts_plain() {
+            return Err(UdpHolePunchSignalError::RemoteRejected(
+                "udp hole punch refused: transport policy does not match the connector".into(),
+            ));
+        }
         let _locked = self
             .sym_punch_lock
             .try_lock()
@@ -1102,12 +1120,14 @@ mod tests {
 
     struct MockRuntime {
         listeners: StdMutex<VecDeque<UdpPunchListener<MockSocket>>>,
+        disguise: super::super::runtime::UdpPunchDisguise,
     }
 
     impl MockRuntime {
         fn new(listeners: Vec<UdpPunchListener<MockSocket>>) -> Self {
             Self {
                 listeners: StdMutex::new(listeners.into()),
+                disguise: super::super::runtime::UdpPunchDisguise::PLAIN_ONLY,
             }
         }
     }
@@ -1158,10 +1178,15 @@ mod tests {
             &self,
             socket: Arc<Self::Socket>,
             remote: SocketAddr,
+            _native_http3: bool,
         ) -> anyhow::Result<UdpPunchSocket> {
             let session =
                 UdpSession::identity_standalone(socket, remote, UdpSessionKind::EasyTierMux)?;
             Ok(UdpPunchSocket::new(session, remote, ()))
+        }
+
+        fn punch_disguise(&self) -> super::super::runtime::UdpPunchDisguise {
+            self.disguise
         }
     }
 
@@ -1324,6 +1349,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn select_listener_answers_the_transport_the_policy_allows() {
+        use super::super::runtime::UdpPunchDisguise;
+        use crate::config::P2pDisguiseMode;
+
+        let native = |mode| UdpPunchDisguise {
+            mode,
+            supported: true,
+        };
+        for (disguise, proposal, answer) in [
+            (native(P2pDisguiseMode::Prefer), "http3", Some("http3")),
+            (native(P2pDisguiseMode::Off), "http3", Some("http3")),
+            (native(P2pDisguiseMode::Prefer), "", Some("")),
+            (native(P2pDisguiseMode::Disabled), "http3", Some("")),
+            (UdpPunchDisguise::PLAIN_ONLY, "http3", Some("")),
+            (native(P2pDisguiseMode::Only), "http3", Some("http3")),
+            (native(P2pDisguiseMode::Only), "", None),
+        ] {
+            let mut runtime = MockRuntime::new(vec![listener(10002, Vec::new())]);
+            runtime.disguise = disguise;
+            let server = UdpHolePunchServer::new(
+                Arc::new(runtime),
+                mock_stun(),
+                Arc::new(MockSink::default()),
+                UdpSymPunchLock::default(),
+            );
+            server.start().await;
+            let result = server
+                .select_punch_listener(SelectPunchListener {
+                    force_new: false,
+                    prefer_port_mapping: false,
+                    transaction_id: None,
+                    transport_scheme: proposal.to_owned(),
+                })
+                .await;
+            match answer {
+                Some(answer) => assert_eq!(
+                    result.unwrap().transport_scheme,
+                    answer,
+                    "{disguise:?} proposal={proposal:?}"
+                ),
+                None => assert!(result.is_err(), "{disguise:?} proposal={proposal:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn selected_listener_observes_first_packet_before_cone_rpc_arrives() {
         let runtime = Arc::new(MockRuntime::new(vec![listener(10002, Vec::new())]));
         let server = UdpHolePunchServer::new(
@@ -1338,6 +1409,7 @@ mod tests {
                 force_new: false,
                 prefer_port_mapping: false,
                 transaction_id: Some(0),
+                transport_scheme: String::new(),
             })
             .await
             .unwrap();
@@ -1400,6 +1472,7 @@ mod tests {
                 force_new: false,
                 prefer_port_mapping: false,
                 transaction_id: Some(9),
+                transport_scheme: String::new(),
             })
             .await
             .unwrap();
@@ -1435,6 +1508,7 @@ mod tests {
                 force_new: false,
                 prefer_port_mapping: false,
                 transaction_id: None,
+                transport_scheme: String::new(),
             })
             .await
             .unwrap();
