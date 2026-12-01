@@ -842,3 +842,22 @@ disable_relay_data: Disable Data Relay
 disable_relay_data_help: Do not relay data packets for other peers, so this node carries no traffic it did not originate.
 prefer_peer_relay: Prefer Peer Relay
 prefer_peer_relay_help: Prefer a credential peer that already relays to a destination over advertising another direct edge to the same destination.
+sni: TLS Server Name (SNI)
+sni_help: Server name sent in the TLS handshake of outbound wss and http3 connections. A sni= parameter on the peer URL takes precedence.
+sni_placeholder: Leave blank to use the peer host name
+traffic_disguise: Traffic Style
+traffic_disguise_help: Makes ws, wss and http3 requests look like speed-test or video traffic. A traffic_disguise= parameter on the peer URL takes precedence.
+traffic_disguise_none: Plain
+p2p_disguise_mode: P2P Disguise
+p2p_disguise_mode_help: "prefer asks the peer for a wss/http3 style transport and falls back to the plain one; off does not ask but accepts a peer asking; disabled never uses disguised transports; only accepts nothing else and turns UDP hole punching off."
+parallel_connections: Parallel Connections
+parallel_connections_help: Desired number of physical tunnels to each peer, 1 to 16. When both ends support it the target is the average of the two, rounded half up.
+disable_parallel_connections: Disable Parallel Connections
+disable_parallel_connections_help: Keep a single tunnel per peer while remembering the configured count. Either end disabling it is enough.
+close_redundant_conns_when_disguised: Close Redundant Connections When Disguised
+close_redundant_conns_when_disguised_help: Once a disguised (wss/http3) automatic connection to a peer has a measured round trip, close that peer's plain automatic connections. Manual and listener connections are kept.
+flow_policy: Flow Policy
+flow_policy_help: "Cumulative traffic policy for foreign network relay, e.g. reset=30d,100GB:limit=2MB,500GB:disconnect. Actions are limit=, block and disconnect."
+flow_policy_placeholder: Leave blank for no policy
+flow_state_file: Flow Counter File
+flow_state_file_help: File that keeps the cumulative flow policy counter across restarts. Leave blank to keep it in memory only.

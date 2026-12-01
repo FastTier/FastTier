@@ -842,3 +842,22 @@ disable_relay_data: 不转发数据
 disable_relay_data_help: 不转发其他节点的数据包，本节点不承载自身以外的流量。
 prefer_peer_relay: 优先凭证节点转发
 prefer_peer_relay_help: 优先通过已经转发到目标节点的凭证节点转发，而不是为同一目标再通告一条直连路径。
+sni: TLS 服务器名称（SNI）
+sni_help: 出站 wss 和 http3 连接在 TLS 握手中发送的服务器名称。对端 URL 上的 sni= 参数优先。
+sni_placeholder: 留空则使用对端主机名
+traffic_disguise: 流量风格
+traffic_disguise_help: 让 ws、wss 和 http3 请求看起来像测速或视频流量。对端 URL 上的 traffic_disguise= 参数优先。
+traffic_disguise_none: 普通
+p2p_disguise_mode: P2P 伪装
+p2p_disguise_mode_help: "prefer 向对端请求 wss/http3 风格传输，失败回退普通传输；off 不主动请求但接受对端请求；disabled 从不使用伪装传输；only 只接受伪装传输并关闭 UDP 打洞。"
+parallel_connections: 并行连接数
+parallel_connections_help: 期望与每个对端建立的物理隧道数量，1 到 16。双方都支持时取两端数量的平均值（四舍五入）。
+disable_parallel_connections: 禁用并行连接
+disable_parallel_connections_help: 与每个对端只保留一条隧道，同时保留已配置的数量。任意一端禁用即生效。
+close_redundant_conns_when_disguised: 伪装连接建立后断开多余连接
+close_redundant_conns_when_disguised_help: 与某节点的 wss/http3 伪装自动连接通过往返验证后，关闭与该节点的普通自动连接。手动连接和监听接入的连接不受影响。
+flow_policy: 流量策略
+flow_policy_help: "共享节点转发外部网络时的累计流量策略，例如 reset=30d,100GB:limit=2MB,500GB:disconnect。动作可选 limit=、block、disconnect。"
+flow_policy_placeholder: 留空表示不启用
+flow_state_file: 流量计数文件
+flow_state_file_help: 保存累计流量计数的文件，使重启后计数不丢失。留空则只保存在内存中。

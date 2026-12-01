@@ -242,6 +242,38 @@ const instanceRecvBpsLimitInput = computed<string>({
   },
 })
 
+const trafficDisguiseOptions = computed(() => [
+  { label: t('traffic_disguise_none'), value: '' },
+  { label: 'speedtest', value: 'speedtest' },
+  { label: 'video', value: 'video' },
+])
+const trafficDisguiseInput = computed<string>({
+  get: () => curNetwork.value.traffic_disguise ?? '',
+  set: (value) => {
+    curNetwork.value.traffic_disguise = value || undefined
+  },
+})
+
+const p2pDisguiseModeOptions = computed(() => [
+  { label: 'prefer', value: 'prefer' },
+  { label: 'off', value: 'off' },
+  { label: 'disabled', value: 'disabled' },
+  { label: 'only', value: 'only' },
+])
+const p2pDisguiseModeInput = computed<string>({
+  get: () => curNetwork.value.p2p_disguise_mode ?? 'prefer',
+  set: (value) => {
+    curNetwork.value.p2p_disguise_mode = value === 'prefer' ? undefined : value
+  },
+})
+
+const parallelConnectionsInput = computed<number>({
+  get: () => curNetwork.value.parallel_connections ?? 1,
+  set: (value) => {
+    curNetwork.value.parallel_connections = value && value > 1 ? value : undefined
+  },
+})
+
 const vpnPortalEnabled = computed({
   get: () => curNetwork.value.vpn_portal_config !== undefined
     && curNetwork.value.vpn_portal_config.enabled !== false,
@@ -486,6 +518,65 @@ function removeVpnPortalClient(index: number) {
                   <InputText id="instance_recv_bps_limit" v-model="instanceRecvBpsLimitInput"
                     aria-describedby="instance_recv_bps_limit-help" inputmode="numeric" pattern="[0-9]*"
                     :placeholder="t('instance_recv_bps_limit_placeholder')" fluid />
+                </div>
+              </div>
+
+              <div class="flex flex-row gap-x-9 flex-wrap">
+                <div class="flex flex-col gap-2 basis-5/12 grow">
+                  <div class="flex">
+                    <label for="sni">{{ t('sni') }}</label>
+                    <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('sni_help')"></span>
+                  </div>
+                  <InputText id="sni" v-model="curNetwork.sni" aria-describedby="sni-help"
+                    :placeholder="t('sni_placeholder')" fluid />
+                </div>
+                <div class="flex flex-col gap-2 basis-5/12 grow">
+                  <div class="flex">
+                    <label for="traffic_disguise">{{ t('traffic_disguise') }}</label>
+                    <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('traffic_disguise_help')"></span>
+                  </div>
+                  <SelectButton input-id="traffic_disguise" v-model="trafficDisguiseInput"
+                    :options="trafficDisguiseOptions" option-label="label" option-value="value"
+                    :allow-empty="false" />
+                </div>
+              </div>
+
+              <div class="flex flex-row gap-x-9 flex-wrap">
+                <div class="flex flex-col gap-2 basis-5/12 grow">
+                  <div class="flex">
+                    <label for="p2p_disguise_mode">{{ t('p2p_disguise_mode') }}</label>
+                    <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('p2p_disguise_mode_help')"></span>
+                  </div>
+                  <SelectButton input-id="p2p_disguise_mode" v-model="p2pDisguiseModeInput"
+                    :options="p2pDisguiseModeOptions" option-label="label" option-value="value"
+                    :allow-empty="false" />
+                </div>
+                <div class="flex flex-col gap-2 basis-5/12 grow">
+                  <div class="flex">
+                    <label for="parallel_connections">{{ t('parallel_connections') }}</label>
+                    <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('parallel_connections_help')"></span>
+                  </div>
+                  <InputNumber id="parallel_connections" v-model="parallelConnectionsInput"
+                    aria-describedby="parallel_connections-help" :format="false" :min="1" :max="16" fluid />
+                </div>
+              </div>
+
+              <div class="flex flex-row gap-x-9 flex-wrap">
+                <div class="flex flex-col gap-2 basis-5/12 grow">
+                  <div class="flex">
+                    <label for="flow_policy">{{ t('flow_policy') }}</label>
+                    <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('flow_policy_help')"></span>
+                  </div>
+                  <InputText id="flow_policy" v-model="curNetwork.flow_policy" aria-describedby="flow_policy-help"
+                    :placeholder="t('flow_policy_placeholder')" fluid />
+                </div>
+                <div class="flex flex-col gap-2 basis-5/12 grow">
+                  <div class="flex">
+                    <label for="flow_state_file">{{ t('flow_state_file') }}</label>
+                    <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('flow_state_file_help')"></span>
+                  </div>
+                  <InputText id="flow_state_file" v-model="curNetwork.flow_state_file"
+                    aria-describedby="flow_state_file-help" fluid />
                 </div>
               </div>
 

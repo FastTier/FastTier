@@ -422,6 +422,10 @@ export function toBackendNetworkConfig(config: NetworkConfig): NetworkConfig {
   applyNetworkingMethod(backend)
   backend.mtu = normalizeNumberForInput(config.mtu) ?? undefined
   backend.instance_recv_bps_limit = toBackendUint64(config.instance_recv_bps_limit)
+  // Blank text means the flag is not set, so it is left out of the saved config.
+  for (const field of ['sni', 'traffic_disguise', 'flow_policy', 'flow_state_file'] as const) {
+    if (!backend[field]?.trim()) backend[field] = undefined
+  }
   if (config.acl === undefined || isAclEmpty(config.acl)) {
     backend.acl = undefined
   }
