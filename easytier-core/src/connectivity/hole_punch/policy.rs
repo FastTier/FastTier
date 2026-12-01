@@ -48,6 +48,13 @@ pub fn should_try_p2p_with_peer(
         .unwrap_or(!local_disable_p2p)
 }
 
+/// Semi-strict `disable_p2p`: a node that disabled p2p refuses hole-punch
+/// RPCs from ordinary peers but still serves peers that declared `need_p2p`.
+/// It never tears down connections that already exist.
+pub fn inbound_punch_allowed(local_disable_p2p: bool, connector_need_p2p: bool) -> bool {
+    !local_disable_p2p || connector_need_p2p
+}
+
 pub fn should_background_p2p_with_peer(
     feature_flag: Option<&PeerFeatureFlag>,
     allow_public_server: bool,
@@ -145,6 +152,14 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn inbound_punch_is_refused_only_for_ordinary_peers_of_a_disabled_node() {
+        assert!(inbound_punch_allowed(false, false));
+        assert!(inbound_punch_allowed(false, true));
+        assert!(!inbound_punch_allowed(true, false));
+        assert!(inbound_punch_allowed(true, true));
     }
 
     #[test]

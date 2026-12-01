@@ -52,8 +52,12 @@ fn both_easy_symmetric_controller() -> BaseController {
     }
 }
 
-fn select_listener_request_to_rpc(request: SelectPunchListener) -> SelectPunchListenerRequest {
+fn select_listener_request_to_rpc(
+    request: SelectPunchListener,
+    connector_need_p2p: bool,
+) -> SelectPunchListenerRequest {
     SelectPunchListenerRequest {
+        connector_need_p2p,
         force_new: request.force_new,
         prefer_port_mapping: request.prefer_port_mapping,
         transaction_id: request.transaction_id,
@@ -186,6 +190,7 @@ where
     P: UdpHolePunchRpcSource,
 {
     rpc_source: Arc<P>,
+    local_need_p2p: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl<P> fmt::Debug for PeerRpcUdpHolePunchSignaling<P>
@@ -204,8 +209,14 @@ impl<P> PeerRpcUdpHolePunchSignaling<P>
 where
     P: UdpHolePunchRpcSource,
 {
-    pub(super) fn new(rpc_source: Arc<P>) -> Self {
-        Self { rpc_source }
+    pub(super) fn new(
+        rpc_source: Arc<P>,
+        local_need_p2p: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            rpc_source,
+            local_need_p2p,
+        }
     }
 
     fn rpc_stub(
@@ -247,7 +258,7 @@ where
             .rpc_stub(dst_peer_id)
             .select_punch_listener(
                 BaseController::default(),
-                select_listener_request_to_rpc(request),
+                select_listener_request_to_rpc(request, (self.local_need_p2p)()),
             )
             .await
             .map_err(map_rpc_error)?;
@@ -323,6 +334,7 @@ where
     T: UdpHolePunchTransportSink + 'static,
 {
     inner: CoreUdpHolePunchServer<R, T>,
+    local_disable_p2p: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl<R, T> UdpHolePunchRpcEndpoint<R, T>
@@ -335,9 +347,13 @@ where
         transport_sink: Arc<T>,
         sym_punch_lock: UdpSymPunchLock,
         runtime: Arc<R>,
+        local_disable_p2p: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Arc<Self> {
         let inner = CoreUdpHolePunchServer::new(runtime, stun, transport_sink, sym_punch_lock);
-        Arc::new(Self { inner })
+        Arc::new(Self {
+            inner,
+            local_disable_p2p,
+        })
     }
 
     pub(super) async fn start(&self) {
@@ -485,6 +501,12 @@ where
         _controller: Self::Controller,
         input: SelectPunchListenerRequest,
     ) -> rpc_types::error::Result<SelectPunchListenerResponse> {
+        if !super::super::policy::inbound_punch_allowed(
+            (self.local_disable_p2p)(),
+            input.connector_need_p2p,
+        ) {
+            return Err(anyhow::anyhow!("p2p is disabled on this node").into());
+        }
         let response = UdpHolePunchInbound::select_punch_listener(
             self,
             select_listener_request_from_rpc(input),
@@ -577,11 +599,14 @@ mod tests {
 
     #[test]
     fn listener_registration_fields_are_compatible_with_legacy_wire_messages() {
-        let request = select_listener_request_to_rpc(SelectPunchListener {
-            force_new: true,
-            prefer_port_mapping: false,
-            transaction_id: Some(0),
-        });
+        let request = select_listener_request_to_rpc(
+            SelectPunchListener {
+                force_new: true,
+                prefer_port_mapping: false,
+                transaction_id: Some(0),
+            },
+            false,
+        );
         assert_eq!(
             SelectPunchListenerRequest::decode(request.encode_to_vec().as_slice())
                 .unwrap()
@@ -628,7 +653,7 @@ mod tests {
             prefer_port_mapping: false,
             transaction_id: Some(0),
         };
-        let rpc_request = select_listener_request_to_rpc(domain_request.clone());
+        let rpc_request = select_listener_request_to_rpc(domain_request.clone(), false);
         assert!(rpc_request.force_new);
         assert!(!rpc_request.prefer_port_mapping);
         assert_eq!(rpc_request.transaction_id, Some(0));
@@ -637,6 +662,7 @@ mod tests {
                 force_new: true,
                 prefer_port_mapping: false,
                 transaction_id: Some(0),
+                ..Default::default()
             }),
             domain_request
         );

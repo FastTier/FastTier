@@ -253,6 +253,11 @@ the peer's plain direct or hole-punched connections redundant and they are close
 by the five-second maintenance pass; manual and listener connections are never
 closed this way, and nothing is closed while the mode is `disabled`.
 
+`disable_p2p` is semi-strict on the serving side: a node that sets it refuses the
+TCP and UDP hole-punch RPCs of ordinary peers and still serves a peer whose request
+carries `connector_need_p2p` (protobuf 50005 on both requests). Existing connections
+are never closed because of it.
+
 ## Parallel connections
 
 `parallel_connections` (1 to 16, protobuf 50005, default 1) and

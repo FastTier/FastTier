@@ -206,6 +206,8 @@ message SelectPunchListenerRequest {
   bool prefer_port_mapping = 2;
   // Register source observation before returning the listener address.
   optional uint32 transaction_id = 3;
+  // The connector set need_p2p, which a disable_p2p node still serves.
+  bool connector_need_p2p = 50005;
 }
 
 message SelectPunchListenerResponse {
@@ -292,6 +294,8 @@ message TcpHolePunchRequest {
   // Transport the connector wants for the punched connection: empty is the
   // plain tcp stream, "wss" wraps it in TLS + WebSocket.
   string transport_scheme = 50004;
+  // The connector set need_p2p, which a disable_p2p node still serves.
+  bool connector_need_p2p = 50005;
 }
 
 message TcpHolePunchResponse {

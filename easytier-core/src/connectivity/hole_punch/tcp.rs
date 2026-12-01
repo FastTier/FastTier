@@ -22,7 +22,10 @@ use crate::{
     connectivity::{
         hole_punch::{
             HolePunchRpcRegistry, HolePunchTunnelSink,
-            policy::{BackOff, should_background_p2p_with_peer, should_try_p2p_with_peer},
+            policy::{
+                BackOff, inbound_punch_allowed, should_background_p2p_with_peer,
+                should_try_p2p_with_peer,
+            },
         },
         protocol::{
             ClientProtocolUpgrader, PUNCH_ROLE_PARAM, ServerProtocolUpgrade, ServerProtocolUpgrader,
@@ -713,6 +716,7 @@ where
     socket_context: SocketContext,
     transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
     disguise: P2pDisguiseMode,
+    local_disable_p2p: Arc<dyn Fn() -> bool + Send + Sync>,
     tasks: Arc<Mutex<JoinSet<()>>>,
     reaper: Mutex<Option<AbortOnDropHandle<()>>>,
     stopping: AtomicBool,
@@ -728,6 +732,7 @@ where
         socket_context: SocketContext,
         transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
         disguise: P2pDisguiseMode,
+        local_disable_p2p: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Arc<Self> {
         Arc::new(Self {
             host,
@@ -735,6 +740,7 @@ where
             socket_context,
             transport_sink,
             disguise,
+            local_disable_p2p,
             tasks: Arc::new(Mutex::new(JoinSet::new())),
             reaper: Mutex::new(None),
             stopping: AtomicBool::new(true),
@@ -787,6 +793,10 @@ where
         _controller: Self::Controller,
         input: TcpHolePunchRequest,
     ) -> rpc_types::error::Result<TcpHolePunchResponse> {
+        if !inbound_punch_allowed((self.local_disable_p2p)(), input.connector_need_p2p) {
+            tracing::debug!("tcp hole punch rpc refused: disable_p2p");
+            return Err(anyhow::anyhow!("p2p is disabled on this node").into());
+        }
         let local_nat_type = tcp_punch_nat_type(&self.stun.get_stun_info());
         tracing::debug!(?local_nat_type, "tcp hole punch rpc received");
         if local_nat_type == NatType::Unknown {
@@ -991,6 +1001,7 @@ where
                     connector_nat_type: local_nat_type as i32,
                     port_prediction_window: PORT_PREDICTION_WINDOW,
                     transport_scheme: proposal.to_owned(),
+                    connector_need_p2p: self.peer_source.p2p_policy_flags().need_p2p,
                 },
             )
             .await;
@@ -1236,6 +1247,10 @@ where
                 socket_context,
                 transport_sink,
                 peer_source.p2p_policy_flags().disguise,
+                {
+                    let source = peer_source.clone();
+                    Arc::new(move || source.p2p_policy_flags().disable_p2p)
+                },
             ),
             client: PeerTaskManager::new_with_external_signal(
                 TcpHolePunchPeerTaskLauncher(data),

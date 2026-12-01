@@ -158,7 +158,10 @@ where
         let sym_punch_lock = UdpSymPunchLock::default();
         let client = UdpHolePunchConnector::new(
             peer_source.clone(),
-            Arc::new(PeerRpcUdpHolePunchSignaling::new(peer_source.clone())),
+            Arc::new(PeerRpcUdpHolePunchSignaling::new(peer_source.clone(), {
+                let source = peer_source.clone();
+                Arc::new(move || source.p2p_policy_flags().need_p2p)
+            })),
             transport_sink.clone(),
             runtime.clone(),
             stun_info.clone(),
@@ -172,6 +175,10 @@ where
                 transport_sink,
                 sym_punch_lock,
                 runtime,
+                {
+                    let source = peer_source.clone();
+                    Arc::new(move || source.p2p_policy_flags().disable_p2p)
+                },
             ),
             client,
             peer_source,
