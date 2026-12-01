@@ -909,8 +909,10 @@ mod tests {
         drop(listener);
         let webhook = WebhookConfig::new(Some(format!("http://{addr}")), None, None, None, None);
 
+        // Windows reports a refused loopback connection only after about two
+        // seconds, so the bound must outlast that.
         let error = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(10),
             webhook.notify_node_connected(&node_connected_request()),
         )
         .await
