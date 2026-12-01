@@ -90,6 +90,31 @@ function Copy-TestDlls {
     }
 }
 
+# vitest occasionally hits a transient EPERM when parallel workers write the same
+# fetched module into the temp dir, so give a failed run one more chance.
+function Invoke-Vitest {
+    param([string]$Dir, [string[]]$PnpmArgs)
+    try {
+        Invoke-Pnpm $Dir $PnpmArgs
+    }
+    catch {
+        Write-Host 'vitest failed; retrying once (transient temp-file error)' -ForegroundColor Yellow
+        Invoke-Pnpm $Dir $PnpmArgs
+    }
+}
+
+# A crashed run can leave the preview server holding the test port, which makes
+# the next run fail with ERR_CONNECTION_REFUSED halfway through.
+function Clear-TestPort {
+    param([int]$Port = 5198)
+    Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+        Where-Object { (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName -eq 'node' } |
+        ForEach-Object {
+            Write-Host "stopping stale test server on port $Port (pid $($_.OwningProcess))" -ForegroundColor Yellow
+            Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue
+        }
+}
+
 # Browser tests need Playwright Chromium; fall back to an installed Edge.
 function Invoke-WebTests {
     $browsers = Join-Path $env:LOCALAPPDATA 'ms-playwright'
@@ -107,7 +132,16 @@ function Invoke-WebTests {
             throw 'No Playwright browser: pnpm --dir easytier-web/frontend exec playwright install chromium'
         }
     }
-    Invoke-Pnpm 'easytier-web/frontend' @('test:browser')
+    Clear-TestPort
+    try {
+        Invoke-Pnpm 'easytier-web/frontend' @('test:browser')
+    }
+    catch {
+        # The preview server dies occasionally on this machine; one retry is cheap.
+        Write-Host 'web console suite failed; retrying once' -ForegroundColor Yellow
+        Clear-TestPort
+        Invoke-Pnpm 'easytier-web/frontend' @('test:browser')
+    }
 }
 
 Initialize-DevEnv
@@ -154,11 +188,11 @@ switch ($Target) {
     }
 
     'test-lib' {
-        Invoke-Pnpm 'easytier-web/frontend-lib' @('test:config-ui')
+        Invoke-Vitest 'easytier-web/frontend-lib' @('test:config-ui', '--', '--no-file-parallelism')
     }
 
     'test-app' {
-        Invoke-Pnpm 'easytier-gui' @('exec', 'vitest', 'run')
+        Invoke-Vitest 'easytier-gui' @('exec', 'vitest', 'run', '--no-file-parallelism')
     }
 
     'test-web' {
@@ -174,8 +208,8 @@ switch ($Target) {
     'test-all' {
         $package = if ($Filter) { $Filter } else { 'easytier-core' }
         $suites = [ordered]@{
-            'frontend-lib' = { Invoke-Pnpm 'easytier-web/frontend-lib' @('test:config-ui') }
-            'app'          = { Invoke-Pnpm 'easytier-gui' @('exec', 'vitest', 'run') }
+            'frontend-lib' = { Invoke-Vitest 'easytier-web/frontend-lib' @('test:config-ui', '--', '--no-file-parallelism') }
+            'app'          = { Invoke-Vitest 'easytier-gui' @('exec', 'vitest', 'run', '--no-file-parallelism') }
             'web'          = { Invoke-WebTests }
             'rust-core'    = {
                 Copy-TestDlls

@@ -242,8 +242,16 @@ test('network creation retains gateway and advanced standalone modes', async t =
     await page.getByRole('button', { name: 'Clear search' }).click();
     await page.getByRole('button', { name: 'Create Network', exact: true }).click();
     await page.getByRole('dialog').getByText('Secure Mode', { exact: true }).waitFor();
-    await page.getByRole('dialog').locator('label[for="create-secure-mode"] + .pi-question-circle').hover();
-    await page.getByText('Noise encrypted handshakes with identity verification; enables temporary credentials. Member instances restart on change').waitFor();
+    const hint = page.getByText('Noise encrypted handshakes with identity verification; enables temporary credentials. Member instances restart on change');
+    const hintTrigger = page.getByRole('dialog').locator('label[for="create-secure-mode"] + .pi-question-circle');
+    // A tooltip can be dismissed by the scroll that hover() performs, so scroll
+    // first and give the popper a moment to appear.
+    for (let attempt = 0; attempt < 3 && !(await hint.isVisible()); attempt++) {
+        await hintTrigger.scrollIntoViewIfNeeded();
+        await hintTrigger.hover();
+        await hint.waitFor({ timeout: 2000 }).catch(() => {});
+    }
+    await hint.waitFor();
     await page.locator('#network-display-name').fill('Research');
     await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click();
     await page.waitForURL('**/networks/created-*');
