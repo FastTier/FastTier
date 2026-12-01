@@ -88,6 +88,13 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.enable_udp_fec = flags.enable_udp_fec;
     result.enable_udp_fec_kcp = flags.enable_udp_fec_kcp;
     result.enable_udp_fec_quic = flags.enable_udp_fec_quic;
+    result.sni = flags.sni;
+    result.traffic_disguise = flags.traffic_disguise;
+    result.p2p_disguise_mode = flags.p2p_disguise_mode;
+    result.parallel_connections = flags.parallel_connections;
+    result.disable_parallel_connections = flags.disable_parallel_connections;
+    result.close_redundant_conns_when_disguised = flags.close_redundant_conns_when_disguised;
+    result.flow_policy = flags.flow_policy;
     result.disable_sym_hole_punching = flags.disable_sym_hole_punching;
     result.enable_magic_dns = flags.accept_dns;
     #[allow(deprecated)]
@@ -560,6 +567,13 @@ impl NetworkConfigExt for NetworkConfig {
             enable_udp_fec: self.enable_udp_fec,
             enable_udp_fec_kcp: self.enable_udp_fec_kcp,
             enable_udp_fec_quic: self.enable_udp_fec_quic,
+            sni: self.sni.clone(),
+            traffic_disguise: self.traffic_disguise.clone(),
+            p2p_disguise_mode: self.p2p_disguise_mode.clone(),
+            parallel_connections: self.parallel_connections,
+            disable_parallel_connections: self.disable_parallel_connections,
+            close_redundant_conns_when_disguised: self.close_redundant_conns_when_disguised,
+            flow_policy: self.flow_policy.clone(),
             disable_sym_hole_punching: self.disable_sym_hole_punching,
             instance_recv_bps_limit: self.instance_recv_bps_limit,
             ..Default::default()
@@ -916,6 +930,50 @@ records = [
             networking_method: Some(NetworkingMethod::Standalone as i32),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn distribution_flags_preserve_presence_through_api_and_toml() {
+        let input = NetworkConfig {
+            sni: Some("front.example".to_owned()),
+            traffic_disguise: Some("video".to_owned()),
+            p2p_disguise_mode: Some("only".to_owned()),
+            parallel_connections: Some(4),
+            disable_parallel_connections: Some(true),
+            close_redundant_conns_when_disguised: Some(false),
+            flow_policy: Some("1G:disconnect".to_owned()),
+            ..standalone_config()
+        };
+        let config = input.gen_config().unwrap();
+        let flags = config.get_flags();
+        assert_eq!(flags.sni, "front.example");
+        assert_eq!(flags.traffic_disguise, "video");
+        assert_eq!(flags.p2p_disguise_mode, "only");
+        assert_eq!(flags.parallel_connections, 4);
+        assert!(flags.disable_parallel_connections);
+        assert!(!flags.close_redundant_conns_when_disguised);
+        assert_eq!(flags.flow_policy, "1G:disconnect");
+
+        let output = NetworkConfig::new_from_config(config).unwrap();
+        assert_eq!(output.sni, input.sni);
+        assert_eq!(output.traffic_disguise, input.traffic_disguise);
+        assert_eq!(output.p2p_disguise_mode, input.p2p_disguise_mode);
+        assert_eq!(output.parallel_connections, input.parallel_connections);
+        assert_eq!(
+            output.disable_parallel_connections,
+            input.disable_parallel_connections
+        );
+        assert_eq!(
+            output.close_redundant_conns_when_disguised,
+            input.close_redundant_conns_when_disguised
+        );
+        assert_eq!(output.flow_policy, input.flow_policy);
+
+        let untouched = standalone_config().gen_config().unwrap();
+        let defaults = NetworkConfig::new_from_config(untouched).unwrap();
+        assert_eq!(defaults.sni, None);
+        assert_eq!(defaults.parallel_connections, None);
+        assert_eq!(defaults.flow_policy, None);
     }
 
     #[test]

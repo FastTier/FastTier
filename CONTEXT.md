@@ -258,6 +258,12 @@ TCP and UDP hole-punch RPCs of ordinary peers and still serves a peer whose requ
 carries `connector_need_p2p` (protobuf 50005 on both requests). Existing connections
 are never closed because of it.
 
+`NetworkConfig` carries the distribution flags (`sni`, `traffic_disguise`,
+`p2p_disguise_mode`, `parallel_connections`, `disable_parallel_connections`,
+`close_redundant_conns_when_disguised`, `flow_policy`) as optional fields numbered
+from 50001, so they round-trip through the management API and TOML with presence
+preserved. The checked-in generated TypeScript and Go bindings are not regenerated.
+
 ## Parallel connections
 
 `parallel_connections` (1 to 16, protobuf 50005, default 1) and
