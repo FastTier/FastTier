@@ -384,6 +384,7 @@ impl CorePeerContext {
         if let Some((current, flow)) = &state.flow
             && current == spec
         {
+            self.publish_flow_bytes(&flow.meter());
             return Some(flow.clone());
         }
         let policy = match spec.parse::<FlowPolicy>() {
@@ -398,10 +399,31 @@ impl CorePeerContext {
                 return None;
             }
         };
-        let meter = state.flow_meter.get_or_insert_with(FlowMeter::new).clone();
+        let state_file = snapshot.flags.flow_state_file.trim();
+        let meter = state
+            .flow_meter
+            .get_or_insert_with(|| {
+                if state_file.is_empty() {
+                    FlowMeter::new()
+                } else {
+                    FlowMeter::persistent(state_file.into(), policy.reset())
+                }
+            })
+            .clone();
         let flow = FlowPolicyState::new(policy, meter);
         state.flow = Some((spec.to_owned(), flow.clone()));
+        self.publish_flow_bytes(&flow.meter());
         Some(flow)
+    }
+
+    /// Expose the cumulative counter through the statistics API.
+    fn publish_flow_bytes(&self, meter: &FlowMeter) {
+        self.stats_manager
+            .get_counter(
+                MetricName::FlowPolicyBytes,
+                LabelSet::new().with_label_type(LabelType::NetworkName(self.network_name())),
+            )
+            .set(meter.total());
     }
 
     pub(crate) async fn stop(&self) {
@@ -1518,6 +1540,47 @@ pub(crate) mod tests {
         // The local network is never subject to the relay policy.
         assert!(context.recv_limiter("flow", false).is_none());
         context.stop().await;
+    }
+
+    #[tokio::test]
+    async fn flow_policy_bytes_are_published_and_persisted() {
+        let path = std::env::temp_dir().join(format!("flow-ctx-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut snapshot = submitted_snapshot("flow", false);
+        snapshot.flags.flow_policy = "1M:block".to_owned();
+        snapshot.flags.flow_state_file = path.to_string_lossy().into_owned();
+        let context = CorePeerContext::new(
+            submitted_config(snapshot.clone()),
+            Arc::new(()),
+            test_core_context_adapters(Arc::new(())),
+        );
+        let limiter = context.recv_limiter("net-a", true).unwrap();
+        assert!(limiter.try_consume(2048));
+        // The next lookup publishes the counter.
+        context.recv_limiter("net-a", true).unwrap();
+        let published = context
+            .stats_manager()
+            .get_all_metrics()
+            .into_iter()
+            .find(|metric| metric.name_str() == "flow_policy_bytes")
+            .map(|metric| metric.value);
+        assert_eq!(published, Some(2048));
+        drop(limiter);
+        context.stop().await;
+        drop(context);
+
+        let restarted = CorePeerContext::new(
+            submitted_config(snapshot),
+            Arc::new(()),
+            test_core_context_adapters(Arc::new(())),
+        );
+        assert_eq!(
+            restarted.recv_limiter("net-a", true).unwrap().metered_bytes(),
+            2048
+        );
+        restarted.stop().await;
+        drop(restarted);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

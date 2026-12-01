@@ -125,6 +125,7 @@ message NetworkConfig {
   optional bool disable_parallel_connections = 50006;
   optional bool close_redundant_conns_when_disguised = 50007;
   optional string flow_policy = 50008;
+  optional string flow_state_file = 50009;
 }
 
 message ManagedCredentialConfig {

@@ -95,6 +95,7 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.disable_parallel_connections = flags.disable_parallel_connections;
     result.close_redundant_conns_when_disguised = flags.close_redundant_conns_when_disguised;
     result.flow_policy = flags.flow_policy;
+    result.flow_state_file = flags.flow_state_file;
     result.disable_sym_hole_punching = flags.disable_sym_hole_punching;
     result.enable_magic_dns = flags.accept_dns;
     #[allow(deprecated)]
@@ -574,6 +575,7 @@ impl NetworkConfigExt for NetworkConfig {
             disable_parallel_connections: self.disable_parallel_connections,
             close_redundant_conns_when_disguised: self.close_redundant_conns_when_disguised,
             flow_policy: self.flow_policy.clone(),
+            flow_state_file: self.flow_state_file.clone(),
             disable_sym_hole_punching: self.disable_sym_hole_punching,
             instance_recv_bps_limit: self.instance_recv_bps_limit,
             ..Default::default()

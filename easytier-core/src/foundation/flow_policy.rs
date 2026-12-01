@@ -21,12 +21,13 @@
 //! rates an optional trailing `/s`) and use powers of 1024.
 
 use std::{
+    path::{Path, PathBuf},
     str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::foundation::token_bucket::{ArcByteLimiter, BucketConfig, ByteLimiter, TokenBucket};
@@ -170,19 +171,63 @@ fn parse_duration(text: &str) -> Result<Duration, String> {
 }
 
 /// Cumulative byte counter with an optional restart window. It survives policy
-/// changes so editing thresholds does not forgive traffic already used.
+/// changes so editing thresholds does not forgive traffic already used. With a
+/// state file it also survives restarts: the total and the window start (wall
+/// clock) are written at most every `PERSIST_INTERVAL` and when the meter drops.
 pub struct FlowMeter {
     total: AtomicU64,
-    base: Instant,
+    /// Unix milliseconds at which the current window began.
     window_start_ms: AtomicU64,
+    state_file: Option<PathBuf>,
+    last_persisted_ms: AtomicU64,
+    last_persisted_total: AtomicU64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FlowMeterState {
+    total: u64,
+    window_start_ms: u64,
+}
+
+const PERSIST_INTERVAL_MS: u64 = 10_000;
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
 }
 
 impl FlowMeter {
     pub fn new() -> Arc<Self> {
+        Self::build(None, None)
+    }
+
+    /// A meter that keeps its counter in `path`. A missing, unreadable or
+    /// expired file starts from zero. `reset` decides whether the stored
+    /// window is still open.
+    pub fn persistent(path: PathBuf, reset: Option<Duration>) -> Arc<Self> {
+        let restored = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<FlowMeterState>(&bytes).ok())
+            .filter(|state| {
+                reset.is_none_or(|reset| {
+                    u128::from(unix_ms().saturating_sub(state.window_start_ms)) < reset.as_millis()
+                })
+            });
+        Self::build(Some(path), restored)
+    }
+
+    fn build(state_file: Option<PathBuf>, restored: Option<FlowMeterState>) -> Arc<Self> {
+        let (total, window_start_ms) = restored
+            .map(|state| (state.total, state.window_start_ms))
+            .unwrap_or_else(|| (0, unix_ms()));
         Arc::new(Self {
-            total: AtomicU64::new(0),
-            base: Instant::now(),
-            window_start_ms: AtomicU64::new(0),
+            total: AtomicU64::new(total),
+            window_start_ms: AtomicU64::new(window_start_ms),
+            state_file,
+            last_persisted_ms: AtomicU64::new(unix_ms()),
+            last_persisted_total: AtomicU64::new(total),
         })
     }
 
@@ -190,8 +235,54 @@ impl FlowMeter {
         self.total.load(Ordering::Relaxed)
     }
 
+    pub fn state_file(&self) -> Option<&Path> {
+        self.state_file.as_deref()
+    }
+
     fn add(&self, bytes: u64) {
         self.total.fetch_add(bytes, Ordering::Relaxed);
+        self.persist_if_due();
+    }
+
+    fn persist_if_due(&self) {
+        if self.state_file.is_none() {
+            return;
+        }
+        let now = unix_ms();
+        let last = self.last_persisted_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < PERSIST_INTERVAL_MS
+            || self
+                .last_persisted_ms
+                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        self.persist();
+    }
+
+    /// Write the counter unless it is unchanged since the last write.
+    pub fn persist(&self) {
+        let Some(path) = &self.state_file else {
+            return;
+        };
+        let total = self.total();
+        if self.last_persisted_total.swap(total, Ordering::Relaxed) == total {
+            return;
+        }
+        let state = FlowMeterState {
+            total,
+            window_start_ms: self.window_start_ms.load(Ordering::Relaxed),
+        };
+        let Ok(bytes) = serde_json::to_vec(&state) else {
+            return;
+        };
+        let temporary = path.with_extension("tmp");
+        if let Err(error) = std::fs::write(&temporary, bytes)
+            .and_then(|()| std::fs::rename(&temporary, path))
+        {
+            tracing::warn!(%error, path = %path.display(), "failed to persist flow meter");
+        }
     }
 
     /// Restart the window when `reset` has elapsed. Returns true if it did.
@@ -199,7 +290,7 @@ impl FlowMeter {
         let Some(reset) = reset else {
             return false;
         };
-        let now_ms = self.base.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let now_ms = unix_ms();
         let start = self.window_start_ms.load(Ordering::Relaxed);
         if u128::from(now_ms.saturating_sub(start)) < reset.as_millis() {
             return false;
@@ -213,6 +304,12 @@ impl FlowMeter {
             return true;
         }
         false
+    }
+}
+
+impl Drop for FlowMeter {
+    fn drop(&mut self) {
+        self.persist();
     }
 }
 
@@ -434,6 +531,39 @@ mod tests {
         let state = FlowPolicyState::new("500B:block".parse().unwrap(), meter.clone());
         let replaced = FlowPolicyLimiter::new(state, None);
         assert!(!replaced.try_consume(1), "carried-over usage is not forgiven");
+    }
+
+    #[test]
+    fn persistent_meter_survives_restart_and_honours_the_window() {
+        let dir = std::env::temp_dir().join(format!("flow-meter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("meter.json");
+        let _ = std::fs::remove_file(&path);
+
+        let meter = FlowMeter::persistent(path.clone(), None);
+        meter.add(4096);
+        drop(meter);
+        let restored = FlowMeter::persistent(path.clone(), None);
+        assert_eq!(restored.total(), 4096);
+        drop(restored);
+
+        // A window that ended while the process was down starts over.
+        let state = FlowMeterState {
+            total: 4096,
+            window_start_ms: unix_ms() - 5_000,
+        };
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(
+            FlowMeter::persistent(path.clone(), Some(Duration::from_secs(1))).total(),
+            0
+        );
+        assert_eq!(
+            FlowMeter::persistent(path.clone(), Some(Duration::from_secs(3600))).total(),
+            4096
+        );
+        std::fs::write(&path, b"garbage").unwrap();
+        assert_eq!(FlowMeter::persistent(path, None).total(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

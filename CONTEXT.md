@@ -144,11 +144,14 @@ one cumulative counter and applies the rule with the highest reached
 threshold: throttle to a byte rate (`limit=`), drop (`block`) or drop and
 close the carrying connection (`disconnect`). `reset=`
 restarts the counter on a fixed window. The counter is held by the peer
-context, survives policy edits, and is not persisted across process restarts.
+context and survives policy edits. With `flow_state_file` (protobuf 50009) the
+total and the window start are written to that file at most every ten seconds and
+on shutdown, and read back at start; a window that ended while the process was down
+starts over. The current total is published as the `flow_policy_bytes` statistic.
 Control packets are never metered or dropped, local-network traffic is never
 subject to it, and an invalid policy is ignored with a warning (the CLI
-rejects it up front). Connections capture their limiter when they start, so a
-changed policy reaches existing connections only after they reconnect.
+rejects it up front). Connections look their limiter up again every five seconds,
+so a changed policy reaches existing connections within that time.
 
 ## VLESS transport
 

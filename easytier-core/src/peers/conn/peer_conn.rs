@@ -65,6 +65,7 @@ pub type PeerConnId = uuid::Uuid;
 
 const MAGIC: u32 = 0xd1e1a5e1;
 const VERSION: u32 = 1;
+const LIMITER_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The proof of client secret.
 #[derive(Debug)]
@@ -1406,9 +1407,14 @@ impl PeerConn {
 
         let is_foreign_network =
             conn_info_for_instrument.network_name != self.context.network_identity().network_name;
-        let recv_limiter = self
+        let mut recv_limiter = self
             .context
             .recv_limiter(&conn_info_for_instrument.network_name, is_foreign_network);
+        // Limits and the flow policy can change while the connection lives, so
+        // the limiter is looked up again from time to time.
+        let limiter_context = self.context.clone();
+        let limiter_network_name = conn_info_for_instrument.network_name.clone();
+        let mut limiter_refreshed_at = std::time::Instant::now();
 
         self.tasks.spawn(
             async move {
@@ -1423,6 +1429,11 @@ impl PeerConn {
 
                     let mut zc_packet = ret.unwrap();
                     let buf_len = zc_packet.buf_len() as u64;
+                    if limiter_refreshed_at.elapsed() >= LIMITER_REFRESH_INTERVAL {
+                        limiter_refreshed_at = std::time::Instant::now();
+                        recv_limiter =
+                            limiter_context.recv_limiter(&limiter_network_name, is_foreign_network);
+                    }
                     if let Some(payload_len) = data_packet_payload_len(&zc_packet)
                         && let Some(limiter) = recv_limiter.as_ref()
                         && !limiter.try_consume(payload_len)

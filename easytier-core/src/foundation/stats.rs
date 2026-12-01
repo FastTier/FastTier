@@ -123,6 +123,8 @@ pub enum MetricName {
     TrafficControlBytesRx,
     /// Control-plane traffic bytes received, grouped by source instance
     TrafficControlBytesRxByInstance,
+    /// Bytes metered by the cumulative `flow_policy` in the current window
+    FlowPolicyBytes,
     /// Traffic bytes forwarded
     TrafficBytesForwarded,
     /// Control-plane traffic bytes forwarded
@@ -240,6 +242,7 @@ impl fmt::Display for MetricName {
             MetricName::TrafficControlBytesRxByInstance => {
                 write!(f, "traffic_control_bytes_rx_by_instance")
             }
+            MetricName::FlowPolicyBytes => write!(f, "flow_policy_bytes"),
             MetricName::TrafficBytesForwarded => write!(f, "traffic_bytes_forwarded"),
             MetricName::TrafficControlBytesForwarded => {
                 write!(f, "traffic_control_bytes_forwarded")

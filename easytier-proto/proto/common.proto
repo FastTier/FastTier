@@ -120,6 +120,9 @@ message Flags {
   // configured and listener connections are never closed this way, and it is
   // inactive while `p2p_disguise_mode` is "disabled".
   bool close_redundant_conns_when_disguised = 50007 [(easytier.flag) = { default: "true" }];
+  // File that keeps the cumulative `flow_policy` counter across restarts.
+  // Empty keeps it in memory only.
+  string flow_state_file = 50009 [(easytier.flag) = { default: "" }];
 }
 
 
