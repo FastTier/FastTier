@@ -270,6 +270,9 @@ const rxRate = ref('0')
 const showNodeDetails = ref(false)
 
 onMounted(() => {
+  // Baseline the counters so the first sample is a delta, not the lifetime total.
+  prevTxSum = txGlobalSum()
+  prevRxSum = rxGlobalSum()
   rateIntervalId = window.setInterval(() => {
     const curTxSum = txGlobalSum()
     txRate.value = humanFileSize((curTxSum - prevTxSum) / (rateInterval / 1000))
