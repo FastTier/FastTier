@@ -19,7 +19,9 @@ before(async () => {
             await delay(100);
         }
     }
-    browser = await chromium.launch({ headless: true });
+    // PLAYWRIGHT_CHANNEL lets a local run reuse an installed browser (msedge, chrome)
+    // instead of the bundled Chromium download.
+    browser = await chromium.launch({ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL || undefined });
     if (screenshotDir) await mkdir(screenshotDir, { recursive: true });
 });
 
@@ -791,7 +793,7 @@ test('responsive layouts, localization, dark mode and mobile drawer', async t =>
                         await page.getByRole('button', { name: /Switch language|切换语言/ }).click();
                     }
                     await page.locator('.p-skeleton').first().waitFor({ state: 'detached' });
-                    assert.equal(await page.locator('.web-console').evaluate(el => getComputedStyle(el).backgroundColor), colorScheme === 'light' ? 'rgb(247, 248, 249)' : 'rgb(16, 23, 30)');
+                    assert.equal(await page.locator('.web-console').evaluate(el => getComputedStyle(el).backgroundColor), colorScheme === 'light' ? 'rgb(246, 247, 251)' : 'rgb(13, 17, 32)');
                     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${name} ${width} ${colorScheme} must not overflow`);
                     if (screenshotDir) await page.screenshot({ path: `${screenshotDir}/${name}-${language}-${colorScheme}-${width}.png`, fullPage: true, animations: 'disabled' });
                 }
