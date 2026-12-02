@@ -892,6 +892,181 @@ export function createApp(deps: Deps) {
     return c.json({ logs: rows.map((r) => ({ ...r, detail: json(r.detail, {}) })) });
   });
 
+  // ----------------------------------------------------------------- limits
+  const SCOPE_KINDS = ["org", "network", "node", "terminal", "user"];
+  const MAX_COUNT = 2 ** 50;
+  type Period = { start: number | null; end: number | null };
+
+  function count(body: any, key: string): number | null {
+    const value = body?.[key];
+    if (value === undefined || value === null) return null;
+    if (!Number.isInteger(value) || value < 0 || value > MAX_COUNT) throw bad("invalid_request", `${key} must be a non-negative integer`);
+    return value;
+  }
+
+  async function usageOf(policy: any): Promise<{ used: number; period: Period }> {
+    const period = call<Period>("limits.period", { cycle: json(policy.cycle, { kind: "never" }), now: now() });
+    const bucket = await one<any>(db, "SELECT up_bytes, down_bytes FROM usage_buckets WHERE policy_id = ? AND period_start = ?", policy.id, period.start ?? 0);
+    return { used: (bucket?.up_bytes ?? 0) + (bucket?.down_bytes ?? 0), period };
+  }
+
+  async function policyView(policy: any) {
+    const { used, period } = await usageOf(policy);
+    return {
+      id: policy.id,
+      scope_kind: policy.scope_kind,
+      scope_id: policy.scope_id,
+      traffic_bytes: policy.traffic_bytes,
+      bandwidth_up_bps: policy.bandwidth_up_bps,
+      bandwidth_down_bps: policy.bandwidth_down_bps,
+      cycle: json(policy.cycle, { kind: "never" }),
+      on_exceed: json(policy.on_exceed, { kind: "block" }),
+      used_bytes: used,
+      period,
+      created_at: policy.created_at,
+      updated_at: policy.updated_at,
+    };
+  }
+
+  async function deviceScopes(kind: "node" | "terminal", device: any): Promise<Set<string>> {
+    const scopes = new Set<string>([`org:${device.org_id}`, `${kind}:${device.id}`]);
+    const userId = kind === "node" ? device.owner_user_id : device.user_id;
+    if (userId) scopes.add(`user:${userId}`);
+    const joined = await many<any>(
+      db,
+      kind === "node" ? "SELECT network_id FROM node_networks WHERE node_id = ?" : "SELECT network_id FROM terminal_networks WHERE terminal_id = ?",
+      device.id,
+    );
+    for (const row of joined) scopes.add(`network:${row.network_id}`);
+    return scopes;
+  }
+
+  /** The strictest verdict across every scope that applies to the device. */
+  async function verdictFor(kind: "node" | "terminal", device: any) {
+    const scopes = await deviceScopes(kind, device);
+    const policies = (await many<any>(db, "SELECT * FROM limit_policies WHERE org_id = ?", device.org_id)).filter((p) => scopes.has(`${p.scope_kind}:${p.scope_id}`));
+    const input = [];
+    for (const policy of policies) {
+      input.push({
+        scope: `${policy.scope_kind}:${policy.scope_id}`,
+        traffic_bytes: policy.traffic_bytes,
+        bandwidth_up_bps: policy.bandwidth_up_bps,
+        bandwidth_down_bps: policy.bandwidth_down_bps,
+        cycle: json(policy.cycle, { kind: "never" }),
+        on_exceed: json(policy.on_exceed, { kind: "block" }),
+        used_bytes: (await usageOf(policy)).used,
+      });
+    }
+    return call<Record<string, unknown>>("limits.evaluate", { policies: input });
+  }
+
+  /** Adds a device's reported traffic to lifetime totals and to every matching policy bucket. */
+  async function creditUsage(kind: "node" | "terminal", device: any, body: any) {
+    const usage = body?.usage;
+    if (!usage || typeof usage !== "object") return;
+    const delta = (value: any): [number, number] => [count(value, "up") ?? 0, count(value, "down") ?? 0];
+    const entries: [string, string, number, number][] = [];
+    const [up, down] = delta(usage);
+    const userId = kind === "node" ? device.owner_user_id : device.user_id;
+    entries.push(["org", device.org_id, up, down], [kind, device.id, up, down]);
+    if (userId) entries.push(["user", userId, up, down]);
+    if (usage.networks && typeof usage.networks === "object") {
+      const scopes = await deviceScopes(kind, device);
+      for (const [networkId, value] of Object.entries<any>(usage.networks)) {
+        if (!scopes.has(`network:${networkId}`)) continue;
+        const [nUp, nDown] = delta(value);
+        entries.push(["network", networkId, nUp, nDown]);
+      }
+    }
+    const policies = await many<any>(db, "SELECT * FROM limit_policies WHERE org_id = ?", device.org_id);
+    for (const [scopeKind, scopeId, addUp, addDown] of entries) {
+      if (addUp + addDown === 0) continue;
+      await exec(
+        db,
+        "INSERT INTO usage_totals (org_id, scope_kind, scope_id, up_bytes, down_bytes, updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(scope_kind, scope_id) DO UPDATE SET up_bytes = up_bytes + excluded.up_bytes, down_bytes = down_bytes + excluded.down_bytes, updated_at = excluded.updated_at",
+        device.org_id, scopeKind, scopeId, addUp, addDown, now(),
+      );
+      for (const policy of policies) {
+        if (policy.scope_kind !== scopeKind || policy.scope_id !== scopeId) continue;
+        const period = call<Period>("limits.period", { cycle: json(policy.cycle, { kind: "never" }), now: now() });
+        await exec(
+          db,
+          "INSERT INTO usage_buckets (policy_id, period_start, up_bytes, down_bytes) VALUES (?,?,?,?) ON CONFLICT(policy_id, period_start) DO UPDATE SET up_bytes = up_bytes + excluded.up_bytes, down_bytes = down_bytes + excluded.down_bytes",
+          policy.id, period.start ?? 0, addUp, addDown,
+        );
+      }
+    }
+  }
+
+  api.get("/orgs/:org/limits", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const rows = await many<any>(db, "SELECT * FROM limit_policies WHERE org_id = ? ORDER BY scope_kind, created_at", org.id);
+    return c.json({ policies: await Promise.all(rows.map(policyView)) });
+  });
+
+  api.put("/orgs/:org/limits", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), MANAGE);
+    const body = await c.req.json().catch(() => ({}));
+    const scopeKind = str(body, "scope_kind", { required: true })!;
+    if (!SCOPE_KINDS.includes(scopeKind)) throw bad("invalid_scope");
+    const scopeId = scopeKind === "org" ? org.id : str(body, "scope_id", { required: true })!;
+    const exists: Record<string, string> = {
+      network: "SELECT id FROM networks WHERE id = ? AND org_id = ?",
+      node: "SELECT id FROM nodes WHERE id = ? AND org_id = ?",
+      terminal: "SELECT id FROM terminals WHERE id = ? AND org_id = ?",
+      user: "SELECT user_id AS id FROM org_members WHERE user_id = ? AND org_id = ?",
+    };
+    if (scopeKind !== "org" && !(await one(db, exists[scopeKind], scopeId, org.id))) throw notFound("scope_not_found");
+
+    const traffic = count(body, "traffic_bytes");
+    const up = count(body, "bandwidth_up_bps");
+    const down = count(body, "bandwidth_down_bps");
+    if (traffic === null && up === null && down === null) throw bad("invalid_request", "at least one limit is required");
+    const cycle = body.cycle ?? { kind: "never" };
+    call("limits.period", { cycle, now: now() });
+    const exceed = body.on_exceed ?? { kind: "block" };
+    let onExceed: unknown;
+    if (exceed.kind === "block") onExceed = { kind: "block" };
+    else if (exceed.kind === "throttle" && Number.isInteger(exceed.rate_bps) && exceed.rate_bps > 0 && exceed.rate_bps <= MAX_COUNT) onExceed = { kind: "throttle", rate_bps: exceed.rate_bps };
+    else throw bad("invalid_request", "on_exceed");
+
+    const existing = await one<any>(db, "SELECT id FROM limit_policies WHERE org_id = ? AND scope_kind = ? AND scope_id = ?", org.id, scopeKind, scopeId);
+    const id = existing?.id ?? uuid();
+    if (existing) {
+      await exec(
+        db,
+        "UPDATE limit_policies SET traffic_bytes = ?, bandwidth_up_bps = ?, bandwidth_down_bps = ?, cycle = ?, on_exceed = ?, updated_at = ? WHERE id = ?",
+        traffic, up, down, JSON.stringify(cycle), JSON.stringify(onExceed), now(), id,
+      );
+    } else {
+      await exec(
+        db,
+        "INSERT INTO limit_policies (id, org_id, scope_kind, scope_id, traffic_bytes, bandwidth_up_bps, bandwidth_down_bps, cycle, on_exceed, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        id, org.id, scopeKind, scopeId, traffic, up, down, JSON.stringify(cycle), JSON.stringify(onExceed), now(), now(),
+      );
+    }
+    await bump(org.id);
+    await audit(org.id, user.id, existing ? "limit.update" : "limit.create", scopeKind, scopeId);
+    return c.json(await policyView((await one<any>(db, "SELECT * FROM limit_policies WHERE id = ?", id))!), existing ? 200 : 201);
+  });
+
+  api.delete("/orgs/:org/limits/:id", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), MANAGE);
+    const policy = await one<any>(db, "SELECT * FROM limit_policies WHERE id = ? AND org_id = ?", c.req.param("id"), org.id);
+    if (!policy) throw notFound();
+    await exec(db, "DELETE FROM usage_buckets WHERE policy_id = ?", policy.id);
+    await exec(db, "DELETE FROM limit_policies WHERE id = ?", policy.id);
+    await bump(org.id);
+    await audit(org.id, user.id, "limit.delete", policy.scope_kind, policy.scope_id);
+    return c.json({ ok: true });
+  });
+
+  api.get("/orgs/:org/usage", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const totals = await many(db, "SELECT scope_kind, scope_id, up_bytes, down_bytes, updated_at FROM usage_totals WHERE org_id = ? ORDER BY scope_kind, scope_id", org.id);
+    return c.json({ totals });
+  });
+
   // ------------------------------------------------------------ control v2
   api.post("/control/v2/enroll", async (c) => {
     const body = await c.req.json().catch(() => ({}));
@@ -1117,7 +1292,7 @@ export function createApp(deps: Deps) {
       }
       networks.push(entry);
     }
-    const response: any = { changed: true, revision: org.revision, kind, device: { id: device.id, name: device.name, org_id: device.org_id }, networks };
+    const response: any = { changed: true, revision: org.revision, kind, device: { id: device.id, name: device.name, org_id: device.org_id }, networks, limit: await verdictFor(kind, device) };
     if (kind === "terminal") {
       const node = nodeId ? await one<any>(db, "SELECT id, name, public_key, public_addrs FROM nodes WHERE id = ?", nodeId) : null;
       response.node = node ? { id: node.id, name: node.name, public_key: node.public_key, endpoints: json(node.public_addrs) } : null;
@@ -1143,8 +1318,9 @@ export function createApp(deps: Deps) {
     } else {
       await exec(db, "UPDATE terminals SET last_seen = ? WHERE id = ?", now(), device.id);
     }
+    await creditUsage(kind, device, body);
     const org = (await one<any>(db, "SELECT revision FROM organizations WHERE id = ?", device.org_id))!;
-    return c.json({ ok: true, revision: org.revision });
+    return c.json({ ok: true, revision: org.revision, limit: await verdictFor(kind, device) });
   });
 
   app.route("/api/platform/v1", api);

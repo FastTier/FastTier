@@ -374,6 +374,83 @@ describe("pending approval and device replacement", () => {
   });
 });
 
+describe("limits and usage", () => {
+  const url = () => `/orgs/${state.org}/limits`;
+  const report = (device, usage) => ok("POST", "/control/v2/report", { token: device.device_token, body: { usage } });
+
+  it("restricts policy changes to managers and validates input", async () => {
+    const policy = { scope_kind: "node", scope_id: state.nodeA.device_id, traffic_bytes: 1000 };
+    await fails("PUT", url(), { token: state.bob, body: policy }, 403);
+    await ok("GET", url(), { token: state.bob });
+    await fails("GET", url(), {}, 401);
+    await fails("PUT", url(), { token: state.admin, body: { ...policy, scope_kind: "galaxy" } }, 400, "invalid_scope");
+    await fails("PUT", url(), { token: state.admin, body: { ...policy, scope_id: "00000000-0000-0000-0000-000000000000" } }, 404, "scope_not_found");
+    await fails("PUT", url(), { token: state.admin, body: { scope_kind: "node", scope_id: state.nodeA.device_id } }, 400);
+    await fails("PUT", url(), { token: state.admin, body: { ...policy, cycle: { kind: "hourly" } } }, 400);
+    await fails("PUT", url(), { token: state.admin, body: { ...policy, on_exceed: { kind: "throttle", rate_bps: 0 } } }, 400);
+    await fails("PUT", url(), { token: state.admin, body: { ...policy, traffic_bytes: -5 } }, 400);
+  });
+
+  it("blocks a node once its traffic quota is used up", async () => {
+    const created = await ok("PUT", url(), {
+      token: state.admin,
+      body: { scope_kind: "node", scope_id: state.nodeA.device_id, traffic_bytes: 1000, bandwidth_down_bps: 5000, cycle: { kind: "monthly", day: 1 }, on_exceed: { kind: "block" } },
+    }, 201);
+    state.nodePolicy = created.id;
+    assert.equal(created.used_bytes, 0);
+    assert.equal(typeof created.period.start, "number");
+
+    const first = await report(state.nodeA, { up: 300, down: 200 });
+    assert.deepEqual(first.limit, { action: "allow", up_bps: null, down_bps: 5000 });
+    const second = await report(state.nodeA, { up: 400, down: 200 });
+    assert.equal(second.limit.action, "block");
+    assert.deepEqual(second.limit.reasons, [`node:${state.nodeA.device_id}`]);
+
+    const map = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.equal(map.limit.action, "block");
+    const listed = await ok("GET", url(), { token: state.admin });
+    assert.equal(listed.policies.find((p) => p.id === created.id).used_bytes, 1100);
+
+    const usage = await ok("GET", `/orgs/${state.org}/usage`, { token: state.bob });
+    const row = usage.totals.find((t) => t.scope_kind === "node" && t.scope_id === state.nodeA.device_id);
+    assert.deepEqual([row.up_bytes, row.down_bytes], [700, 400]);
+    await fails("POST", "/control/v2/report", { token: state.nodeA.device_token, body: { usage: { up: -1 } } }, 400);
+  });
+
+  it("applies the strictest rule across organization, network and node scopes", async () => {
+    const org = await ok("PUT", url(), { token: state.admin, body: { scope_kind: "org", traffic_bytes: 1, on_exceed: { kind: "throttle", rate_bps: 2000 } } }, 201);
+    const net = await ok("PUT", url(), { token: state.admin, body: { scope_kind: "network", scope_id: state.net, bandwidth_up_bps: 1500 } }, 201);
+    state.otherPolicies = [org.id, net.id];
+
+    const throttled = await report(state.nodeB, { up: 10, down: 0, networks: { [state.net]: { up: 10, down: 0 }, "not-mine": { up: 99, down: 99 } } });
+    assert.equal(throttled.limit.action, "throttle");
+    assert.deepEqual([throttled.limit.up_bps, throttled.limit.down_bps], [1500, 2000]);
+    assert.deepEqual(throttled.limit.reasons, ["org:" + state.org]);
+
+    const blocked = await report(state.nodeA, {});
+    assert.equal(blocked.limit.action, "block", "a block outranks a throttle");
+
+    const usage = await ok("GET", `/orgs/${state.org}/usage`, { token: state.admin });
+    assert.ok(!usage.totals.some((t) => t.scope_id === "not-mine"), "foreign networks are ignored");
+    assert.equal(usage.totals.find((t) => t.scope_kind === "network" && t.scope_id === state.net).up_bytes, 10);
+  });
+
+  it("updates a policy in place and removing policies restores access", async () => {
+    const updated = await ok("PUT", url(), {
+      token: state.admin,
+      body: { scope_kind: "node", scope_id: state.nodeA.device_id, traffic_bytes: 1_000_000, cycle: { kind: "monthly", day: 1 }, on_exceed: { kind: "block" } },
+    });
+    assert.equal(updated.id, state.nodePolicy);
+    assert.equal(updated.used_bytes, 1100, "usage survives a quota change");
+    assert.equal((await report(state.nodeA, {})).limit.action, "throttle", "only the organization throttle remains");
+
+    for (const id of [state.nodePolicy, ...state.otherPolicies]) await ok("DELETE", `${url()}/${id}`, { token: state.admin });
+    await fails("DELETE", `${url()}/${state.nodePolicy}`, { token: state.admin }, 404);
+    assert.deepEqual((await report(state.nodeA, {})).limit, { action: "allow", up_bps: null, down_bps: null });
+    assert.equal((await ok("GET", url(), { token: state.admin })).policies.length, 0);
+  });
+});
+
 describe("audit log and cleanup", () => {
   it("records administrative actions for admins and auditors only", async () => {
     const logs = await ok("GET", `/orgs/${state.org}/audit?limit=200`, { token: state.admin });

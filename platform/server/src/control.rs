@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::time::sleep;
 
-use crate::{App, access::*, auth_orgs::authenticate, p, util::*};
+use crate::{App, access::*, auth_orgs::authenticate, limits, p, util::*};
 
 /// Longest a long-poll or event stream stays open; clients simply reconnect.
 const MAX_WAIT: i64 = 25;
@@ -343,6 +343,7 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
     let mut response = json!({
         "changed": true, "revision": revision, "kind": device.kind,
         "device": { "id": d["id"], "name": d["name"], "org_id": d["org_id"] }, "networks": networks,
+        "limit": limits::verdict_for(&app, device.kind, d).await?,
     });
     if device.kind == "terminal" {
         response["node"] = match node_id {
@@ -395,6 +396,8 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
         run(&app.pool, "UPDATE terminals SET last_seen = ? WHERE id = ?", p![now(), s(d, "id")]).await?;
     }
     let org = first(&app.pool, "SELECT revision FROM organizations WHERE id = ?", p![s(d, "org_id")]).await?.unwrap();
-    ok(json!({ "ok": true, "revision": org["revision"] }))
+    limits::credit_usage(&app, device.kind, d, &b).await?;
+    let limit = limits::verdict_for(&app, device.kind, d).await?;
+    ok(json!({ "ok": true, "revision": org["revision"], "limit": limit }))
 }
 

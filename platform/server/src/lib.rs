@@ -17,6 +17,7 @@ mod access;
 mod auth_orgs;
 mod control;
 mod devices;
+mod limits;
 mod networks;
 pub mod util;
 
@@ -26,7 +27,10 @@ pub struct App {
     pub backend: &'static str,
 }
 
-const MIGRATIONS: &[(&str, &str)] = &[("0001_core.sql", include_str!("../../migrations/0001_core.sql"))];
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("0001_core.sql", include_str!("../../migrations/0001_core.sql")),
+    ("0002_limits.sql", include_str!("../../migrations/0002_limits.sql")),
+];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
 /// single-connection in-memory database.
@@ -66,6 +70,7 @@ pub fn router(app: App) -> Router {
     use auth_orgs as a;
     use control as c;
     use devices as d;
+    use limits as lim;
     use networks as n;
     let api = Router::new()
         .route("/health", get(health))
@@ -99,6 +104,9 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/nodes/{id}/networks/{network}", delete(d::leave_node))
         .route("/orgs/{org}/terminals", get(d::list_terminals))
         .route("/orgs/{org}/terminals/{id}", patch(d::patch_terminal).delete(d::delete_terminal))
+        .route("/orgs/{org}/limits", get(lim::list).put(lim::put))
+        .route("/orgs/{org}/limits/{id}", delete(lim::delete))
+        .route("/orgs/{org}/usage", get(lim::usage))
         .route("/orgs/{org}/audit", get(a::audit_log))
         .route("/control/v2/enroll", post(c::enroll))
         .route("/control/v2/events", get(c::events))
