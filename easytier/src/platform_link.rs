@@ -1,0 +1,106 @@
+//! Connects `easytier-core` to a FastTier platform: enrols this machine, then
+//! keeps the local instances in step with the platform's network map.
+
+use crate::{
+    common::config::{ConfigFileControl, ConfigLoader, TomlConfigLoader},
+    instance::factory::NativeInstanceManager,
+    proto::common::FlagsPatch,
+};
+use anyhow::{Context, Result};
+use fasttier_platform_client::{
+    Applier, Options, Plan, Runner, State,
+    enroll::enroll_node,
+    types::EnrollMethod,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::task::JoinHandle;
+
+pub const STATE_FILE: &str = "fasttier-platform.json";
+
+pub struct PlatformOptions {
+    pub control_url: String,
+    pub join_key: Option<String>,
+    pub node_name: String,
+    pub public_host: Option<String>,
+    pub state_dir: Option<PathBuf>,
+    /// Command-line flags such as `--no-tun`, applied on top of every compiled network.
+    pub flags: FlagsPatch,
+}
+
+/// Starts, replaces and stops instances on the native manager.
+pub struct ManagerApplier {
+    manager: Arc<NativeInstanceManager>,
+    flags: FlagsPatch,
+}
+
+impl ManagerApplier {
+    pub fn new(manager: Arc<NativeInstanceManager>, flags: FlagsPatch) -> Self {
+        Self { manager, flags }
+    }
+
+    fn start(&self, toml: &str, expected: uuid::Uuid) -> Result<()> {
+        let config = TomlConfigLoader::new_from_str(toml).context("compiled config is not valid")?;
+        config.patch_flags(self.flags.clone());
+        anyhow::ensure!(config.get_id() == expected, "compiled config has an unexpected instance id");
+        self.manager.run_network_instance(config, ConfigFileControl::STATIC_CONFIG)?;
+        Ok(())
+    }
+}
+
+impl Applier for ManagerApplier {
+    async fn apply(&mut self, plan: &Plan) -> Result<()> {
+        let removing: Vec<_> = plan.stop.iter().copied().chain(plan.replace.iter().map(|c| c.instance_id)).collect();
+        if !removing.is_empty() {
+            self.manager.delete_network_instances(removing).await?;
+        }
+        for compiled in plan.replace.iter().chain(plan.start.iter()) {
+            self.start(&compiled.toml, compiled.instance_id)
+                .with_context(|| format!("starting network {}", compiled.network_id))?;
+        }
+        Ok(())
+    }
+}
+
+fn state_path(state_dir: Option<&Path>) -> PathBuf {
+    state_dir.unwrap_or_else(|| Path::new(".")).join(STATE_FILE)
+}
+
+/// Enrols if needed and runs until `stop` resolves.
+pub async fn run(
+    options: PlatformOptions,
+    manager: Arc<NativeInstanceManager>,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    let path = state_path(options.state_dir.as_deref());
+    let state: State = match State::load(&path)? {
+        Some(existing) => {
+            anyhow::ensure!(
+                existing.control_url.trim_end_matches('/') == options.control_url.trim_end_matches('/'),
+                "{} belongs to another platform ({}); remove it to enrol elsewhere",
+                path.display(),
+                existing.control_url
+            );
+            existing
+        }
+        None => {
+            let join_key = options.join_key.context("--join-key is required for the first start")?;
+            enroll_node(&options.control_url, &options.node_name, EnrollMethod::JoinKey { join_key }, &path).await?
+        }
+    };
+    let mut runner_options = Options::new(path);
+    runner_options.public_host = options.public_host;
+    let mut runner = Runner::new(state, runner_options, ManagerApplier::new(manager, options.flags))?;
+    runner.run(stop).await
+}
+
+/// Runs [`run`] in the background; the task ends with the process or when the platform rejects this device.
+pub fn spawn(options: PlatformOptions, manager: Arc<NativeInstanceManager>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Err(error) = run(options, manager, std::future::pending()).await {
+            tracing::error!(error = %format_args!("{error:#}"), "platform link stopped");
+        }
+    })
+}

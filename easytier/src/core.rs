@@ -108,6 +108,29 @@ struct Cli {
 
     #[arg(
         long,
+        env = "ET_CONTROL_URL",
+        help = t!("core_clap.control_url").to_string()
+    )]
+    control_url: Option<String>,
+
+    #[arg(
+        long,
+        env = "ET_JOIN_KEY",
+        requires = "control_url",
+        help = t!("core_clap.join_key").to_string()
+    )]
+    join_key: Option<String>,
+
+    #[arg(
+        long,
+        env = "ET_PUBLIC_HOST",
+        requires = "control_url",
+        help = t!("core_clap.public_host").to_string()
+    )]
+    public_host: Option<String>,
+
+    #[arg(
+        long,
         env = "ET_MACHINE_ID",
         help = t!("core_clap.machine_id").to_string()
     )]
@@ -1375,7 +1398,27 @@ async fn run_with_manager(
         _web_clients.push(wc);
     }
 
-    let _daemon_guard = if cli.daemon {
+    let _platform_link = cli.control_url.clone().map(|control_url| {
+        crate::platform_link::spawn(
+            crate::platform_link::PlatformOptions {
+                control_url,
+                join_key: cli.join_key.clone(),
+                node_name: cli
+                    .network_options
+                    .hostname
+                    .clone()
+                    .unwrap_or_else(|| gethostname::gethostname().to_string_lossy().to_string()),
+                public_host: cli.public_host.clone(),
+                state_dir: cli.state_dir.clone(),
+                flags: cli.network_options.flags.clone(),
+            },
+            manager.clone(),
+        )
+    });
+
+    // The platform link starts and stops instances itself, so the process
+    // must outlive the moment when no instance is running yet.
+    let _daemon_guard = if cli.daemon || cli.control_url.is_some() {
         Some(manager.register_daemon())
     } else {
         None
@@ -1434,7 +1477,10 @@ async fn run_with_manager(
     let mut crate_cli_network = {
         if cli.daemon {
             false
-        } else if config_file_count == 0 && cli.config_server.is_empty() {
+        } else if config_file_count == 0
+            && cli.config_server.is_empty()
+            && cli.control_url.is_none()
+        {
             true
         } else {
             cli.network_options.network_name.is_some()
@@ -1718,6 +1764,26 @@ mod tests {
             let err = parse_flags(&["easytier", args[0], args[1]]).unwrap_err();
             assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
         }
+    }
+
+    #[test]
+    fn cli_accepts_platform_control_options() {
+        let cli = Cli::try_parse_from([
+            "easytier-core",
+            "--control-url",
+            "https://ft.example.com",
+            "--join-key",
+            "ftk_abc",
+            "--public-host",
+            "node.example.com",
+        ])
+        .unwrap();
+        assert_eq!(cli.control_url.as_deref(), Some("https://ft.example.com"));
+        assert_eq!(cli.join_key.as_deref(), Some("ftk_abc"));
+        assert_eq!(cli.public_host.as_deref(), Some("node.example.com"));
+
+        let err = Cli::try_parse_from(["easytier-core", "--join-key", "ftk_abc"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     }
 
     #[test]

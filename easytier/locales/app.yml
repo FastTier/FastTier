@@ -10,6 +10,15 @@ core_clap:
       配置服务器地址，必须使用完整 URL：
       --config-server udp://127.0.0.1:22020/admin，udp 可以根据配置服务器替换为 tcp、ws、wss（配置服务器 ws 被代理为 wss 时）
       可重复指定或用逗号分隔，同时连接多个配置服务器
+  control_url:
+    en: "base URL of a FastTier platform, for example https://fasttier.example.com. The node enrols on first start and then follows the platform's network map."
+    zh-CN: "FastTier 平台的基础 URL，例如 https://fasttier.example.com。节点首次启动时注册，之后跟随平台下发的网络配置。"
+  join_key:
+    en: "join key issued by the platform, only needed on the first start (requires --control-url)"
+    zh-CN: "平台签发的加入密钥，仅首次启动需要（需同时指定 --control-url）"
+  public_host:
+    en: "host name or IP other devices use to reach this node; reported to the platform as the node's endpoint (requires --control-url)"
+    zh-CN: "其他设备访问本节点所用的主机名或 IP，会作为节点端点上报给平台（需同时指定 --control-url）"
   machine_id:
     en: |+
       the machine id to identify this machine, used for config recovery after disconnection, must be unique and fixed. by default it is loaded from persisted local state; on first start it may be migrated from system information or generated, then remains fixed.
