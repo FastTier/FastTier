@@ -726,6 +726,7 @@ export function createApp(deps: Deps) {
     allow_relay: !!n.allow_relay,
     allow_terminal: !!n.allow_terminal,
     max_terminals: n.max_terminals,
+    wg_port: n.wg_port,
     load: n.load,
   });
 
@@ -1428,8 +1429,18 @@ export function createApp(deps: Deps) {
     const kind = str(body, "kind", { required: true });
     const method = str(body, "method", { required: true });
     if (kind !== "node" && kind !== "terminal") throw bad("invalid_kind");
+    const generateKey = body.generate_key === true;
+    if (generateKey && kind !== "terminal") throw bad("generate_key_terminals_only");
     const name = str(body, "name", { max: 100 }) ?? kind;
-    const publicKey = str(body, "public_key", { max: 256 }) ?? "";
+    let publicKey = str(body, "public_key", { max: 256 }) ?? "";
+    let wgPrivateKey: string | null = null;
+    if (generateKey) {
+      if (publicKey) throw bad("invalid_request", "public_key and generate_key are mutually exclusive");
+      const seed = crypto.getRandomValues(new Uint8Array(32));
+      const pair = call<{ private_key: string; public_key: string }>("wg.keypair", { seed: btoa(String.fromCharCode(...seed)) });
+      wgPrivateKey = pair.private_key;
+      publicKey = pair.public_key;
+    }
     const token = `ftd_${randomToken(32)}`;
     const tokenHash = await sha256Hex(token);
 
@@ -1516,7 +1527,46 @@ export function createApp(deps: Deps) {
     }
     await bump(org.id);
     await audit(org.id, owner?.id ?? null, "device.enroll", kind, id, { method });
-    return c.json({ device_id: id, kind, org_id: org.id, status, device_token: token }, 201);
+    const issued: Record<string, unknown> = { device_id: id, kind, org_id: org.id, status, device_token: token };
+    if (wgPrivateKey) {
+      issued.wg_private_key = wgPrivateKey;
+      issued.wg_config = status === "active" ? await renderWgConfig({ id, org_id: org.id, node_id: null }, wgPrivateKey) : null;
+    }
+    return c.json(issued, 201);
+  });
+
+  /** A WireGuard client config for a terminal, or null while no suitable node can serve it. */
+  async function renderWgConfig(terminal: any, privateKey: string): Promise<string | null> {
+    const nodeId = await scheduleTerminal(terminal);
+    if (!nodeId) return null;
+    const node = await one<any>(db, "SELECT public_key, public_addrs, wg_port FROM nodes WHERE id = ?", nodeId);
+    if (!node?.public_key) return null;
+    const joined = await many<any>(db, "SELECT n.id, n.cidr, x.ip FROM terminal_networks x JOIN networks n ON n.id = x.network_id WHERE x.terminal_id = ? ORDER BY n.name", terminal.id);
+    if (!joined.length) return null;
+    const routes = await many<any>(
+      db,
+      `SELECT cidr FROM routes WHERE network_id IN (${joined.map(() => "?").join(",")}) AND approved = 1 AND enabled = 1 AND cidr IS NOT NULL ORDER BY created_at`,
+      ...joined.map((n) => n.id),
+    );
+    const allowed = [...new Set([...joined.map((n) => n.cidr), ...routes.map((r) => r.cidr)])];
+    const endpoints: string[] = json(node.public_addrs, []);
+    return call<{ config: string }>("wg.config", {
+      private_key: privateKey,
+      addresses: joined.map((n) => `${n.ip}/32`),
+      peer: { public_key: node.public_key, endpoint_addr: endpoints[0] ?? null, port: node.wg_port, allowed_ips: allowed, keepalive: 25 },
+    }).config;
+  }
+
+  api.post("/control/v2/wg-config", async (c) => {
+    const { kind, device } = await deviceAuth(c);
+    if (kind !== "terminal") throw forbidden("terminals_only");
+    if (device.status !== "active") throw forbidden("device_not_active");
+    const body = await c.req.json().catch(() => ({}));
+    const privateKey = str(body, "private_key", { required: true, max: 64 })!;
+    if (call<{ public_key: string }>("wg.public_key", { private_key: privateKey }).public_key !== device.public_key) throw bad("key_mismatch");
+    const config = await renderWgConfig(device, privateKey);
+    if (!config) throw new HttpError(409, "no_node_available");
+    return c.json({ config });
   });
 
   async function deviceAuth(c: Context<{ Variables: Vars }>) {
@@ -1650,8 +1700,8 @@ export function createApp(deps: Deps) {
     }
     const response: any = { changed: true, revision: org.revision, kind, device: { id: device.id, name: device.name, org_id: device.org_id }, networks, limit: await verdictFor(kind, device) };
     if (kind === "terminal") {
-      const node = nodeId ? await one<any>(db, "SELECT id, name, public_key, public_addrs FROM nodes WHERE id = ?", nodeId) : null;
-      response.node = node ? { id: node.id, name: node.name, public_key: node.public_key, endpoints: json(node.public_addrs) } : null;
+      const node = nodeId ? await one<any>(db, "SELECT id, name, public_key, public_addrs, wg_port FROM nodes WHERE id = ?", nodeId) : null;
+      response.node = node ? { id: node.id, name: node.name, public_key: node.public_key, endpoints: json(node.public_addrs), wg_port: node.wg_port } : null;
     }
     return c.json(response);
   });
@@ -1668,9 +1718,12 @@ export function createApp(deps: Deps) {
       if (typeof body.os === "string") (sets.push("os = ?"), values.push(body.os.slice(0, 64)));
       if (typeof body.lat === "number") (sets.push("lat = ?"), values.push(body.lat));
       if (typeof body.lon === "number") (sets.push("lon = ?"), values.push(body.lon));
+      let wgChanged = false;
+      if (typeof body.public_key === "string" && body.public_key.length <= 256 && body.public_key !== device.public_key) (sets.push("public_key = ?"), values.push(body.public_key), (wgChanged = true));
+      if (Number.isInteger(body.wg_port) && body.wg_port >= 1 && body.wg_port <= 65535 && body.wg_port !== device.wg_port) (sets.push("wg_port = ?"), values.push(body.wg_port), (wgChanged = true));
       const addrsChanged = Array.isArray(body.public_addrs) && JSON.stringify(body.public_addrs.map(String)) !== device.public_addrs;
       await exec(db, `UPDATE nodes SET ${sets.join(", ")} WHERE id = ?`, ...values, device.id);
-      if (addrsChanged) await bump(device.org_id);
+      if (addrsChanged || wgChanged) await bump(device.org_id);
     } else {
       await exec(db, "UPDATE terminals SET last_seen = ? WHERE id = ?", now(), device.id);
     }

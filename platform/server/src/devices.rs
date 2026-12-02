@@ -76,7 +76,7 @@ pub fn node_view(n: &Value) -> Value {
         "online": online, "last_seen": n["last_seen"], "os": n["os"], "version": n["version"],
         "public_addrs": json_col(n, "public_addrs"), "tags": json_col(n, "tags"),
         "allow_relay": i(n, "allow_relay") != 0, "allow_terminal": i(n, "allow_terminal") != 0,
-        "max_terminals": n["max_terminals"], "load": n["load"],
+        "max_terminals": n["max_terminals"], "load": n["load"], "wg_port": n["wg_port"],
     })
 }
 

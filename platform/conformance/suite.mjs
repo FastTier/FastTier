@@ -332,6 +332,58 @@ describe("terminals", () => {
   });
 });
 
+describe("wireguard terminals", () => {
+  const ALICE_PUBLIC = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=";
+  const keyLine = (config, name) => config.split("\n").find((l) => l.startsWith(`${name} = `))?.slice(name.length + 3);
+
+  it("only lets terminals ask the server to generate a key", async () => {
+    const login = { method: "user_login", org_id: state.org, identifier: "bob", password: "battery-staple" };
+    await fails("POST", "/control/v2/enroll", { body: { kind: "node", ...login, generate_key: true } }, 400, "generate_key_terminals_only");
+    await fails("POST", "/control/v2/enroll", { body: { kind: "terminal", ...login, generate_key: true, public_key: "WG-BOB" } }, 400, "invalid_request");
+  });
+
+  it("generates a keypair and a ready-to-use client config", async () => {
+    await ok("PATCH", `/orgs/${state.org}`, { token: state.admin, body: { max_terminals_per_user: 3 } });
+    await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: { public_key: ALICE_PUBLIC, wg_port: 51999, public_addrs: ["udp://203.0.113.5:11010"] } });
+    const nodes = await ok("GET", `/orgs/${state.org}/nodes`, { token: state.bob });
+    assert.equal(nodes.nodes.find((n) => n.name === "node-a").wg_port, 51999);
+
+    const t = await ok("POST", "/control/v2/enroll", {
+      body: { kind: "terminal", method: "user_login", org_id: state.org, identifier: "bob", password: "battery-staple", name: "bob-wg", generate_key: true },
+    }, 201);
+    state.wg = t;
+    assert.match(t.wg_private_key, /^[A-Za-z0-9+/]{43}=$/);
+    const config = t.wg_config;
+    assert.ok(config.startsWith("[Interface]\n"), config);
+    assert.equal(keyLine(config, "PrivateKey"), t.wg_private_key);
+    assert.match(keyLine(config, "Address"), /^10\.144\.0\.\d+\/32$/);
+    assert.equal(keyLine(config, "PublicKey"), ALICE_PUBLIC);
+    assert.equal(keyLine(config, "Endpoint"), "203.0.113.5:51999");
+    assert.equal(keyLine(config, "PersistentKeepalive"), "25");
+    assert.ok(keyLine(config, "AllowedIPs").split(", ").includes("192.168.50.0/24"), "approved routes are reachable through the tunnel");
+
+    const map = await ok("GET", "/control/v2/map", { token: t.device_token });
+    assert.equal(map.node.wg_port, 51999);
+    const nodeMap = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    const mine = nodeMap.networks[0].terminals.find((x) => x.name === "bob-wg");
+    assert.match(mine.public_key, /^[A-Za-z0-9+/]{43}=$/);
+  });
+
+  it("re-renders the config for the matching private key only", async () => {
+    const again = await ok("POST", "/control/v2/wg-config", { token: state.wg.device_token, body: { private_key: state.wg.wg_private_key } });
+    assert.equal(again.config, state.wg.wg_config);
+    await fails("POST", "/control/v2/wg-config", { token: state.wg.device_token, body: { private_key: "d0DFdQbiNCTe9ioMNx88ozOr6LBJ0F8vkQ/+iRFw4Vg=" } }, 400, "key_mismatch");
+    await fails("POST", "/control/v2/wg-config", { token: state.nodeA.device_token, body: { private_key: state.wg.wg_private_key } }, 403, "terminals_only");
+    await fails("POST", "/control/v2/wg-config", { body: { private_key: state.wg.wg_private_key } }, 401);
+  });
+
+  it("follows the node when its WireGuard port changes", async () => {
+    await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: { wg_port: 52000 } });
+    const again = await ok("POST", "/control/v2/wg-config", { token: state.wg.device_token, body: { private_key: state.wg.wg_private_key } });
+    assert.equal(keyLine(again.config, "Endpoint"), "203.0.113.5:52000");
+  });
+});
+
 describe("pending approval and device replacement", () => {
   it("only allows pending enrollment when the organization enables it", async () => {
     await fails("POST", "/control/v2/enroll", { body: { kind: "node", method: "pending", org_id: state.org, name: "lab-pc" } }, 403, "pending_disabled");

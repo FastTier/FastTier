@@ -11,6 +11,7 @@ pub mod limits;
 pub mod payments;
 pub mod pricing;
 pub mod scheduler;
+pub mod wg;
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_abi;

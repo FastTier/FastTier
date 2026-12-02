@@ -6,7 +6,9 @@ use axum::{
     http::HeaderMap,
     response::sse::{Event, Sse},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::Stream;
+use rand::RngCore;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -99,8 +101,23 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
     if kind != "node" && kind != "terminal" {
         return Err(bad("invalid_kind"));
     }
+    let generate_key = b["generate_key"].as_bool() == Some(true);
+    if generate_key && kind != "terminal" {
+        return Err(bad("generate_key_terminals_only"));
+    }
     let name = str_opt(&b, "name", 100)?.unwrap_or_else(|| kind.clone());
-    let public_key = str_opt(&b, "public_key", 256)?.unwrap_or_default();
+    let mut public_key = str_opt(&b, "public_key", 256)?.unwrap_or_default();
+    let mut wg_private_key: Option<String> = None;
+    if generate_key {
+        if !public_key.is_empty() {
+            return Err(bad("invalid_request").msg("public_key and generate_key are mutually exclusive".to_string()));
+        }
+        let mut seed = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut seed);
+        let pair = call_domain("wg.keypair", json!({ "seed": STANDARD.encode(seed) }))?;
+        wg_private_key = pair["private_key"].as_str().map(str::to_string);
+        public_key = pair["public_key"].as_str().unwrap_or_default().to_string();
+    }
     let token = format!("ftd_{}", random_token(32));
     let token_hash = sha256_hex(&token);
 
@@ -224,7 +241,69 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
     }
     bump(&app, &org_id).await?;
     audit(&app, Some(&org_id), owner.as_ref().map(|u| s(u, "id")), "device.enroll", &kind, &id, json!({ "method": method })).await?;
-    created(json!({ "device_id": id, "kind": kind, "org_id": org_id, "status": status, "device_token": token }))
+    let mut issued = json!({ "device_id": id, "kind": kind, "org_id": org_id, "status": status, "device_token": token });
+    if let Some(private_key) = wg_private_key {
+        issued["wg_config"] = if status == "active" { render_wg_config(&app, &json!({ "id": id, "org_id": org_id, "node_id": null }), &private_key).await?.map_or(Value::Null, Value::String) } else { Value::Null };
+        issued["wg_private_key"] = json!(private_key);
+    }
+    created(issued)
+}
+
+/// A WireGuard client config for a terminal, or `None` while no suitable node can serve it.
+async fn render_wg_config(app: &App, terminal: &Value, private_key: &str) -> Res<Option<String>> {
+    let Some(node_id) = schedule_terminal(app, terminal).await? else { return Ok(None) };
+    let Some(node) = first(&app.pool, "SELECT public_key, public_addrs, wg_port FROM nodes WHERE id = ?", p![&node_id]).await? else { return Ok(None) };
+    if s(&node, "public_key").is_empty() {
+        return Ok(None);
+    }
+    let joined = all(
+        &app.pool,
+        "SELECT n.id, n.cidr, x.ip FROM terminal_networks x JOIN networks n ON n.id = x.network_id WHERE x.terminal_id = ? ORDER BY n.name",
+        p![s(terminal, "id")],
+    )
+    .await?;
+    if joined.is_empty() {
+        return Ok(None);
+    }
+    let mut allowed: Vec<String> = vec![];
+    let marks = joined.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let values: Vec<P> = joined.iter().map(|n| P::from(s(n, "id"))).collect();
+    let routes = all(&app.pool, &format!("SELECT cidr FROM routes WHERE network_id IN ({marks}) AND approved = 1 AND enabled = 1 ORDER BY created_at"), values).await?;
+    for cidr in joined.iter().map(|n| s(n, "cidr")).chain(routes.iter().map(|r| s(r, "cidr"))) {
+        if !allowed.iter().any(|a| a == cidr) {
+            allowed.push(cidr.to_string());
+        }
+    }
+    let endpoints = string_list(&json_col(&node, "public_addrs"));
+    let out = call_domain(
+        "wg.config",
+        json!({
+            "private_key": private_key,
+            "addresses": joined.iter().map(|n| format!("{}/32", s(n, "ip"))).collect::<Vec<_>>(),
+            "peer": { "public_key": node["public_key"], "endpoint_addr": endpoints.first(), "port": node["wg_port"], "allowed_ips": allowed, "keepalive": 25 },
+        }),
+    )?;
+    Ok(out["config"].as_str().map(str::to_string))
+}
+
+pub async fn wg_config(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Out {
+    let device = device_auth(&app, &headers).await?;
+    if device.kind != "terminal" {
+        return Err(forbidden("terminals_only"));
+    }
+    if s(&device.row, "status") != "active" {
+        return Err(forbidden("device_not_active"));
+    }
+    let b = body(&bytes);
+    let private_key = str_req(&b, "private_key", 64)?;
+    let derived = call_domain("wg.public_key", json!({ "private_key": private_key }))?;
+    if derived["public_key"].as_str() != Some(s(&device.row, "public_key")) {
+        return Err(bad("key_mismatch"));
+    }
+    match render_wg_config(&app, &device.row, &private_key).await? {
+        Some(config) => ok(json!({ "config": config })),
+        None => Err(conflict("no_node_available")),
+    }
 }
 
 struct Device {
@@ -349,8 +428,8 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
     if device.kind == "terminal" {
         response["node"] = match node_id {
             Some(id) => {
-                let n = first(&app.pool, "SELECT id, name, public_key, public_addrs FROM nodes WHERE id = ?", p![&id]).await?.unwrap();
-                json!({ "id": n["id"], "name": n["name"], "public_key": n["public_key"], "endpoints": json_col(&n, "public_addrs") })
+                let n = first(&app.pool, "SELECT id, name, public_key, public_addrs, wg_port FROM nodes WHERE id = ?", p![&id]).await?.unwrap();
+                json!({ "id": n["id"], "name": n["name"], "public_key": n["public_key"], "endpoints": json_col(&n, "public_addrs"), "wg_port": n["wg_port"] })
             }
             None => Value::Null,
         };
@@ -388,9 +467,20 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
                 values.push(v.into());
             }
         }
+        let mut wg_changed = false;
+        if let Some(key) = b["public_key"].as_str().filter(|k| k.chars().count() <= 256 && *k != s(d, "public_key")) {
+            sets.push("public_key = ?");
+            values.push(key.into());
+            wg_changed = true;
+        }
+        if let Some(port) = b["wg_port"].as_i64().filter(|p| (1..=65535).contains(p) && *p != i(d, "wg_port")) {
+            sets.push("wg_port = ?");
+            values.push(port.into());
+            wg_changed = true;
+        }
         values.push(s(d, "id").into());
         run(&app.pool, &format!("UPDATE nodes SET {} WHERE id = ?", sets.join(", ")), values).await?;
-        if addrs_changed {
+        if addrs_changed || wg_changed {
             bump(&app, s(d, "org_id")).await?;
         }
     } else {

@@ -3320,9 +3320,11 @@ dependencies = [
 name = "fasttier-platform-domain"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "md-5",
  "serde",
  "serde_json",
+ "x25519-dalek 2.0.1",
 ]
 
 [[package]]

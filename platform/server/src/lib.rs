@@ -33,6 +33,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0002_limits.sql", include_str!("../../migrations/0002_limits.sql")),
     ("0003_billing.sql", include_str!("../../migrations/0003_billing.sql")),
     ("0004_payments.sql", include_str!("../../migrations/0004_payments.sql")),
+    ("0005_wireguard.sql", include_str!("../../migrations/0005_wireguard.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -131,6 +132,7 @@ pub fn router(app: App) -> Router {
         .route("/control/v2/enroll", post(c::enroll))
         .route("/control/v2/events", get(c::events))
         .route("/control/v2/map", get(c::map))
+        .route("/control/v2/wg-config", post(c::wg_config))
         .route("/control/v2/report", post(c::report));
     Router::new().nest("/api/platform/v1", api).with_state(app)
 }

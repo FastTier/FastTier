@@ -30,12 +30,20 @@ pub fn dispatch(op: &str, input: &str) -> String {
         "pricing.quote" => run(input, |r| Ok(crate::pricing::quote(&r))),
         "payments.epay_sign" => run(input, |r| Ok(serde_json::json!({ "sign": crate::payments::epay_sign(&r) }))),
         "payments.epay_verify" => run(input, |r| Ok(serde_json::json!({ "valid": crate::payments::epay_verify(&r) }))),
+        "wg.keypair" => run(input, |r| crate::wg::keypair(&r)),
+        "wg.public_key" => run(input, |r: PrivateKeyRequest| Ok(serde_json::json!({ "public_key": crate::wg::public_of(&r.private_key)? }))),
+        "wg.config" => run(input, |r| Ok(serde_json::json!({ "config": crate::wg::config(&r)? }))),
         other => Err(format!("unknown operation: {other}")),
     };
     match result {
         Ok(value) => json!({ "ok": value }).to_string(),
         Err(error) => json!({ "error": error }).to_string(),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct PrivateKeyRequest {
+    private_key: String,
 }
 
 #[derive(serde::Deserialize)]

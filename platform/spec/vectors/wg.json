@@ -1,0 +1,165 @@
+[
+  {
+    "name": "keypair is clamped and derived like node crypto",
+    "op": "wg.keypair",
+    "input": {
+      "seed": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
+    },
+    "expect": {
+      "ok": {
+        "private_key": "AAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHB0c=",
+        "public_key": "E75P6uryBMf9M1j8nAByGIHRdCeBKCJ+xnTzf3/pe20="
+      }
+    }
+  },
+  {
+    "name": "keypair from an all-ones seed",
+    "op": "wg.keypair",
+    "input": {
+      "seed": "//////////////////////////////////////////8="
+    },
+    "expect": {
+      "ok": {
+        "private_key": "+P///////////////////////////////////////38=",
+        "public_key": "hHwNLDdSNPNl5mCVUYejc1oPdhPRYJ06ak2MU66qWiI="
+      }
+    }
+  },
+  {
+    "name": "public key derivation",
+    "op": "wg.public_key",
+    "input": {
+      "private_key": "AAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHB0c="
+    },
+    "expect": {
+      "ok": {
+        "public_key": "E75P6uryBMf9M1j8nAByGIHRdCeBKCJ+xnTzf3/pe20="
+      }
+    }
+  },
+  {
+    "name": "a seed must be 32 bytes",
+    "op": "wg.keypair",
+    "input": {
+      "seed": "AAAAAAAAAAAAAAAAAAAAAA=="
+    },
+    "expect": {
+      "error": "seed must be 32 bytes"
+    }
+  },
+  {
+    "name": "full client config",
+    "op": "wg.config",
+    "input": {
+      "private_key": "AAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHB0c=",
+      "addresses": [
+        "10.144.0.3/32",
+        "10.145.0.2/32"
+      ],
+      "dns": [
+        "10.144.0.1"
+      ],
+      "mtu": 1380,
+      "peer": {
+        "public_key": "V9tLNZ8jrl4Ubk4lEgVnBHIlBjSMFQwUdT0Mkz0E1CE=",
+        "endpoint_addr": "udp://203.0.113.7:11010",
+        "port": 51821,
+        "allowed_ips": [
+          "10.144.0.0/24",
+          "10.145.0.0/24"
+        ],
+        "keepalive": 25
+      }
+    },
+    "expect": {
+      "ok": {
+        "config": "[Interface]\nPrivateKey = AAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHB0c=\nAddress = 10.144.0.3/32, 10.145.0.2/32\nDNS = 10.144.0.1\nMTU = 1380\n\n[Peer]\nPublicKey = V9tLNZ8jrl4Ubk4lEgVnBHIlBjSMFQwUdT0Mkz0E1CE=\nAllowedIPs = 10.144.0.0/24, 10.145.0.0/24\nEndpoint = 203.0.113.7:51821\nPersistentKeepalive = 25\n"
+      }
+    }
+  },
+  {
+    "name": "minimal config without endpoint",
+    "op": "wg.config",
+    "input": {
+      "private_key": "AAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHB0c=",
+      "addresses": [
+        "10.144.0.3/32"
+      ],
+      "peer": {
+        "public_key": "V9tLNZ8jrl4Ubk4lEgVnBHIlBjSMFQwUdT0Mkz0E1CE=",
+        "port": 51820,
+        "allowed_ips": [
+          "10.144.0.0/24"
+        ]
+      }
+    },
+    "expect": {
+      "ok": {
+        "config": "[Interface]\nPrivateKey = AAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHB0c=\nAddress = 10.144.0.3/32\n\n[Peer]\nPublicKey = V9tLNZ8jrl4Ubk4lEgVnBHIlBjSMFQwUdT0Mkz0E1CE=\nAllowedIPs = 10.144.0.0/24\n"
+      }
+    }
+  },
+  {
+    "name": "ipv6 endpoint is bracketed",
+    "op": "wg.config",
+    "input": {
+      "private_key": "AAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHB0c=",
+      "addresses": [
+        "10.144.0.3/32"
+      ],
+      "peer": {
+        "public_key": "V9tLNZ8jrl4Ubk4lEgVnBHIlBjSMFQwUdT0Mkz0E1CE=",
+        "endpoint_addr": "2001:db8::1",
+        "port": 51820,
+        "allowed_ips": [
+          "10.144.0.0/24"
+        ]
+      }
+    },
+    "expect": {
+      "ok": {
+        "config": "[Interface]\nPrivateKey = AAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHB0c=\nAddress = 10.144.0.3/32\n\n[Peer]\nPublicKey = V9tLNZ8jrl4Ubk4lEgVnBHIlBjSMFQwUdT0Mkz0E1CE=\nAllowedIPs = 10.144.0.0/24\nEndpoint = [2001:db8::1]:51820\n"
+      }
+    }
+  },
+  {
+    "name": "config refuses newline injection",
+    "op": "wg.config",
+    "input": {
+      "private_key": "AAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHB0c=",
+      "addresses": [
+        "10.144.0.3/32\nPostUp = id"
+      ],
+      "peer": {
+        "public_key": "V9tLNZ8jrl4Ubk4lEgVnBHIlBjSMFQwUdT0Mkz0E1CE=",
+        "port": 51820,
+        "allowed_ips": [
+          "10.144.0.0/24"
+        ]
+      }
+    },
+    "expect": {
+      "error": "not an address: 10.144.0.3/32\nPostUp = id"
+    }
+  },
+  {
+    "name": "config refuses a short peer key",
+    "op": "wg.config",
+    "input": {
+      "private_key": "AAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHB0c=",
+      "addresses": [
+        "10.144.0.3/32"
+      ],
+      "peer": {
+        "public_key": "AAAA",
+        "port": 51820,
+        "allowed_ips": [
+          "10.144.0.0/24"
+        ]
+      }
+    },
+    "expect": {
+      "error": "peer public key must be 32 bytes"
+    }
+  }
+]
