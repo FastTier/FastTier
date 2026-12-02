@@ -1,0 +1,28 @@
+[package]
+name = "fasttier-platform-gateway"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "FastTier access gateway: a reverse proxy that publishes services of a virtual network and checks platform-issued grants."
+license = "LGPL-3.0"
+
+[dependencies]
+fasttier-platform-domain = { path = "../domain" }
+hyper = { workspace = true, features = ["server", "client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util.workspace = true
+bytes.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "sync", "macros"] }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+arc-swap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "io-util", "macros"] }
+base64.workspace = true
+rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }

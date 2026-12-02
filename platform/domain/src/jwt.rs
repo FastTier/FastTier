@@ -58,7 +58,7 @@ pub fn sign(request: &SignRequest) -> Result<String, String> {
     Ok(format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes())))
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Jwk {
     pub kid: String,
     /// base64url public key.
