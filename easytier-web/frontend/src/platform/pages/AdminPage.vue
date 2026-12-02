@@ -1,0 +1,237 @@
+<script setup lang="ts">
+import { onMounted, ref } from 'vue';
+import Button from 'primevue/button';
+import Checkbox from 'primevue/checkbox';
+import Dialog from 'primevue/dialog';
+import InputNumber from 'primevue/inputnumber';
+import InputText from 'primevue/inputtext';
+import Select from 'primevue/select';
+import Textarea from 'primevue/textarea';
+import ToggleSwitch from 'primevue/toggleswitch';
+import { api, type AddonPayload, type PlanPayload, type Product, type RedeemCode } from '../api';
+import { can } from '../session';
+import { tr, type MessageKey } from '../i18n';
+import { formatTime, money, useConfirmDelete, useNotify } from '../use';
+
+const notify = useNotify();
+const confirmDelete = useConfirmDelete();
+const products = ref<Product[]>([]);
+const codes = ref<RedeemCode[]>([]);
+const enforce = ref(false);
+const registration = ref('open');
+const defaults = ref('{}');
+const productDialog = ref(false);
+const codeDialog = ref(false);
+
+const GB = 1_000_000_000;
+const MBIT = 125_000;
+const QUOTAS = [
+    { key: 'networks', label: 'billing.networks' as MessageKey, scale: 1 },
+    { key: 'nodes', label: 'billing.nodes' as MessageKey, scale: 1 },
+    { key: 'terminals', label: 'billing.terminals' as MessageKey, scale: 1 },
+    { key: 'traffic_bytes', label: 'billing.traffic' as MessageKey, scale: GB },
+    { key: 'bandwidth_bps', label: 'billing.bandwidth' as MessageKey, scale: MBIT },
+] as const;
+const ADDON_KINDS = QUOTAS.map(q => q.key);
+
+type QuotaDraft = { value: number | null; unlimited: boolean };
+const blankQuotas = () => Object.fromEntries(QUOTAS.map(q => [q.key, { value: null, unlimited: false } as QuotaDraft]));
+const blankProduct = () => ({
+    code: '', name: '', description: '', kind: 'plan', price: 0, months: 1, sort: 0, active: true,
+    quotas: blankQuotas() as Record<string, QuotaDraft>, features: '', addonKind: 'networks', addonAmount: 1,
+});
+const product = ref(blankProduct());
+const codeForm = ref({ value: 10, max_uses: 1, days: null as number | null, code: '', note: '' });
+const created = ref('');
+
+async function load() {
+    if (!can.platform()) return;
+    try {
+        const [p, s, c] = await Promise.all([api.adminProducts(), api.settings(), api.redeemCodes()]);
+        products.value = p.products; codes.value = c.codes;
+        enforce.value = s.settings.billing_enforce === '1';
+        registration.value = s.settings.registration ?? 'open';
+        defaults.value = s.settings.billing_default_entitlements ?? '{}';
+    } catch (error) { notify.fail(error); }
+}
+onMounted(load);
+
+async function setSetting(key: string, value: string) {
+    try { await api.saveSetting(key, value); notify.ok(tr('common.saved')); } catch (error) { notify.fail(error); await load(); }
+}
+
+function planPayload(): PlanPayload {
+    const payload: Record<string, unknown> = {};
+    for (const quota of QUOTAS) {
+        const draft = product.value.quotas[quota.key];
+        if (draft.unlimited) payload[quota.key] = 'unlimited';
+        else if (draft.value) payload[quota.key] = Math.round(draft.value * quota.scale);
+    }
+    const features = product.value.features.split(',').map(f => f.trim()).filter(Boolean);
+    if (features.length) payload.features = features;
+    return payload as PlanPayload;
+}
+
+async function saveProduct() {
+    const p = product.value;
+    const scale = QUOTAS.find(q => q.key === p.addonKind)?.scale ?? 1;
+    const payload: PlanPayload | AddonPayload = p.kind === 'plan'
+        ? planPayload()
+        : { kind: p.addonKind as AddonPayload['kind'], amount: Math.max(1, Math.round(p.addonAmount * scale)) };
+    try {
+        await api.createProduct({
+            code: p.code, kind: p.kind, name: p.name, description: p.description,
+            price_cents: Math.round(p.price * 100), months: p.kind === 'addon' && p.months === 0 ? 0 : p.months,
+            sort: p.sort, active: p.active, payload,
+        });
+        productDialog.value = false;
+        product.value = blankProduct();
+        notify.ok(tr('common.created'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+async function toggleProduct(item: Product) {
+    try { await api.updateProduct(item.id, { active: !item.active }); await load(); } catch (error) { notify.fail(error); }
+}
+
+async function saveCode() {
+    const f = codeForm.value;
+    try {
+        const result = await api.createRedeemCode({
+            cents: Math.round(f.value * 100), max_uses: f.max_uses,
+            expires_in: f.days ? f.days * 86400 : undefined, code: f.code.trim() || undefined, note: f.note || undefined,
+        });
+        codeDialog.value = false;
+        created.value = result.code;
+        codeForm.value = { value: 10, max_uses: 1, days: null, code: '', note: '' };
+        notify.ok(tr('platform.code_created', { code: result.code }));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+function removeCode(code: RedeemCode) {
+    confirmDelete(`${money(code.cents)} · ${code.note || code.id.slice(0, 8)}`, async () => {
+        try { await api.deleteRedeemCode(code.id); await load(); } catch (error) { notify.fail(error); }
+    });
+}
+</script>
+
+<template>
+    <div class="ft-page-head">
+        <h1>{{ tr('platform.title') }}</h1>
+        <Button icon="pi pi-refresh" text rounded :aria-label="tr('common.refresh')" @click="load" />
+    </div>
+    <section v-if="!can.platform()" class="ft-card ft-empty">{{ tr('err.forbidden') }}</section>
+    <template v-else>
+        <section class="ft-card">
+            <h2>{{ tr('platform.settings') }}</h2>
+            <div class="ft-form" style="max-width: 560px">
+                <div class="ft-row"><ToggleSwitch v-model="enforce" input-id="enforce" data-testid="enforce" @update:model-value="v => setSetting('billing_enforce', v ? '1' : '0')" /><label for="enforce">{{ tr('platform.enforce') }}</label></div>
+                <div class="ft-field"><label>{{ tr('platform.registration') }}</label>
+                    <Select v-model="registration" :options="['open', 'invite_only', 'closed']" fluid @change="setSetting('registration', registration)">
+                        <template #value="{ value }">{{ tr(`platform.reg_${value}` as MessageKey) }}</template>
+                        <template #option="{ option }">{{ tr(`platform.reg_${option}` as MessageKey) }}</template>
+                    </Select>
+                </div>
+                <div class="ft-field"><label>{{ tr('platform.default_ent') }}</label>
+                    <Textarea v-model="defaults" rows="3" class="ft-mono" data-testid="default-ent" />
+                    <div class="ft-row" style="justify-content: flex-end"><Button :label="tr('common.save')" size="small" @click="setSetting('billing_default_entitlements', defaults)" /></div>
+                </div>
+            </div>
+        </section>
+
+        <section class="ft-card">
+            <div class="ft-row" style="justify-content: space-between; margin-bottom: 12px">
+                <h2 style="margin: 0">{{ tr('platform.products') }}</h2>
+                <Button icon="pi pi-plus" :label="tr('platform.new_product')" size="small" data-testid="new-product" @click="productDialog = true" />
+            </div>
+            <div v-if="!products.length" class="ft-empty">{{ tr('common.empty') }}</div>
+            <div v-else class="ft-table-wrap"><table class="ft-table" data-testid="products">
+                <thead><tr><th>{{ tr('platform.name') }}</th><th>{{ tr('platform.code') }}</th><th>{{ tr('platform.kind') }}</th><th>{{ tr('platform.price') }}</th><th>{{ tr('platform.visible') }}</th></tr></thead>
+                <tbody><tr v-for="item in products" :key="item.id" :data-product="item.code">
+                    <td>{{ item.name }}</td><td class="ft-mono">{{ item.code }}</td>
+                    <td><span class="ft-tag">{{ tr(item.kind === 'plan' ? 'billing.plan' : 'billing.addon') }}</span></td>
+                    <td class="ft-mono">{{ money(item.price_cents) }} <span class="ft-muted">{{ item.months > 0 ? tr('billing.per_month') : tr('billing.one_off') }}</span></td>
+                    <td><ToggleSwitch :model-value="item.active" @update:model-value="toggleProduct(item)" /></td>
+                </tr></tbody>
+            </table></div>
+        </section>
+
+        <section class="ft-card">
+            <div class="ft-row" style="justify-content: space-between; margin-bottom: 12px">
+                <h2 style="margin: 0">{{ tr('platform.codes') }}</h2>
+                <Button icon="pi pi-plus" :label="tr('platform.new_code')" size="small" data-testid="new-code" @click="codeDialog = true" />
+            </div>
+            <p v-if="created" class="ft-mono" data-testid="created-code">{{ created }}</p>
+            <div v-if="!codes.length" class="ft-empty">{{ tr('common.empty') }}</div>
+            <div v-else class="ft-table-wrap"><table class="ft-table">
+                <thead><tr><th>{{ tr('platform.code_value') }}</th><th>{{ tr('platform.used') }}</th><th>{{ tr('billing.expires') }}</th><th>{{ tr('billing.note') }}</th><th /></tr></thead>
+                <tbody><tr v-for="code in codes" :key="code.id">
+                    <td class="ft-mono">{{ money(code.cents) }}</td><td>{{ code.used_count }} / {{ code.max_uses }}</td>
+                    <td class="ft-muted">{{ code.expires_at ? formatTime(code.expires_at) : tr('billing.forever') }}</td>
+                    <td class="ft-muted">{{ code.note }}</td>
+                    <td><Button icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removeCode(code)" /></td>
+                </tr></tbody>
+            </table></div>
+        </section>
+    </template>
+
+    <Dialog v-model:visible="productDialog" modal :header="tr('platform.new_product')" style="width: 520px">
+        <form class="ft-form" @submit.prevent="saveProduct">
+            <div class="ft-row">
+                <div class="ft-field" style="flex: 1"><label>{{ tr('platform.code') }}</label><InputText v-model="product.code" data-testid="product-code" /></div>
+                <div class="ft-field" style="flex: 1"><label>{{ tr('platform.kind') }}</label>
+                    <Select v-model="product.kind" :options="['plan', 'addon']" fluid>
+                        <template #value="{ value }">{{ tr(value === 'plan' ? 'billing.plan' : 'billing.addon') }}</template>
+                        <template #option="{ option }">{{ tr(option === 'plan' ? 'billing.plan' : 'billing.addon') }}</template>
+                    </Select>
+                </div>
+            </div>
+            <div class="ft-field"><label>{{ tr('platform.name') }}</label><InputText v-model="product.name" data-testid="product-name" /></div>
+            <div class="ft-field"><label>{{ tr('platform.description') }}</label><InputText v-model="product.description" /></div>
+            <div class="ft-row">
+                <div class="ft-field" style="flex: 1"><label>{{ tr('platform.price') }}</label><InputNumber v-model="product.price" :min="0" :max-fraction-digits="2" fluid data-testid="product-price" /></div>
+                <div class="ft-field" style="flex: 1"><label>{{ tr('platform.months') }}</label><InputNumber v-model="product.months" :min="0" fluid /></div>
+            </div>
+            <template v-if="product.kind === 'plan'">
+                <small class="ft-muted">{{ tr('platform.quota_hint') }}</small>
+                <div v-for="quota in QUOTAS" :key="quota.key" class="ft-row" style="flex-wrap: nowrap">
+                    <label style="width: 90px; flex: none">{{ tr(quota.label) }}</label>
+                    <InputNumber v-model="product.quotas[quota.key].value" :min="0" :max-fraction-digits="quota.scale === 1 ? 0 : 2" :disabled="product.quotas[quota.key].unlimited" style="flex: 1" :data-testid="`quota-${quota.key}`" />
+                    <Checkbox v-model="product.quotas[quota.key].unlimited" binary :input-id="`u-${quota.key}`" /><label :for="`u-${quota.key}`">{{ tr('billing.unlimited') }}</label>
+                </div>
+                <div class="ft-field"><label>{{ tr('billing.features') }}</label><InputText v-model="product.features" placeholder="acl, sso" /></div>
+            </template>
+            <div v-else class="ft-row">
+                <div class="ft-field" style="flex: 1"><label>{{ tr('platform.addon_kind') }}</label>
+                    <Select v-model="product.addonKind" :options="ADDON_KINDS" fluid>
+                        <template #value="{ value }">{{ tr(QUOTAS.find(q => q.key === value)!.label) }}</template>
+                        <template #option="{ option }">{{ tr(QUOTAS.find(q => q.key === option)!.label) }}</template>
+                    </Select>
+                </div>
+                <div class="ft-field" style="flex: 1"><label>{{ tr('platform.addon_amount') }}</label><InputNumber v-model="product.addonAmount" :min="1" :max-fraction-digits="2" fluid data-testid="addon-amount" /></div>
+            </div>
+            <div class="ft-row" style="justify-content: flex-end">
+                <Button type="button" :label="tr('common.cancel')" severity="secondary" text @click="productDialog = false" />
+                <Button type="submit" :label="tr('common.save')" :disabled="!product.code || !product.name" data-testid="product-save" />
+            </div>
+        </form>
+    </Dialog>
+
+    <Dialog v-model:visible="codeDialog" modal :header="tr('platform.new_code')" style="width: 420px">
+        <form class="ft-form" @submit.prevent="saveCode">
+            <div class="ft-row">
+                <div class="ft-field" style="flex: 1"><label>{{ tr('platform.code_value') }}</label><InputNumber v-model="codeForm.value" :min="0.01" :max-fraction-digits="2" fluid data-testid="code-value" /></div>
+                <div class="ft-field" style="flex: 1"><label>{{ tr('platform.max_uses') }}</label><InputNumber v-model="codeForm.max_uses" :min="1" fluid /></div>
+            </div>
+            <div class="ft-field"><label>{{ tr('platform.expires_days') }}</label><InputNumber v-model="codeForm.days" :min="1" fluid /></div>
+            <div class="ft-field"><label>{{ tr('platform.code') }}</label><InputText v-model="codeForm.code" /></div>
+            <div class="ft-field"><label>{{ tr('billing.note') }}</label><InputText v-model="codeForm.note" maxlength="200" /></div>
+            <div class="ft-row" style="justify-content: flex-end">
+                <Button type="button" :label="tr('common.cancel')" severity="secondary" text @click="codeDialog = false" />
+                <Button type="submit" :label="tr('common.save')" data-testid="code-save" />
+            </div>
+        </form>
+    </Dialog>
+</template>

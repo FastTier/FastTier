@@ -7,6 +7,8 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "platform/**"
+      - "easytier-web/frontend/src/platform/**"
+      - "easytier-web/frontend/tests/platform.test.mjs"
       - ".github/workflows/platform.yml"
   pull_request:
     branches: ["develop", "main"]
@@ -15,6 +17,8 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "platform/**"
+      - "easytier-web/frontend/src/platform/**"
+      - "easytier-web/frontend/tests/platform.test.mjs"
       - ".github/workflows/platform.yml"
 
 concurrency:
@@ -64,3 +68,39 @@ jobs:
 
       - name: Conformance - Rust backend
         run: node platform/conformance/run.mjs rust
+
+  console:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/prepare-pnpm
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          build-filter: ./easytier-web/frontend-lib
+
+      - name: Platform Worker backend
+        working-directory: platform/worker
+        run: |
+          pnpm install --ignore-workspace --frozen-lockfile
+          pnpm build:domain
+          PORT=18787 pnpm serve:node > ../../worker.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -fs http://127.0.0.1:18787/api/platform/v1/health && break
+            sleep 1
+          done
+
+      - name: Console type-check
+        working-directory: easytier-web/frontend
+        run: pnpm exec vue-tsc -b
+
+      - name: Console browser test
+        working-directory: easytier-web/frontend
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          API_BASE_URL=http://127.0.0.1:18787 pnpm exec vite --host 127.0.0.1 --port 15173 --strictPort > ../../vite.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -fs http://127.0.0.1:15173/ > /dev/null && break
+            sleep 1
+          done
+          WEB_TEST_URL=http://127.0.0.1:15173 node --test tests/platform.test.mjs

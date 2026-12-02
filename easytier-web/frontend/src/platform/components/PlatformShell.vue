@@ -37,9 +37,11 @@ const nav: NavEntry[] = [
     { name: 'p-nodes', icon: 'pi pi-server', label: 'nav.nodes', show: () => true },
     { name: 'p-terminals', icon: 'pi pi-mobile', label: 'nav.terminals', show: () => true },
     { name: 'p-usage', icon: 'pi pi-chart-line', label: 'nav.usage', show: () => can.network() },
+    { name: 'p-billing', icon: 'pi pi-wallet', label: 'nav.billing', show: () => can.billing() },
     { name: 'p-members', icon: 'pi pi-users', label: 'nav.members', show: () => true },
     { name: 'p-audit', icon: 'pi pi-history', label: 'nav.audit', show: () => can.audit() },
     { name: 'p-org', icon: 'pi pi-cog', label: 'nav.organization', show: () => can.manage() },
+    { name: 'p-admin', icon: 'pi pi-shield', label: 'nav.platform', show: () => can.platform() },
 ];
 
 const visibleNav = computed(() => nav.filter(item => item.show()));

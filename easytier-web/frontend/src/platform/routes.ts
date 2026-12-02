@@ -8,6 +8,8 @@ import NodesPage from './pages/NodesPage.vue';
 import TerminalsPage from './pages/TerminalsPage.vue';
 import MembersPage from './pages/MembersPage.vue';
 import UsagePage from './pages/UsagePage.vue';
+import BillingPage from './pages/BillingPage.vue';
+import AdminPage from './pages/AdminPage.vue';
 import AuditPage from './pages/AuditPage.vue';
 import OrgSettingsPage from './pages/OrgSettingsPage.vue';
 import OrgsPage from './pages/OrgsPage.vue';
@@ -28,6 +30,8 @@ export const platformRoutes: RouteRecordRaw[] = [
             { path: 'terminals', name: 'p-terminals', component: TerminalsPage },
             { path: 'members', name: 'p-members', component: MembersPage },
             { path: 'usage', name: 'p-usage', component: UsagePage },
+            { path: 'billing', name: 'p-billing', component: BillingPage },
+            { path: 'admin', name: 'p-admin', component: AdminPage },
             { path: 'audit', name: 'p-audit', component: AuditPage },
             { path: 'organization', name: 'p-org', component: OrgSettingsPage },
             { path: 'organizations', name: 'p-orgs', component: OrgsPage },

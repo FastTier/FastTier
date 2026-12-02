@@ -101,6 +101,44 @@ test('creates an organisation-wide traffic limit', async () => {
     await shot('usage');
 });
 
+test('the super admin sells a plan and an organisation buys it with a redeem code', async () => {
+    await page.locator('[data-nav=p-admin]').click();
+    await page.locator('[data-testid=new-product]').click();
+    let dialog = page.getByRole('dialog');
+    await dialog.locator('[data-testid=product-code]').fill('team');
+    await dialog.locator('[data-testid=product-name]').fill('Team plan');
+    await dialog.locator('[data-testid=product-price]').locator('input').fill('5');
+    await dialog.locator('[data-testid=quota-networks]').locator('input').fill('3');
+    await dialog.locator('[data-testid=product-save]').click();
+    await page.locator('[data-product=team]').getByText('Team plan').waitFor();
+
+    await page.locator('[data-testid=new-code]').click();
+    dialog = page.getByRole('dialog');
+    await dialog.locator('[data-testid=code-value]').locator('input').fill('20');
+    await dialog.locator('[data-testid=code-save]').click();
+    const code = (await page.locator('[data-testid=created-code]').innerText()).trim();
+    assert.match(code, /^FTR-/);
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    if (screenshotDir) await page.waitForTimeout(3000);
+    await shot('admin');
+
+    await page.locator('[data-nav=p-billing]').click();
+    await page.locator('[data-testid=enforce-off]').waitFor();
+    await page.locator('[data-testid=redeem-input]').fill(code);
+    await page.locator('[data-testid=redeem-submit]').click();
+    await page.locator('[data-testid=balance]').getByText('20.00').waitFor();
+
+    await page.locator('[data-product=team]').locator('[data-testid=buy]').click();
+    await page.getByRole('dialog').locator('[data-testid=buy-total]').getByText('5.00').waitFor();
+    await page.getByRole('dialog').locator('[data-testid=buy-confirm]').click();
+    await page.locator('[data-testid=balance]').getByText('15.00').waitFor();
+    await page.locator('[data-quota=networks]').getByText('1 / 3').waitFor();
+    await page.locator('[data-testid=ledger]').getByText('-5.00').waitFor();
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    if (screenshotDir) await page.waitForTimeout(3000);
+    await shot('billing');
+});
+
 test('collapsing the sidebar keeps two-character labels', async () => {
     await page.goto(`${base}/#/p`);
     await page.locator('[data-nav=collapse]').click();

@@ -27,6 +27,19 @@ export function formatTime(seconds: number | null | undefined): string {
     return new Date(seconds * 1000).toLocaleString(locale.value === 'zh' ? 'zh-CN' : 'en-GB', { hour12: false });
 }
 
+/** Integer cents rendered as a decimal amount. */
+export const money = (cents: number): string => `${cents < 0 ? '-' : ''}${(Math.abs(cents) / 100).toFixed(2)}`;
+
+export function formatBytes(n: number): string {
+    if (n >= 1_000_000_000_000) return `${(n / 1_000_000_000_000).toFixed(2)} TB`;
+    if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)} GB`;
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)} MB`;
+    if (n >= 1000) return `${(n / 1000).toFixed(1)} kB`;
+    return `${n} B`;
+}
+
+export const formatRate = (bps: number): string => `${(bps / 125_000).toFixed(bps % 125_000 === 0 ? 0 : 2)} Mbit/s`;
+
 export async function copyText(text: string): Promise<boolean> {
     try {
         await navigator.clipboard.writeText(text);

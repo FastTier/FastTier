@@ -66,6 +66,16 @@ export type ResetCycle = { kind: 'never' } | { kind: 'daily' } | { kind: 'weekly
 export type OnExceed = { kind: 'block' } | { kind: 'throttle'; rate_bps: number };
 export interface LimitPolicy { id: string; scope_kind: string; scope_id: string; traffic_bytes: number | null; bandwidth_up_bps: number | null; bandwidth_down_bps: number | null; cycle: ResetCycle; on_exceed: OnExceed; used_bytes: number; period: { start: number | null; end: number | null } }
 export interface UsageTotal { scope_kind: string; scope_id: string; up_bytes: number; down_bytes: number; updated_at: number }
+export type Quota = number | 'unlimited';
+export interface Entitlements { networks: Quota; nodes: Quota; terminals: Quota; traffic_bytes: Quota; bandwidth_bps: Quota; features: string[] }
+export type PlanPayload = Partial<Omit<Entitlements, 'features'>> & { features?: string[] };
+export type AddonPayload = { kind: 'networks' | 'nodes' | 'terminals' | 'traffic_bytes' | 'bandwidth_bps'; amount: number };
+export interface Product { id: string; code: string; kind: 'plan' | 'addon'; name: string; description: string; price_cents: number; months: number; payload: PlanPayload | AddonPayload; active: boolean; sort: number }
+export interface Subscription { id: string; product_id: string; product_name: string; kind: string; qty: number; starts_at: number; expires_at: number | null; active: boolean }
+export interface BillingSummary { balance_cents: number; enforce: boolean; entitlements: Entitlements; usage: { networks: number; nodes: number; terminals: number }; subscriptions: Subscription[] }
+export interface LedgerEntry { id: string; delta_cents: number; balance_after: number; kind: string; ref: string; note: string; created_at: number }
+export interface Order { id: string; product_id: string; product_name: string; qty: number; periods: number; subtotal_cents: number; discount_cents: number; total_cents: number; status: string; created_at: number }
+export interface RedeemCode { id: string; cents: number; max_uses: number; used_count: number; expires_at: number | null; note: string; created_at: number }
 export interface Acl { default_action: 'allow' | 'deny'; rules: unknown[] }
 export interface DiscoveredOrg { id: string; slug: string; name: string; self_enroll: boolean; allow_pending: boolean }
 
@@ -127,6 +137,26 @@ export const api = {
     saveLimit: (org: string, b: { scope_kind: string; scope_id?: string; traffic_bytes?: number | null; bandwidth_up_bps?: number | null; bandwidth_down_bps?: number | null; cycle: ResetCycle; on_exceed: OnExceed }) => put<LimitPolicy>(`${o(org)}/limits`, b),
     deleteLimit: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/limits/${id}`),
     usage: (org: string) => get<{ totals: UsageTotal[] }>(`${o(org)}/usage`),
+
+    billing: (org: string) => get<BillingSummary>(`${o(org)}/billing`),
+    ledger: (org: string) => get<{ entries: LedgerEntry[] }>(`${o(org)}/billing/ledger`),
+    orders: (org: string) => get<{ orders: Order[] }>(`${o(org)}/billing/orders`),
+    purchase: (org: string, b: { product_id: string; qty?: number; periods?: number }) =>
+        post<{ order_id: string; total_cents: number; balance_cents: number }>(`${o(org)}/billing/purchase`, b),
+    redeem: (org: string, code: string) => post<{ credited_cents: number; balance_cents: number }>(`${o(org)}/billing/redeem`, { code }),
+    products: () => get<{ products: Product[] }>('/billing/products'),
+
+    adminProducts: () => get<{ products: Product[] }>('/admin/products'),
+    createProduct: (b: { code: string; kind: string; name: string; description?: string; price_cents: number; months: number; payload: unknown; active?: boolean; sort?: number }) =>
+        post<Product>('/admin/products', b),
+    updateProduct: (id: string, b: Partial<Pick<Product, 'name' | 'description' | 'price_cents' | 'active' | 'sort'>>) => patch<Product>(`/admin/products/${id}`, b),
+    settings: () => get<{ settings: Record<string, string> }>('/admin/settings'),
+    saveSetting: (key: string, value: string) => put<{ key: string; value: string }>('/admin/settings', { key, value }),
+    adjustWallet: (org: string, cents: number, note?: string) => post<{ balance_cents: number }>(`/admin/orgs/${org}/wallet`, { cents, note }),
+    redeemCodes: () => get<{ codes: RedeemCode[] }>('/admin/redeem-codes'),
+    createRedeemCode: (b: { cents: number; max_uses?: number; expires_in?: number; code?: string; note?: string }) =>
+        post<{ id: string; code: string; cents: number; max_uses: number }>('/admin/redeem-codes', b),
+    deleteRedeemCode: (id: string) => del<{ ok: boolean }>(`/admin/redeem-codes/${id}`),
 
     audit: (org: string, limit = 100) => get<{ logs: AuditLog[] }>(`${o(org)}/audit?limit=${limit}`),
 };

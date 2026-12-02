@@ -21,6 +21,8 @@ export const can = {
     manage: () => !!session.user && (session.user.is_super_admin || MANAGE.includes(currentOrg.value?.role ?? '')),
     network: () => !!session.user && (session.user.is_super_admin || NETWORK.includes(currentOrg.value?.role ?? '')),
     audit: () => can.manage() || currentOrg.value?.role === 'auditor',
+    billing: () => can.manage() || currentOrg.value?.role === 'billing_admin',
+    platform: () => !!session.user?.is_super_admin,
 };
 
 export function selectOrg(id: string) {
