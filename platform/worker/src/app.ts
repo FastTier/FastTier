@@ -1,4 +1,5 @@
 import { Hono, type Context } from "hono";
+import { streamSSE } from "hono/streaming";
 import { hashPassword, randomToken, sha256Hex, verifyPassword } from "./crypto";
 import { exec, many, one, type D1Like } from "./db";
 import type { Domain } from "./domain";
@@ -17,6 +18,9 @@ const NETWORK: Role[] = [...MANAGE, "network_admin"];
 const AUDIT: Role[] = [...MANAGE, "auditor"];
 const ONLINE_WINDOW = 90;
 const SESSION_TTL = 30 * 86400;
+/** Longest a long-poll or event stream stays open; clients simply reconnect. */
+const MAX_WAIT = 25;
+const WATCH_INTERVAL_MS = 400;
 
 class HttpError extends Error {
   constructor(public status: number, public code: string, message?: string) {
@@ -1025,6 +1029,34 @@ export function createApp(deps: Deps) {
     return picked;
   }
 
+  async function orgRevision(orgId: string): Promise<number> {
+    return (await one<{ revision: number }>(db, "SELECT revision FROM organizations WHERE id = ?", orgId))?.revision ?? 0;
+  }
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  // Server-sent events: a cheap "something changed" signal. The client fetches
+  // /control/v2/map when it sees a newer revision. The stream ends after
+  // MAX_WAIT seconds so that proxies and Workers never hold it forever.
+  api.get("/control/v2/events", async (c) => {
+    const { kind, device } = await deviceAuth(c);
+    if (device.status === "disabled") throw forbidden("device_disabled");
+    await exec(db, `UPDATE ${kind === "node" ? "nodes" : "terminals"} SET last_seen = ? WHERE id = ?`, now(), device.id);
+    return streamSSE(c, async (stream) => {
+      let last = await orgRevision(device.org_id);
+      await stream.writeSSE({ event: "hello", data: JSON.stringify({ revision: last }) });
+      const deadline = Date.now() + MAX_WAIT * 1000;
+      while (Date.now() < deadline && !stream.aborted) {
+        await stream.sleep(WATCH_INTERVAL_MS);
+        const revision = await orgRevision(device.org_id);
+        if (revision !== last) {
+          last = revision;
+          await stream.writeSSE({ event: "revision", data: JSON.stringify({ revision }) });
+        }
+      }
+      await stream.writeSSE({ event: "bye", data: JSON.stringify({ revision: last }) });
+    });
+  });
+
   api.get("/control/v2/map", async (c) => {
     const { kind, device } = await deviceAuth(c);
     const table = kind === "node" ? "nodes" : "terminals";
@@ -1032,10 +1064,17 @@ export function createApp(deps: Deps) {
     if (device.status === "pending") return c.json({ status: "pending" });
     if (device.status === "disabled") throw forbidden("device_disabled");
 
+    const since = Number(c.req.query("since") ?? 0);
+    const wait = Math.min(MAX_WAIT, Math.max(0, Math.floor(Number(c.req.query("wait") ?? 0)) || 0));
+    if (since && wait && since === (await orgRevision(device.org_id))) {
+      // Long-poll: hold the request until the revision moves or the window closes.
+      const deadline = Date.now() + wait * 1000;
+      while (Date.now() < deadline && since === (await orgRevision(device.org_id))) await sleep(WATCH_INTERVAL_MS);
+    }
+
     let nodeId: string | null = null;
     if (kind === "terminal") nodeId = await scheduleTerminal(device);
     const org = (await one<any>(db, "SELECT revision FROM organizations WHERE id = ?", device.org_id))!;
-    const since = Number(c.req.query("since") ?? 0);
     if (since && since === org.revision) return c.json({ changed: false, revision: org.revision });
 
     const joined = await many<any>(

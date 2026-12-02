@@ -101,6 +101,7 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/terminals/{id}", patch(d::patch_terminal).delete(d::delete_terminal))
         .route("/orgs/{org}/audit", get(a::audit_log))
         .route("/control/v2/enroll", post(c::enroll))
+        .route("/control/v2/events", get(c::events))
         .route("/control/v2/map", get(c::map))
         .route("/control/v2/report", post(c::report));
     Router::new().nest("/api/platform/v1", api).with_state(app)

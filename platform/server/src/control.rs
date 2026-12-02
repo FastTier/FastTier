@@ -4,11 +4,65 @@ use axum::{
     body::Bytes,
     extract::{Query, State},
     http::HeaderMap,
+    response::sse::{Event, Sse},
 };
+use futures::Stream;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    time::{Duration, Instant},
+};
+use tokio::time::sleep;
 
 use crate::{App, access::*, auth_orgs::authenticate, p, util::*};
+
+/// Longest a long-poll or event stream stays open; clients simply reconnect.
+const MAX_WAIT: i64 = 25;
+const WATCH_INTERVAL: Duration = Duration::from_millis(400);
+
+async fn org_revision(app: &App, org_id: &str) -> Res<i64> {
+    Ok(first(&app.pool, "SELECT revision FROM organizations WHERE id = ?", p![org_id]).await?.map(|o| i(&o, "revision")).unwrap_or(0))
+}
+
+/// Server-sent events: a cheap "something changed" signal. The client fetches
+/// `/control/v2/map` when it sees a newer revision.
+pub async fn events(State(app): State<App>, headers: HeaderMap) -> Res<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    let device = device_auth(&app, &headers).await?;
+    if s(&device.row, "status") == "disabled" {
+        return Err(forbidden("device_disabled"));
+    }
+    let table = if device.kind == "node" { "nodes" } else { "terminals" };
+    run(&app.pool, &format!("UPDATE {table} SET last_seen = ? WHERE id = ?"), p![now(), s(&device.row, "id")]).await?;
+    let org_id = s(&device.row, "org_id").to_string();
+    let last = org_revision(&app, &org_id).await?;
+    let deadline = Instant::now() + Duration::from_secs(MAX_WAIT as u64);
+
+    enum Phase {
+        Hello,
+        Watch,
+        Done,
+    }
+    let stream = futures::stream::unfold((app, org_id, last, Phase::Hello), move |(app, org_id, mut last, phase)| async move {
+        let event = |name: &str, revision: i64| Ok::<_, Infallible>(Event::default().event(name).data(json!({ "revision": revision }).to_string()));
+        match phase {
+            Phase::Hello => Some((event("hello", last), (app, org_id, last, Phase::Watch))),
+            Phase::Done => None,
+            Phase::Watch => loop {
+                if Instant::now() >= deadline {
+                    return Some((event("bye", last), (app, org_id, last, Phase::Done)));
+                }
+                sleep(WATCH_INTERVAL).await;
+                let revision = org_revision(&app, &org_id).await.unwrap_or(last);
+                if revision != last {
+                    last = revision;
+                    return Some((event("revision", revision), (app, org_id, last, Phase::Watch)));
+                }
+            },
+        }
+    });
+    Ok(Sse::new(stream))
+}
 
 pub async fn join_device(app: &App, kind: &str, device_id: &str, network: &Value, preferred: Option<String>) -> Res<String> {
     let (table, column) = if kind == "node" { ("node_networks", "node_id") } else { ("terminal_networks", "terminal_id") };
@@ -234,10 +288,18 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
         "disabled" => return Err(forbidden("device_disabled")),
         _ => {}
     }
-    let node_id = if device.kind == "terminal" { schedule_terminal(&app, d).await? } else { None };
-    let org = first(&app.pool, "SELECT revision FROM organizations WHERE id = ?", p![s(d, "org_id")]).await?.unwrap();
-    let revision = i(&org, "revision");
+    let org_id = s(d, "org_id").to_string();
     let since: i64 = q.get("since").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let wait = q.get("wait").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0).clamp(0, MAX_WAIT);
+    if since != 0 && wait > 0 && since == org_revision(&app, &org_id).await? {
+        // Long-poll: hold the request until the revision moves or the window closes.
+        let deadline = Instant::now() + Duration::from_secs(wait as u64);
+        while Instant::now() < deadline && since == org_revision(&app, &org_id).await? {
+            sleep(WATCH_INTERVAL).await;
+        }
+    }
+    let node_id = if device.kind == "terminal" { schedule_terminal(&app, d).await? } else { None };
+    let revision = org_revision(&app, &org_id).await?;
     if since != 0 && since == revision {
         return ok(json!({ "changed": false, "revision": revision }));
     }

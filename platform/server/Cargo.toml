@@ -17,7 +17,8 @@ path = "src/main.rs"
 [dependencies]
 fasttier-platform-domain = { path = "../domain" }
 axum.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+futures.workspace = true
 sqlx = { workspace = true, features = ["sqlite", "runtime-tokio"] }
 serde.workspace = true
 serde_json.workspace = true

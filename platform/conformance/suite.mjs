@@ -219,6 +219,58 @@ describe("nodes: join keys, map, routes", () => {
     state.revision = next.revision;
   });
 
+  it("long-poll returns immediately on change and unchanged after the wait window", async () => {
+    const t0 = Date.now();
+    const idle = await ok("GET", `/control/v2/map?since=${state.revision}&wait=1`, { token: state.nodeA.device_token });
+    assert.deepEqual(idle, { changed: false, revision: state.revision });
+    assert.ok(Date.now() - t0 >= 900, "held for the wait window");
+
+    const pending = call("GET", `/control/v2/map?since=${state.revision}&wait=15`, { token: state.nodeA.device_token });
+    await new Promise((r) => setTimeout(r, 600));
+    const started = Date.now();
+    await ok("POST", `/orgs/${state.org}/networks/${state.net}/dns`, { token: state.bob, body: { name: "wiki", type: "A", value: "10.144.0.2" } }, 201);
+    const woken = await pending;
+    assert.equal(woken.status, 200);
+    assert.equal(woken.data.changed, true);
+    assert.ok(Date.now() - started < 5000, "woke up promptly");
+    assert.ok(woken.data.networks[0].dns.some((d) => d.name === "wiki"));
+    state.revision = woken.data.revision;
+  });
+
+  it("streams revision changes over server-sent events", async () => {
+    const controller = new AbortController();
+    const response = await fetch(`${P}/control/v2/events`, {
+      headers: { authorization: `Bearer ${state.nodeA.device_token}` },
+      signal: controller.signal,
+    });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const next = async (name) => {
+      for (;;) {
+        const match = buffer.match(/event: ?(\w+)\r?\ndata: ?(.*)\r?\n\r?\n/);
+        if (match) {
+          buffer = buffer.slice(match.index + match[0].length);
+          if (match[1] === name) return JSON.parse(match[2]);
+          continue;
+        }
+        const chunk = await reader.read();
+        assert.ok(!chunk.done, `stream ended before "${name}"`);
+        buffer += decoder.decode(chunk.value, { stream: true });
+      }
+    };
+    const hello = await next("hello");
+    assert.equal(hello.revision, state.revision);
+    await ok("POST", `/orgs/${state.org}/networks/${state.net}/dns`, { token: state.bob, body: { name: "sse", type: "A", value: "10.144.0.2" } }, 201);
+    const changed = await Promise.race([next("revision"), new Promise((_, reject) => setTimeout(() => reject(new Error("no revision event")), 8000))]);
+    assert.ok(changed.revision > state.revision);
+    state.revision = changed.revision;
+    controller.abort();
+    await fails("GET", "/control/v2/events", {}, 401);
+  });
+
   it("rejects unknown device tokens", async () => {
     await fails("GET", "/control/v2/map", { token: "ftd_bogus" }, 401);
     await fails("GET", "/control/v2/map", {}, 401);
