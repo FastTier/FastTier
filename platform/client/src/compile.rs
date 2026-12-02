@@ -1,0 +1,253 @@
+//! Compiles one network of a control-v2 map into an EasyTier instance config.
+//!
+//! The output is plain TOML in the format `easytier-core` already reads, so the
+//! core needs no changes. Platform features the core's config has no place for
+//! (DNS zones, ACL rules) are not part of the output.
+
+use crate::types::NetworkMap;
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use std::net::Ipv4Addr;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compiled {
+    pub network_id: String,
+    pub instance_id: Uuid,
+    pub name: String,
+    pub listen_port: u16,
+    pub toml: String,
+}
+
+#[derive(Serialize)]
+struct Doc {
+    instance_name: String,
+    instance_id: String,
+    ipv4: String,
+    listeners: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exit_nodes: Vec<String>,
+    network_identity: Identity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flags: Option<Flags>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    peer: Vec<PeerUri>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    proxy_network: Vec<Proxy>,
+}
+
+#[derive(Serialize)]
+struct Identity {
+    network_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network_secret: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Flags {
+    enable_exit_node: bool,
+}
+
+#[derive(Serialize)]
+struct PeerUri {
+    uri: String,
+}
+
+#[derive(Serialize)]
+struct Proxy {
+    cidr: String,
+}
+
+/// Stable instance id for a device in a network, so restarts keep the identity.
+pub fn instance_id(device_id: &str, network_id: &str) -> Uuid {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("fasttier:{device_id}:{network_id}").as_bytes())
+}
+
+/// The suffix a node appends to an endpoint it reports, naming the network the
+/// listener belongs to. Every network gets its own listener, but the platform
+/// stores endpoints per node.
+pub fn tag_endpoint(uri: &str, network_id: &str) -> String {
+    format!("{uri}#net={network_id}")
+}
+
+/// Returns the connectable URI if `endpoint` is meant for `network_id`.
+fn endpoint_for(endpoint: &str, network_id: &str) -> Option<String> {
+    let (uri, tag) = match endpoint.split_once("#net=") {
+        Some((uri, tag)) => (uri, Some(tag)),
+        None => (endpoint, None),
+    };
+    if tag.is_some_and(|tag| tag != network_id) {
+        return None;
+    }
+    let uri = if uri.contains("://") {
+        uri.to_string()
+    } else {
+        let (host, port) = uri.rsplit_once(':')?;
+        if host.is_empty() || port.parse::<u16>().is_err() {
+            return None;
+        }
+        format!("tcp://{uri}")
+    };
+    let (scheme, rest) = uri.split_once("://")?;
+    let valid = !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || c == '+') && !rest.is_empty() && !rest.starts_with('/') && !uri.contains(char::is_whitespace);
+    valid.then_some(uri)
+}
+
+fn prefix_length(cidr: &str) -> Result<u8> {
+    let (addr, len) = cidr.split_once('/').with_context(|| format!("not a CIDR: {cidr}"))?;
+    addr.parse::<Ipv4Addr>().with_context(|| format!("bad address in CIDR: {cidr}"))?;
+    let len: u8 = len.parse().with_context(|| format!("bad prefix length in CIDR: {cidr}"))?;
+    if len > 32 {
+        bail!("bad prefix length in CIDR: {cidr}");
+    }
+    Ok(len)
+}
+
+pub fn compile(device_id: &str, net: &NetworkMap, listen_port: u16) -> Result<Compiled> {
+    let ip: Ipv4Addr = net.ip.parse().with_context(|| format!("network {} has a bad device address {:?}", net.name, net.ip))?;
+    let prefix = prefix_length(&net.cidr)?;
+    if net.network_name.is_empty() {
+        bail!("network {} carries no network name", net.name);
+    }
+
+    let mut proxy_network = Vec::new();
+    let mut exit_nodes = Vec::new();
+    let mut is_exit = false;
+    for route in &net.routes {
+        let Some(via) = route.via_node_id.as_deref() else { continue };
+        match route.kind.as_str() {
+            "subnet" if via == device_id => {
+                prefix_length(&route.cidr)?;
+                proxy_network.push(Proxy { cidr: route.cidr.clone() });
+            }
+            "exit" if via == device_id => is_exit = true,
+            "exit" => {
+                let chosen = std::iter::once(via).chain(route.backup_node_id.as_deref());
+                for id in chosen {
+                    if let Some(peer) = net.peers.iter().find(|p| p.id == id)
+                        && peer.ip.parse::<Ipv4Addr>().is_ok()
+                        && !exit_nodes.contains(&peer.ip)
+                    {
+                        exit_nodes.push(peer.ip.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut peer = Vec::new();
+    for p in &net.peers {
+        for endpoint in &p.endpoints {
+            match endpoint_for(endpoint, &net.id) {
+                Some(uri) => {
+                    if !peer.iter().any(|existing: &PeerUri| existing.uri == uri) {
+                        peer.push(PeerUri { uri });
+                    }
+                }
+                None => tracing::debug!(peer = %p.name, %endpoint, "endpoint not usable for this network"),
+            }
+        }
+    }
+
+    let doc = Doc {
+        instance_name: net.name.clone(),
+        instance_id: instance_id(device_id, &net.id).to_string(),
+        ipv4: format!("{ip}/{prefix}"),
+        listeners: vec![format!("tcp://0.0.0.0:{listen_port}"), format!("udp://0.0.0.0:{listen_port}")],
+        exit_nodes,
+        network_identity: Identity { network_name: net.network_name.clone(), network_secret: Some(net.network_secret.clone()).filter(|s| !s.is_empty()) },
+        flags: is_exit.then_some(Flags { enable_exit_node: true }),
+        peer,
+        proxy_network,
+    };
+    Ok(Compiled {
+        network_id: net.id.clone(),
+        instance_id: instance_id(device_id, &net.id),
+        name: net.name.clone(),
+        listen_port,
+        toml: toml::to_string(&doc).context("serialising instance config")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Peer, Route};
+    use serde_json::Value;
+
+    fn net() -> NetworkMap {
+        NetworkMap {
+            id: "net-1".into(),
+            name: "Office".into(),
+            cidr: "10.126.0.0/24".into(),
+            ip: "10.126.0.5".into(),
+            routes: vec![],
+            network_name: "ft-abc".into(),
+            network_secret: "s3cret".into(),
+            peers: vec![Peer { id: "p1".into(), name: "hq".into(), ip: "10.126.0.2".into(), endpoints: vec!["tcp://1.2.3.4:11010#net=net-1".into(), "tcp://1.2.3.4:11011#net=other".into(), "5.6.7.8:11010".into(), "garbage".into()] }],
+            acl: Value::Null,
+            dns: Value::Null,
+        }
+    }
+
+    fn parsed(c: &Compiled) -> toml::Table {
+        c.toml.parse().expect("output is valid TOML")
+    }
+
+    #[test]
+    fn identity_address_and_listeners() {
+        let c = compile("dev", &net(), 11020).unwrap();
+        let t = parsed(&c);
+        assert_eq!(t["ipv4"].as_str(), Some("10.126.0.5/24"));
+        assert_eq!(t["network_identity"]["network_name"].as_str(), Some("ft-abc"));
+        assert_eq!(t["network_identity"]["network_secret"].as_str(), Some("s3cret"));
+        assert_eq!(t["listeners"].as_array().unwrap().len(), 2);
+        assert!(t["listeners"][0].as_str().unwrap().ends_with(":11020"));
+        assert_eq!(c.instance_id, instance_id("dev", "net-1"));
+        assert_ne!(instance_id("dev", "net-1"), instance_id("dev", "net-2"));
+    }
+
+    #[test]
+    fn peers_are_filtered_by_network_tag() {
+        let t = parsed(&compile("dev", &net(), 11020).unwrap());
+        let uris: Vec<&str> = t["peer"].as_array().unwrap().iter().map(|p| p["uri"].as_str().unwrap()).collect();
+        assert_eq!(uris, ["tcp://1.2.3.4:11010", "tcp://5.6.7.8:11010"]);
+    }
+
+    #[test]
+    fn routes_become_proxy_and_exit_settings() {
+        let mut n = net();
+        n.routes = vec![
+            Route { cidr: "192.168.1.0/24".into(), kind: "subnet".into(), via_node_id: Some("dev".into()), backup_node_id: None },
+            Route { cidr: "192.168.9.0/24".into(), kind: "subnet".into(), via_node_id: Some("p1".into()), backup_node_id: None },
+            Route { cidr: "0.0.0.0/0".into(), kind: "exit".into(), via_node_id: Some("p1".into()), backup_node_id: None },
+        ];
+        let t = parsed(&compile("dev", &n, 11020).unwrap());
+        let proxies = t["proxy_network"].as_array().unwrap();
+        assert_eq!(proxies.len(), 1);
+        assert_eq!(proxies[0]["cidr"].as_str(), Some("192.168.1.0/24"));
+        assert_eq!(t["exit_nodes"][0].as_str(), Some("10.126.0.2"));
+        assert!(t.get("flags").is_none());
+
+        n.routes = vec![Route { cidr: "0.0.0.0/0".into(), kind: "exit".into(), via_node_id: Some("dev".into()), backup_node_id: None }];
+        let t = parsed(&compile("dev", &n, 11020).unwrap());
+        assert_eq!(t["flags"]["enable_exit_node"].as_bool(), Some(true));
+        assert!(t.get("exit_nodes").is_none());
+    }
+
+    #[test]
+    fn rejects_bad_input_and_escapes_values() {
+        let mut n = net();
+        n.ip = "not-an-ip".into();
+        assert!(compile("dev", &n, 1).is_err());
+        let mut n = net();
+        n.cidr = "10.0.0.0/40".into();
+        assert!(compile("dev", &n, 1).is_err());
+        let mut n = net();
+        n.network_secret = "a\"b\nc = 1".into();
+        let t = parsed(&compile("dev", &n, 1).unwrap());
+        assert_eq!(t["network_identity"]["network_secret"].as_str(), Some("a\"b\nc = 1"));
+        assert!(t.get("c").is_none(), "injected text must not create new keys");
+    }
+}

@@ -1,0 +1,156 @@
+//! Wire types of control protocol v2 (`/api/platform/v1/control/v2/*`).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum EnrollMethod {
+    JoinKey { join_key: String },
+    UserLogin { identifier: String, password: String, org_id: String },
+    Pending { org_id: String },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EnrollRequest {
+    pub kind: &'static str,
+    pub name: String,
+    #[serde(flatten)]
+    pub method: EnrollMethod,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub hardware_id: String,
+    pub os: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EnrollResponse {
+    pub device_id: String,
+    pub org_id: String,
+    pub status: String,
+    pub device_token: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeviceInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub org_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Route {
+    pub cidr: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub via_node_id: Option<String>,
+    #[serde(default)]
+    pub backup_node_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Peer {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NetworkMap {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub cidr: String,
+    pub ip: String,
+    #[serde(default)]
+    pub routes: Vec<Route>,
+    #[serde(default)]
+    pub network_name: String,
+    #[serde(default)]
+    pub network_secret: String,
+    #[serde(default)]
+    pub peers: Vec<Peer>,
+    #[serde(default)]
+    pub acl: Value,
+    #[serde(default)]
+    pub dns: Value,
+}
+
+/// The `limit` verdict the server computes for the device.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Verdict {
+    Allow {
+        #[serde(default)]
+        up_bps: Option<u64>,
+        #[serde(default)]
+        down_bps: Option<u64>,
+    },
+    Throttle {
+        #[serde(default)]
+        up_bps: Option<u64>,
+        #[serde(default)]
+        down_bps: Option<u64>,
+        #[serde(default)]
+        reasons: Vec<String>,
+    },
+    Block {
+        #[serde(default)]
+        reasons: Vec<String>,
+    },
+}
+
+impl Verdict {
+    pub fn is_blocked(&self) -> bool {
+        matches!(self, Verdict::Block { .. })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct MapResponse {
+    /// `"pending"` while an administrator has not approved the device.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// `Some(false)` when the supplied `since` is still current.
+    #[serde(default)]
+    pub changed: Option<bool>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub device: DeviceInfo,
+    #[serde(default)]
+    pub networks: Vec<NetworkMap>,
+    #[serde(default)]
+    pub limit: Option<Verdict>,
+}
+
+impl MapResponse {
+    pub fn is_pending(&self) -> bool {
+        self.status.as_deref() == Some("pending")
+    }
+    pub fn is_unchanged(&self) -> bool {
+        self.changed == Some(false)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Report {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_addrs: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
+}

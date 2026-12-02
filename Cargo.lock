@@ -3317,6 +3317,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "fasttier-platform-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "easytier-core",
+ "fasttier-platform-server",
+ "futures",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "toml 1.1.6+spec-1.1.0",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "fasttier-platform-domain"
 version = "0.1.0"
 dependencies = [

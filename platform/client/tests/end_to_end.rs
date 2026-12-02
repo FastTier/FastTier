@@ -1,0 +1,158 @@
+//! Runs the client against the real Rust platform server.
+
+use anyhow::Result;
+use fasttier_platform_client::{
+    Applier, ControlClient, Options, Plan, Runner, Transport,
+    compile::tag_endpoint,
+    enroll::enroll_node,
+    types::{EnrollMethod, EnrollRequest, Report},
+};
+use fasttier_platform_server::{App, open, router};
+use serde_json::{Value, json};
+use std::{sync::{Arc, Mutex}, time::Duration};
+
+#[derive(Clone, Default)]
+struct Recorder(Arc<Mutex<Vec<Plan>>>);
+
+impl Applier for Recorder {
+    async fn apply(&mut self, plan: &Plan) -> Result<()> {
+        self.0.lock().unwrap().push(plan.clone());
+        Ok(())
+    }
+}
+
+struct Fixture {
+    url: String,
+    join_key: String,
+    network: String,
+}
+
+async fn post(http: &reqwest::Client, url: &str, token: Option<&str>, body: Value) -> Value {
+    let mut request = http.post(url).json(&body);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    let data: Value = response.json().await.unwrap();
+    assert!(status.is_success(), "{url} -> {status} {data}");
+    data
+}
+
+async fn fixture() -> Fixture {
+    let pool = open(":memory:").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = router(App { pool, backend: "rust" });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let http = reqwest::Client::new();
+    let api = format!("{url}/api/platform/v1");
+    let admin = post(&http, &format!("{api}/auth/register"), None, json!({ "username": "admin", "password": "correct-horse" })).await;
+    let token = admin["token"].as_str().unwrap().to_string();
+    let org = post(&http, &format!("{api}/orgs"), Some(&token), json!({ "name": "Acme", "slug": "acme" })).await;
+    let org_id = org["id"].as_str().unwrap();
+    let network = post(&http, &format!("{api}/orgs/{org_id}/networks"), Some(&token), json!({ "name": "office", "cidr": "10.144.0.0/24" })).await;
+    let network_id = network["id"].as_str().unwrap().to_string();
+    let key = post(&http, &format!("{api}/orgs/{org_id}/join-keys"), Some(&token), json!({ "label": "test", "network_ids": [network_id], "max_uses": 5 })).await;
+    Fixture { url, join_key: key["key"].as_str().unwrap().to_string(), network: network_id }
+}
+
+async fn wait_for(plans: &Arc<Mutex<Vec<Plan>>>, what: &str, ready: impl Fn(&[Plan]) -> bool) {
+    for _ in 0..200 {
+        if ready(&plans.lock().unwrap()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}; plans: {:#?}", plans.lock().unwrap());
+}
+
+async fn follow_the_map(transport: Transport) {
+    let fx = fixture().await;
+    let dir = std::env::temp_dir().join(format!("ft-e2e-{}", uuid::Uuid::new_v4()));
+    let state_path = dir.join("state.json");
+
+    let state = enroll_node(&fx.url, "node-a", EnrollMethod::JoinKey { join_key: fx.join_key.clone() }, &state_path).await.unwrap();
+    assert!(state_path.exists());
+    assert_eq!(enroll_node(&fx.url, "ignored", EnrollMethod::JoinKey { join_key: fx.join_key.clone() }, &state_path).await.unwrap(), state, "a stored identity is reused, not re-enrolled");
+
+    let recorder = Recorder::default();
+    let mut options = Options::new(state_path.clone());
+    options.transport = transport;
+    options.poll_every = Duration::from_millis(100);
+    options.wait_secs = 5;
+    options.base_port = 28010;
+    options.public_host = Some("127.0.0.1".into());
+    options.report_every = Duration::from_millis(200);
+    let mut runner = Runner::new(state.clone(), options, recorder.clone()).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        runner.run(async { let _ = stopped.await; }).await.unwrap();
+        runner
+    });
+
+    wait_for(&recorder.0, "the first instance to start", |p| p.iter().any(|p| p.start.len() == 1)).await;
+    let first = recorder.0.lock().unwrap()[0].start[0].clone();
+    assert_eq!(first.network_id, fx.network);
+    assert!(first.toml.contains("10.144.0."), "instance gets an address inside the network cidr:\n{}", first.toml);
+    assert!(!first.toml.contains("garbage"));
+
+    let me = ControlClient::new(&fx.url, Some(state.device_token.clone())).unwrap();
+    wait_for(&recorder.0, "the device report to land", |_| true).await;
+    let mut mapped = me.map(None, 0).await.unwrap();
+    for _ in 0..100 {
+        if mapped.networks.first().is_some_and(|n| n.peers.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        mapped = me.map(None, 0).await.unwrap();
+    }
+
+    let other = ControlClient::new(&fx.url, None).unwrap();
+    let enrolled = other
+        .enroll(&EnrollRequest { kind: "node", name: "node-b".into(), method: EnrollMethod::JoinKey { join_key: fx.join_key.clone() }, hardware_id: String::new(), os: "linux".into(), version: "test".into() })
+        .await
+        .unwrap();
+    let other = other.with_token(enrolled.device_token);
+    other.report(&Report { public_addrs: Some(vec![tag_endpoint("tcp://203.0.113.9:11010", &fx.network)]), ..Report::default() }).await.unwrap();
+
+    wait_for(&recorder.0, "the new peer to reach the instance config", |p| p.iter().any(|p| p.replace.iter().any(|c| c.toml.contains("203.0.113.9:11010")))).await;
+
+    stop.send(()).unwrap();
+    let runner = handle.await.unwrap();
+    assert_eq!(runner.transport(), transport, "no degradation on a healthy server");
+    assert!(runner.revision().is_some());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn node_follows_the_map_over_sse() {
+    follow_the_map(Transport::Sse).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn node_follows_the_map_over_long_poll() {
+    follow_the_map(Transport::LongPoll).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn node_follows_the_map_over_plain_polling() {
+    follow_the_map(Transport::Poll).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_token_stops_instances_and_errors() {
+    let fx = fixture().await;
+    let dir = std::env::temp_dir().join(format!("ft-e2e-{}", uuid::Uuid::new_v4()));
+    let state_path = dir.join("state.json");
+    let mut state = enroll_node(&fx.url, "node-a", EnrollMethod::JoinKey { join_key: fx.join_key.clone() }, &state_path).await.unwrap();
+    state.device_token = "ftd_not-a-real-token".into();
+    let recorder = Recorder::default();
+    let mut runner = Runner::new(state, Options::new(state_path), recorder.clone()).unwrap();
+    let error = runner.run(std::future::pending()).await.unwrap_err();
+    assert!(error.to_string().contains("enrol again"), "{error:#}");
+    assert!(recorder.0.lock().unwrap().is_empty(), "nothing was running, so nothing is stopped");
+    std::fs::remove_dir_all(dir).ok();
+}

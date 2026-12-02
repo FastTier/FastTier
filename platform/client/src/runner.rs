@@ -1,0 +1,288 @@
+//! Keeps a set of EasyTier instances in step with the platform's network map.
+//!
+//! Transport degradation chain: SSE, then long-poll, then plain polling.
+//! After a failure the runner falls back one step and tries the preferred
+//! transport again after `Options::upgrade_after`.
+
+use crate::client::{ControlClient, ControlError, Watch};
+use crate::compile::{Compiled, compile, tag_endpoint};
+use crate::state::State;
+use crate::types::{MapResponse, Report};
+use anyhow::{Context, Result};
+use std::{collections::BTreeMap, future::Future, path::PathBuf, time::Duration};
+use tokio::time::Instant;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Transport {
+    Sse,
+    LongPoll,
+    Poll,
+}
+
+impl Transport {
+    fn degraded(self) -> Self {
+        match self {
+            Transport::Sse => Transport::LongPoll,
+            _ => Transport::Poll,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub start: Vec<Compiled>,
+    pub replace: Vec<Compiled>,
+    pub stop: Vec<Uuid>,
+}
+
+impl Plan {
+    pub fn is_empty(&self) -> bool {
+        self.start.is_empty() && self.replace.is_empty() && self.stop.is_empty()
+    }
+}
+
+/// Starts, replaces and stops instances. The easytier-core binding implements this.
+pub trait Applier {
+    fn apply(&mut self, plan: &Plan) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// `running` maps instance id to the TOML it was started with.
+pub fn diff(running: &BTreeMap<Uuid, String>, desired: &[Compiled]) -> Plan {
+    let mut plan = Plan::default();
+    for want in desired {
+        match running.get(&want.instance_id) {
+            None => plan.start.push(want.clone()),
+            Some(have) if have != &want.toml => plan.replace.push(want.clone()),
+            Some(_) => {}
+        }
+    }
+    plan.stop = running.keys().filter(|id| !desired.iter().any(|d| d.instance_id == **id)).copied().collect();
+    plan
+}
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub state_path: PathBuf,
+    pub base_port: u16,
+    /// Host other devices should use to reach this one. Without it the device reports no endpoints.
+    pub public_host: Option<String>,
+    pub transport: Transport,
+    pub wait_secs: u64,
+    pub poll_every: Duration,
+    pub report_every: Duration,
+    pub upgrade_after: Duration,
+}
+
+impl Options {
+    pub fn new(state_path: PathBuf) -> Self {
+        Self { state_path, base_port: 11010, public_host: None, transport: Transport::Sse, wait_secs: 25, poll_every: Duration::from_secs(15), report_every: Duration::from_secs(60), upgrade_after: Duration::from_secs(300) }
+    }
+}
+
+pub struct Runner<A: Applier> {
+    client: ControlClient,
+    state: State,
+    options: Options,
+    applier: A,
+    running: BTreeMap<Uuid, String>,
+    networks: Vec<(String, u16)>,
+    revision: Option<u64>,
+    transport: Transport,
+    upgrade_at: Option<Instant>,
+    last_report: Option<Instant>,
+    failures: u32,
+    idle: bool,
+}
+
+fn port_is_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("0.0.0.0", port)).is_ok() && std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok()
+}
+
+impl<A: Applier> Runner<A> {
+    pub fn new(state: State, options: Options, applier: A) -> Result<Self> {
+        let client = ControlClient::new(&state.control_url, Some(state.device_token.clone()))?;
+        let transport = options.transport;
+        Ok(Self { client, state, options, applier, running: BTreeMap::new(), networks: Vec::new(), revision: None, transport, upgrade_at: None, last_report: None, failures: 0, idle: false })
+    }
+
+    pub fn transport(&self) -> Transport {
+        self.transport
+    }
+
+    pub fn revision(&self) -> Option<u64> {
+        self.revision
+    }
+
+    /// Runs until `stop` resolves. Returns an error only when the device token is rejected.
+    pub async fn run(&mut self, stop: impl Future<Output = ()>) -> Result<()> {
+        tokio::pin!(stop);
+        loop {
+            let fetched = tokio::select! {
+                result = self.fetch() => result,
+                () = &mut stop => break,
+            };
+            match fetched {
+                Ok(Some(map)) => {
+                    self.failures = 0;
+                    if let Err(error) = self.reconcile(map).await {
+                        tracing::error!(%error, "applying the network map failed; will retry");
+                        self.failures += 1;
+                        self.revision = None;
+                    }
+                }
+                Ok(None) => self.failures = 0,
+                Err(ControlError::Unauthorized) => {
+                    self.reconcile_to(Vec::new()).await.ok();
+                    return Err(ControlError::Unauthorized).context("the platform no longer accepts this device; enrol again");
+                }
+                Err(error) if error.is_disabled() => {
+                    tracing::warn!("device is disabled by an administrator");
+                    self.reconcile_to(Vec::new()).await.ok();
+                    self.revision = None;
+                    self.idle = true;
+                }
+                Err(error) => {
+                    self.failures += 1;
+                    let next = self.transport.degraded();
+                    if next != self.transport {
+                        tracing::warn!(%error, from = ?self.transport, to = ?next, "control transport degraded");
+                        self.transport = next;
+                        self.upgrade_at = Some(Instant::now() + self.options.upgrade_after);
+                    } else {
+                        tracing::warn!(%error, "control request failed");
+                    }
+                }
+            }
+            self.maybe_report().await?;
+            if self.failures > 0 {
+                let delay = Duration::from_secs((1u64 << self.failures.min(6)).min(60));
+                tokio::select! { () = tokio::time::sleep(delay) => {}, () = &mut stop => break }
+            }
+        }
+        Ok(())
+    }
+
+    /// One wait-and-fetch cycle. `None` means nothing changed.
+    async fn fetch(&mut self) -> Result<Option<MapResponse>, ControlError> {
+        if let Some(at) = self.upgrade_at
+            && Instant::now() >= at
+        {
+            self.transport = self.options.transport;
+            self.upgrade_at = None;
+        }
+        if self.idle {
+            tokio::time::sleep(self.options.poll_every).await;
+            self.idle = false;
+            return self.client.map(None, 0).await.map(Some);
+        }
+        let since = self.revision;
+        match (self.transport, since) {
+            (Transport::Sse, Some(known)) => {
+                let started = Instant::now();
+                match self.client.watch(known, Duration::from_secs(120)).await? {
+                    Watch::Changed(_) => {}
+                    Watch::Closed if started.elapsed() < Duration::from_secs(1) => tokio::time::sleep(Duration::from_secs(1)).await,
+                    Watch::Closed => {}
+                }
+                self.client.map(since, 0).await.map(Some)
+            }
+            (Transport::LongPoll, Some(_)) => self.client.map(since, self.options.wait_secs).await.map(Some),
+            (Transport::Poll, Some(_)) => {
+                tokio::time::sleep(self.options.poll_every).await;
+                self.client.map(since, 0).await.map(Some)
+            }
+            (_, None) => self.client.map(None, 0).await.map(Some),
+        }
+    }
+
+    async fn reconcile(&mut self, map: MapResponse) -> Result<()> {
+        if map.is_unchanged() {
+            return Ok(());
+        }
+        if map.is_pending() {
+            tracing::info!("device is waiting for administrator approval");
+            self.reconcile_to(Vec::new()).await?;
+            self.revision = None;
+            self.idle = true;
+            return Ok(());
+        }
+        let mut desired = Vec::new();
+        if map.limit.as_ref().is_some_and(|v| v.is_blocked()) {
+            tracing::warn!("usage limit reached; instances are stopped until the limit resets");
+        } else {
+            for net in &map.networks {
+                let Some(port) = self.state.port_for(&net.id, self.options.base_port, port_is_free) else {
+                    tracing::error!(network = %net.name, "no free listener port");
+                    continue;
+                };
+                match compile(&map.device.id, net, port) {
+                    Ok(compiled) => desired.push(compiled),
+                    Err(error) => tracing::error!(network = %net.name, %error, "network skipped"),
+                }
+            }
+        }
+        self.reconcile_to(desired).await?;
+        self.state.save(&self.options.state_path)?;
+        self.revision = Some(map.revision);
+        Ok(())
+    }
+
+    async fn reconcile_to(&mut self, desired: Vec<Compiled>) -> Result<()> {
+        let plan = diff(&self.running, &desired);
+        if !plan.is_empty() {
+            self.applier.apply(&plan).await?;
+            for id in &plan.stop {
+                self.running.remove(id);
+            }
+            for c in plan.start.iter().chain(&plan.replace) {
+                self.running.insert(c.instance_id, c.toml.clone());
+            }
+        }
+        self.networks = desired.iter().map(|c| (c.network_id.clone(), c.listen_port)).collect();
+        Ok(())
+    }
+
+    async fn maybe_report(&mut self) -> Result<(), ControlError> {
+        if self.last_report.is_some_and(|at| at.elapsed() < self.options.report_every) || self.revision.is_none() {
+            return Ok(());
+        }
+        self.last_report = Some(Instant::now());
+        let public_addrs = self.options.public_host.as_ref().map(|host| self.networks.iter().map(|(id, port)| tag_endpoint(&format!("tcp://{host}:{port}"), id)).collect());
+        let report = Report { public_addrs, version: Some(env!("CARGO_PKG_VERSION").into()), os: Some(std::env::consts::OS.into()), ..Report::default() };
+        match self.client.report(&report).await {
+            Err(ControlError::Unauthorized) => Err(ControlError::Unauthorized),
+            Err(error) => {
+                tracing::warn!(%error, "report failed");
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(n: u128, toml: &str) -> Compiled {
+        Compiled { network_id: n.to_string(), instance_id: Uuid::from_u128(n), name: "n".into(), listen_port: 1, toml: toml.into() }
+    }
+
+    #[test]
+    fn diff_starts_replaces_and_stops() {
+        let running = BTreeMap::from([(Uuid::from_u128(1), "a".to_string()), (Uuid::from_u128(2), "b".to_string()), (Uuid::from_u128(3), "c".to_string())]);
+        let plan = diff(&running, &[c(1, "a"), c(2, "b2"), c(4, "d")]);
+        assert_eq!(plan.start, vec![c(4, "d")]);
+        assert_eq!(plan.replace, vec![c(2, "b2")]);
+        assert_eq!(plan.stop, vec![Uuid::from_u128(3)]);
+        assert!(diff(&running, &[c(1, "a"), c(2, "b"), c(3, "c")]).is_empty());
+    }
+
+    #[test]
+    fn degradation_chain_ends_at_poll() {
+        assert_eq!(Transport::Sse.degraded(), Transport::LongPoll);
+        assert_eq!(Transport::LongPoll.degraded(), Transport::Poll);
+        assert_eq!(Transport::Poll.degraded(), Transport::Poll);
+    }
+}

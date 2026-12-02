@@ -1,0 +1,59 @@
+//! The compiled TOML must load in the real EasyTier core, not just parse as TOML.
+
+use easytier_core::config::toml::{ConfigLoader, TomlConfigLoader};
+use fasttier_platform_client::{
+    compile::compile,
+    types::{NetworkMap, Peer, Route},
+};
+use serde_json::Value;
+
+fn map(device: &str, routes: Vec<Route>) -> NetworkMap {
+    NetworkMap {
+        id: "net-1".into(),
+        name: "Office".into(),
+        cidr: "10.126.0.0/24".into(),
+        ip: "10.126.0.5".into(),
+        routes,
+        network_name: "ft-abc".into(),
+        network_secret: "s3cret \"quoted\"".into(),
+        peers: vec![Peer { id: "exit-1".into(), name: "hq".into(), ip: "10.126.0.2".into(), endpoints: vec!["tcp://1.2.3.4:11010#net=net-1".into(), "udp://5.6.7.8:11010".into()] }],
+        acl: Value::Null,
+        dns: Value::Null,
+    }
+    .tap(|m| assert_eq!(m.peers.len(), 1, "{device}"))
+}
+
+trait Tap: Sized {
+    fn tap(self, f: impl FnOnce(&Self)) -> Self {
+        f(&self);
+        self
+    }
+}
+impl Tap for NetworkMap {}
+
+fn route(kind: &str, cidr: &str, via: &str) -> Route {
+    Route { cidr: cidr.into(), kind: kind.into(), via_node_id: Some(via.into()), backup_node_id: None }
+}
+
+#[test]
+fn core_loads_a_plain_member_config() {
+    let compiled = compile("dev-1", &map("dev-1", vec![]), 11020).unwrap();
+    let cfg = TomlConfigLoader::new_from_str(&compiled.toml).unwrap_or_else(|e| panic!("{e:#}\n{}", compiled.toml));
+    assert_eq!(cfg.get_ipv4().unwrap().to_string(), "10.126.0.5/24");
+    assert_eq!(cfg.get_network_identity().network_name, "ft-abc");
+    assert_eq!(cfg.get_network_identity().network_secret.as_deref(), Some("s3cret \"quoted\""));
+    assert_eq!(cfg.get_listener_uris().len(), 2);
+    assert_eq!(cfg.get_peers().len(), 2);
+}
+
+#[test]
+fn core_loads_subnet_proxy_and_exit_configs() {
+    let router = compile("dev-1", &map("dev-1", vec![route("subnet", "192.168.50.0/24", "dev-1"), route("exit", "0.0.0.0/0", "dev-1")]), 11020).unwrap();
+    let cfg = TomlConfigLoader::new_from_str(&router.toml).unwrap_or_else(|e| panic!("{e:#}\n{}", router.toml));
+    assert_eq!(cfg.get_proxy_cidrs().len(), 1);
+    assert!(cfg.get_flags().enable_exit_node);
+
+    let client = compile("dev-2", &map("dev-2", vec![route("exit", "0.0.0.0/0", "exit-1")]), 11020).unwrap();
+    let cfg = TomlConfigLoader::new_from_str(&client.toml).unwrap_or_else(|e| panic!("{e:#}\n{}", client.toml));
+    assert_eq!(cfg.get_exit_nodes().iter().map(|ip| ip.to_string()).collect::<Vec<_>>(), ["10.126.0.2"]);
+}
