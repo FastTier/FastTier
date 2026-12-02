@@ -1,0 +1,17 @@
+[
+  { "name": "least loaded skips offline", "op": "scheduler.pick",
+    "input": { "strategy": { "kind": "least_loaded" }, "nodes": [
+      { "id": "a", "online": false, "load": 0.0 },
+      { "id": "b", "online": true, "load": 0.5 },
+      { "id": "c", "online": true, "load": 0.2 } ] },
+    "expect": { "ok": "c" } },
+  { "name": "pinned node must be eligible", "op": "scheduler.pick",
+    "input": { "strategy": { "kind": "pinned", "node_id": "a" }, "nodes": [
+      { "id": "a", "online": false }, { "id": "b", "online": true } ] },
+    "expect": { "ok": null } },
+  { "name": "nearest", "op": "scheduler.pick",
+    "input": { "strategy": { "kind": "nearest", "lat": 31.0, "lon": 121.0 }, "nodes": [
+      { "id": "beijing", "online": true, "lat": 39.9, "lon": 116.4 },
+      { "id": "tokyo", "online": true, "lat": 35.7, "lon": 139.7 } ] },
+    "expect": { "ok": "beijing" } }
+]

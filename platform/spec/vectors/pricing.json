@@ -1,0 +1,13 @@
+[
+  { "name": "plan plus addons", "op": "pricing.entitlements",
+    "input": { "plans": [{ "terminals": 5, "traffic_bytes": 1000, "features": ["sso"] }],
+      "addons": [{ "kind": "terminals", "amount": 1, "qty": 3 }, { "kind": "feature", "name": "audit" }] },
+    "expect": { "ok": { "terminals": 8, "nodes": 0, "networks": 0, "traffic_bytes": 1000, "bandwidth_bps": 0, "features": ["audit", "sso"] } } },
+  { "name": "unlimited absorbs addons", "op": "pricing.entitlements",
+    "input": { "plans": [{ "nodes": "unlimited" }], "addons": [{ "kind": "nodes", "amount": 2, "qty": 1 }] },
+    "expect": { "ok": { "terminals": 0, "nodes": "unlimited", "networks": 0, "traffic_bytes": 0, "bandwidth_bps": 0, "features": [] } } },
+  { "name": "quote with percent discount", "op": "pricing.quote",
+    "input": { "items": [{ "unit_cents": 1000, "qty": 2, "months": 3 }], "discount": { "kind": "percent", "percent": 10 } },
+    "expect": { "ok": { "subtotal_cents": 6000, "discount_cents": 600, "total_cents": 5400 } } },
+  { "name": "unknown op", "op": "nope.nope", "input": {}, "expect": { "error": "unknown operation: nope.nope" } }
+]

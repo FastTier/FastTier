@@ -1,0 +1,16 @@
+[
+  { "name": "higher priority deny wins", "op": "acl.evaluate",
+    "input": { "default_action": "allow", "now": 0,
+      "rules": [
+        { "id": "r0", "action": "allow", "priority": 1, "sources": [{ "kind": "any" }], "destinations": [{ "kind": "any" }] },
+        { "id": "r1", "action": "deny", "priority": 5, "sources": [{ "kind": "group", "name": "guest" }],
+          "destinations": [{ "kind": "cidr", "cidr": "192.168.0.0/16" }], "ports": [{ "from": 22, "to": 22 }], "protocols": ["TCP"] } ],
+      "subject": { "groups": ["guest"] },
+      "target": { "ip": "192.168.1.5", "port": 22, "protocol": "tcp" } },
+    "expect": { "ok": { "action": "deny", "rule_id": "r1" } } },
+  { "name": "falls through to default", "op": "acl.evaluate",
+    "input": { "default_action": "deny", "now": 0, "rules": [
+        { "id": "r1", "action": "allow", "sources": [{ "kind": "user", "id": "u9" }], "destinations": [{ "kind": "any" }] } ],
+      "subject": { "user_id": "u1" }, "target": { "ip": "10.0.0.1" } },
+    "expect": { "ok": { "action": "deny", "rule_id": null } } }
+]

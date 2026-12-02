@@ -1,0 +1,338 @@
+//! Control protocol v2: device enrollment, netmap and reports.
+
+use axum::{
+    body::Bytes,
+    extract::{Query, State},
+    http::HeaderMap,
+};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+use crate::{App, access::*, auth_orgs::authenticate, p, util::*};
+
+pub async fn join_device(app: &App, kind: &str, device_id: &str, network: &Value, preferred: Option<String>) -> Res<String> {
+    let (table, column) = if kind == "node" { ("node_networks", "node_id") } else { ("terminal_networks", "terminal_id") };
+    if let Some(existing) = first(&app.pool, &format!("SELECT ip FROM {table} WHERE {column} = ? AND network_id = ?"), p![device_id, s(network, "id")]).await? {
+        return Ok(s(&existing, "ip").to_string());
+    }
+    let mut used: Vec<String> = vec![];
+    for t in ["node_networks", "terminal_networks"] {
+        for row in all(&app.pool, &format!("SELECT ip FROM {t} WHERE network_id = ?"), p![s(network, "id")]).await? {
+            used.push(s(&row, "ip").to_string());
+        }
+    }
+    let mut input = json!({ "cidr": network["cidr"], "used": used });
+    if let Some(preferred) = preferred {
+        input["preferred"] = json!(preferred);
+    }
+    let ip = call_domain("ipam.allocate", input)?["ip"].as_str().unwrap_or_default().to_string();
+    run(&app.pool, &format!("INSERT INTO {table} ({column}, network_id, ip) VALUES (?,?,?)"), p![device_id, s(network, "id"), &ip]).await?;
+    Ok(ip)
+}
+
+fn is_online(device: &Value) -> bool {
+    device["last_seen"].as_i64().is_some_and(|t| t > now() - ONLINE_WINDOW)
+}
+
+fn string_list(v: &Value) -> Vec<String> {
+    v.as_array().map(|a| a.iter().map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string)).collect()).unwrap_or_default()
+}
+
+pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
+    let b = body(&bytes);
+    let kind = str_req(&b, "kind", 16)?;
+    let method = str_req(&b, "method", 32)?;
+    if kind != "node" && kind != "terminal" {
+        return Err(bad("invalid_kind"));
+    }
+    let name = str_opt(&b, "name", 100)?.unwrap_or_else(|| kind.clone());
+    let public_key = str_opt(&b, "public_key", 256)?.unwrap_or_default();
+    let token = format!("ftd_{}", random_token(32));
+    let token_hash = sha256_hex(&token);
+
+    let org: Value;
+    let mut owner: Option<Value> = None;
+    let mut status = "active";
+    let mut join_key: Option<Value> = None;
+    let mut network_ids: Vec<String> = vec![];
+
+    match method.as_str() {
+        "join_key" => {
+            if kind != "node" {
+                return Err(bad("join_key_nodes_only"));
+            }
+            let key = first(&app.pool, "SELECT * FROM join_keys WHERE key_hash = ?", p![sha256_hex(&str_req(&b, "join_key", 256)?)]).await?.ok_or_else(|| unauthorized("invalid_join_key"))?;
+            if key["expires_at"].as_i64().is_some_and(|t| t < now()) {
+                return Err(unauthorized("join_key_expired"));
+            }
+            if key["max_uses"].as_i64().is_some_and(|m| i(&key, "used_count") >= m) {
+                return Err(unauthorized("join_key_exhausted"));
+            }
+            org = first(&app.pool, "SELECT * FROM organizations WHERE id = ?", p![s(&key, "org_id")]).await?.unwrap();
+            network_ids = string_list(&json_col(&key, "network_ids"));
+            join_key = Some(key);
+        }
+        "user_login" | "replace" => {
+            let user = authenticate(&app, &str_req(&b, "identifier", 256)?, &str_req(&b, "password", 256)?).await?;
+            org = first(&app.pool, "SELECT * FROM organizations WHERE id = ?", p![str_req(&b, "org_id", 64)?]).await?.ok_or_else(|| not_found("org_not_found"))?;
+            let role = if i(&user, "is_super_admin") != 0 {
+                "owner".to_string()
+            } else {
+                first(&app.pool, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", p![s(&org, "id"), s(&user, "id")])
+                    .await?
+                    .map(|m| s(&m, "role").to_string())
+                    .ok_or_else(|| forbidden("not_a_member"))?
+            };
+            if method == "user_login" {
+                let privileged = NETWORK.contains(&role.as_str());
+                if kind == "node" && i(&org, "self_enroll") == 0 && !privileged {
+                    return Err(forbidden("self_enroll_disabled"));
+                }
+                if kind == "terminal" {
+                    let count = i(&first(&app.pool, "SELECT COUNT(*) AS n FROM terminals WHERE org_id = ? AND user_id = ?", p![s(&org, "id"), s(&user, "id")]).await?.unwrap(), "n");
+                    if count >= i(&org, "max_terminals_per_user") {
+                        return Err(forbidden("terminal_quota_exceeded"));
+                    }
+                }
+            }
+            owner = Some(user);
+        }
+        "pending" => {
+            if kind != "node" {
+                return Err(bad("pending_nodes_only"));
+            }
+            org = first(&app.pool, "SELECT * FROM organizations WHERE id = ?", p![str_req(&b, "org_id", 64)?]).await?.ok_or_else(|| not_found("org_not_found"))?;
+            if i(&org, "allow_pending") == 0 {
+                return Err(forbidden("pending_disabled"));
+            }
+            status = "pending";
+        }
+        _ => return Err(bad("invalid_method")),
+    }
+    let org_id = s(&org, "id").to_string();
+
+    if method == "replace" {
+        let owner = owner.as_ref().unwrap();
+        let device_id = str_req(&b, "device_id", 64)?;
+        let table = if kind == "node" { "nodes" } else { "terminals" };
+        let target = first(&app.pool, &format!("SELECT * FROM {table} WHERE id = ? AND org_id = ?"), p![&device_id, &org_id]).await?.ok_or_else(|| not_found("device_not_found"))?;
+        let owner_id = if kind == "node" { target["owner_user_id"].as_str() } else { target["user_id"].as_str() };
+        let role = if i(owner, "is_super_admin") != 0 {
+            "owner".to_string()
+        } else {
+            s(&first(&app.pool, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", p![&org_id, s(owner, "id")]).await?.unwrap(), "role").to_string()
+        };
+        if owner_id != Some(s(owner, "id")) && !NETWORK.contains(&role.as_str()) {
+            return Err(forbidden("not_device_owner"));
+        }
+        if is_online(&target) {
+            return Err(conflict("device_online"));
+        }
+        run(&app.pool, &format!("UPDATE {table} SET token_hash = ?, public_key = ?, last_seen = NULL WHERE id = ?"), p![&token_hash, &public_key, &device_id]).await?;
+        bump(&app, &org_id).await?;
+        audit(&app, Some(&org_id), Some(s(owner, "id")), "device.replace", &kind, &device_id, json!({})).await?;
+        return ok(json!({ "device_id": device_id, "kind": kind, "org_id": org_id, "status": target["status"], "device_token": token }));
+    }
+
+    let id = uuid();
+    if kind == "node" {
+        let tags = join_key.as_ref().map(|k| s(k, "tags").to_string()).unwrap_or_else(|| "[]".into());
+        run(
+            &app.pool,
+            "INSERT INTO nodes (id, org_id, owner_user_id, name, token_hash, public_key, hardware_id, status, os, version, tags, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            p![&id, &org_id, owner.as_ref().map(|u| s(u, "id").to_string()), &name, &token_hash, &public_key, str_opt(&b, "hardware_id", 256)?.unwrap_or_default(), status, str_opt(&b, "os", 256)?.unwrap_or_default(), str_opt(&b, "version", 256)?.unwrap_or_default(), tags, now()],
+        )
+        .await?;
+        if let Some(key) = &join_key {
+            run(&app.pool, "UPDATE join_keys SET used_count = used_count + 1 WHERE id = ?", p![s(key, "id")]).await?;
+        }
+        for network_id in &network_ids {
+            if let Some(network) = first(&app.pool, "SELECT * FROM networks WHERE id = ? AND org_id = ?", p![network_id, &org_id]).await? {
+                join_device(&app, "node", &id, &network, None).await?;
+            }
+        }
+    } else {
+        let owner = owner.as_ref().unwrap();
+        run(
+            &app.pool,
+            "INSERT INTO terminals (id, user_id, org_id, name, token_hash, public_key, protocol, status, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            p![&id, s(owner, "id"), &org_id, &name, &token_hash, &public_key, "wireguard", status, now()],
+        )
+        .await?;
+        let requested = b["network_ids"].is_array().then(|| string_list(&b["network_ids"]));
+        for network in all(&app.pool, "SELECT * FROM networks WHERE org_id = ?", p![&org_id]).await? {
+            if requested.as_ref().is_some_and(|r| !r.iter().any(|x| x == s(&network, "id"))) {
+                continue;
+            }
+            join_device(&app, "terminal", &id, &network, None).await?;
+        }
+    }
+    bump(&app, &org_id).await?;
+    audit(&app, Some(&org_id), owner.as_ref().map(|u| s(u, "id")), "device.enroll", &kind, &id, json!({ "method": method })).await?;
+    created(json!({ "device_id": id, "kind": kind, "org_id": org_id, "status": status, "device_token": token }))
+}
+
+struct Device {
+    kind: &'static str,
+    row: Value,
+}
+
+async fn device_auth(app: &App, headers: &HeaderMap) -> Res<Device> {
+    let token = bearer(headers).ok_or_else(|| unauthorized("unauthorized"))?;
+    let hash = sha256_hex(&token);
+    if let Some(row) = first(&app.pool, "SELECT * FROM nodes WHERE token_hash = ?", p![&hash]).await? {
+        return Ok(Device { kind: "node", row });
+    }
+    if let Some(row) = first(&app.pool, "SELECT * FROM terminals WHERE token_hash = ?", p![&hash]).await? {
+        return Ok(Device { kind: "terminal", row });
+    }
+    Err(unauthorized("unauthorized"))
+}
+
+async fn schedule_terminal(app: &App, terminal: &Value) -> Res<Option<String>> {
+    let nodes = all(
+        &app.pool,
+        "SELECT n.*, (SELECT COUNT(*) FROM terminals t WHERE t.node_id = n.id) AS terminals FROM nodes n WHERE n.org_id = ? AND n.status = 'active'",
+        p![s(terminal, "org_id")],
+    )
+    .await?;
+    let current = terminal["node_id"].as_str();
+    if let Some(current) = current {
+        if nodes.iter().any(|n| s(n, "id") == current && is_online(n)) {
+            return Ok(Some(current.to_string()));
+        }
+    }
+    let candidates: Vec<Value> = nodes
+        .iter()
+        .map(|n| {
+            let mut count = i(n, "terminals");
+            if Some(s(n, "id")) == current {
+                count = (count - 1).max(0);
+            }
+            json!({
+                "id": n["id"], "online": is_online(n), "allow_terminal": i(n, "allow_terminal") != 0, "load": n["load"],
+                "terminals": count, "max_terminals": n["max_terminals"], "lat": n["lat"], "lon": n["lon"],
+            })
+        })
+        .collect();
+    let picked = call_domain("scheduler.pick", json!({ "strategy": { "kind": "least_loaded" }, "nodes": candidates }))?;
+    let picked = picked.as_str().map(str::to_string);
+    if picked.as_deref() != current {
+        run(&app.pool, "UPDATE terminals SET node_id = ? WHERE id = ?", p![picked.clone(), s(terminal, "id")]).await?;
+        bump(app, s(terminal, "org_id")).await?;
+    }
+    Ok(picked)
+}
+
+pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Out {
+    let device = device_auth(&app, &headers).await?;
+    let table = if device.kind == "node" { "nodes" } else { "terminals" };
+    let d = &device.row;
+    run(&app.pool, &format!("UPDATE {table} SET last_seen = ? WHERE id = ?"), p![now(), s(d, "id")]).await?;
+    match s(d, "status") {
+        "pending" => return ok(json!({ "status": "pending" })),
+        "disabled" => return Err(forbidden("device_disabled")),
+        _ => {}
+    }
+    let node_id = if device.kind == "terminal" { schedule_terminal(&app, d).await? } else { None };
+    let org = first(&app.pool, "SELECT revision FROM organizations WHERE id = ?", p![s(d, "org_id")]).await?.unwrap();
+    let revision = i(&org, "revision");
+    let since: i64 = q.get("since").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if since != 0 && since == revision {
+        return ok(json!({ "changed": false, "revision": revision }));
+    }
+    let joined_sql = if device.kind == "node" {
+        "SELECT n.*, x.ip FROM node_networks x JOIN networks n ON n.id = x.network_id WHERE x.node_id = ? ORDER BY n.name"
+    } else {
+        "SELECT n.*, x.ip FROM terminal_networks x JOIN networks n ON n.id = x.network_id WHERE x.terminal_id = ? ORDER BY n.name"
+    };
+    let mut networks = vec![];
+    for network in all(&app.pool, joined_sql, p![s(d, "id")]).await? {
+        let nid = s(&network, "id").to_string();
+        let acl = first(&app.pool, "SELECT * FROM acl_policies WHERE network_id = ?", p![&nid]).await?.unwrap();
+        let routes = all(&app.pool, "SELECT cidr, kind, via_node_id, backup_node_id FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1", p![&nid]).await?;
+        let dns = all(&app.pool, "SELECT name, type, value, ttl FROM dns_records WHERE network_id = ?", p![&nid]).await?;
+        let mut entry = json!({
+            "id": nid, "name": network["name"], "cidr": network["cidr"], "ip": network["ip"],
+            "discovery": i(&network, "discovery") != 0, "routes": routes, "dns": dns,
+            "acl": { "default_action": acl["default_action"], "rules": json_col(&acl, "rules") },
+        });
+        if device.kind == "node" {
+            entry["network_name"] = network["network_name"].clone();
+            entry["network_secret"] = network["network_secret"].clone();
+            let peers = all(
+                &app.pool,
+                "SELECT n.id, n.name, n.public_addrs, x.ip FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.network_id = ? AND n.id != ? AND n.status = 'active'",
+                p![&nid, s(d, "id")],
+            )
+            .await?;
+            entry["peers"] = json!(peers.iter().map(|p| json!({ "id": p["id"], "name": p["name"], "ip": p["ip"], "endpoints": json_col(p, "public_addrs") })).collect::<Vec<_>>());
+            entry["terminals"] = json!(
+                all(
+                    &app.pool,
+                    "SELECT t.id, t.name, t.public_key, x.ip FROM terminal_networks x JOIN terminals t ON t.id = x.terminal_id WHERE x.network_id = ? AND t.node_id = ? AND t.status = 'active'",
+                    p![&nid, s(d, "id")],
+                )
+                .await?
+            );
+        }
+        networks.push(entry);
+    }
+    let mut response = json!({
+        "changed": true, "revision": revision, "kind": device.kind,
+        "device": { "id": d["id"], "name": d["name"], "org_id": d["org_id"] }, "networks": networks,
+    });
+    if device.kind == "terminal" {
+        response["node"] = match node_id {
+            Some(id) => {
+                let n = first(&app.pool, "SELECT id, name, public_key, public_addrs FROM nodes WHERE id = ?", p![&id]).await?.unwrap();
+                json!({ "id": n["id"], "name": n["name"], "public_key": n["public_key"], "endpoints": json_col(&n, "public_addrs") })
+            }
+            None => Value::Null,
+        };
+    }
+    ok(response)
+}
+
+pub async fn report(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Out {
+    let device = device_auth(&app, &headers).await?;
+    let b = body(&bytes);
+    let d = &device.row;
+    if device.kind == "node" {
+        let mut sets = vec!["last_seen = ?"];
+        let mut values: Vec<P> = vec![now().into()];
+        if let Some(load) = b["load"].as_f64().filter(|l| (0.0..=1.0).contains(l)) {
+            sets.push("load = ?");
+            values.push(load.into());
+        }
+        let mut addrs_changed = false;
+        if b["public_addrs"].is_array() {
+            let addrs = json!(string_list(&b["public_addrs"])).to_string();
+            addrs_changed = addrs != s(d, "public_addrs");
+            sets.push("public_addrs = ?");
+            values.push(addrs.into());
+        }
+        for (key, sql, max) in [("version", "version = ?", 64), ("os", "os = ?", 64)] {
+            if let Some(v) = b[key].as_str() {
+                sets.push(sql);
+                values.push(v.chars().take(max).collect::<String>().into());
+            }
+        }
+        for (key, sql) in [("lat", "lat = ?"), ("lon", "lon = ?")] {
+            if let Some(v) = b[key].as_f64() {
+                sets.push(sql);
+                values.push(v.into());
+            }
+        }
+        values.push(s(d, "id").into());
+        run(&app.pool, &format!("UPDATE nodes SET {} WHERE id = ?", sets.join(", ")), values).await?;
+        if addrs_changed {
+            bump(&app, s(d, "org_id")).await?;
+        }
+    } else {
+        run(&app.pool, "UPDATE terminals SET last_seen = ? WHERE id = ?", p![now(), s(d, "id")]).await?;
+    }
+    let org = first(&app.pool, "SELECT revision FROM organizations WHERE id = ?", p![s(d, "org_id")]).await?.unwrap();
+    ok(json!({ "ok": true, "revision": org["revision"] }))
+}
+

@@ -1,0 +1,352 @@
+// Backend-agnostic HTTP conformance suite for the FastTier platform API.
+//
+//   node --test platform/conformance/suite.mjs        (BASE_URL=http://127.0.0.1:8787)
+//
+// It expects a freshly created, empty database: the first registered user
+// becomes the super admin.
+import assert from "node:assert/strict";
+import { before, describe, it } from "node:test";
+
+const BASE = (process.env.BASE_URL ?? "http://127.0.0.1:8787").replace(/\/$/, "");
+const P = `${BASE}/api/platform/v1`;
+
+async function call(method, path, { token, body } = {}) {
+  const response = await fetch(`${P}${path}`, {
+    method,
+    headers: {
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  let data;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = text;
+  }
+  return { status: response.status, data };
+}
+
+const ok = async (method, path, opts, status = 200) => {
+  const r = await call(method, path, opts);
+  assert.equal(r.status, status, `${method} ${path} -> ${r.status} ${JSON.stringify(r.data)}`);
+  return r.data;
+};
+const fails = async (method, path, opts, status, code) => {
+  const r = await call(method, path, opts);
+  assert.equal(r.status, status, `${method} ${path} -> ${r.status} ${JSON.stringify(r.data)}`);
+  if (code) assert.equal(r.data?.error?.code, code);
+};
+
+const state = {};
+
+describe("health and registration", () => {
+  it("reports health", async () => {
+    const data = await ok("GET", "/health");
+    assert.equal(data.status, "ok");
+    assert.ok(["worker", "rust"].includes(data.backend));
+  });
+
+  it("first user becomes super admin, second does not", async () => {
+    const a = await ok("POST", "/auth/register", { body: { email: "Admin@Example.com", username: "admin", password: "correct-horse" } }, 201);
+    assert.equal(a.user.is_super_admin, true);
+    assert.equal(a.user.email, "admin@example.com");
+    state.admin = a.token;
+    state.adminId = a.user.id;
+    const b = await ok("POST", "/auth/register", { body: { email: "bob@example.com", username: "bob", password: "battery-staple" } }, 201);
+    assert.equal(b.user.is_super_admin, false);
+    state.bob = b.token;
+    state.bobId = b.user.id;
+  });
+
+  it("rejects duplicates and weak passwords", async () => {
+    await fails("POST", "/auth/register", { body: { email: "bob@example.com", password: "battery-staple" } }, 409, "email_taken");
+    await fails("POST", "/auth/register", { body: { username: "bob", password: "battery-staple" } }, 409, "username_taken");
+    await fails("POST", "/auth/register", { body: { email: "x@example.com", password: "short" } }, 400, "weak_password");
+    await fails("POST", "/auth/register", { body: { password: "long-enough-pass" } }, 400);
+  });
+
+  it("logs in with email or username and rejects bad credentials", async () => {
+    await fails("POST", "/auth/login", { body: { identifier: "bob", password: "nope-nope-nope" } }, 401, "invalid_credentials");
+    const viaEmail = await ok("POST", "/auth/login", { body: { identifier: "BOB@example.com", password: "battery-staple" } });
+    assert.ok(viaEmail.token);
+    const viaName = await ok("POST", "/auth/login", { body: { identifier: "bob", password: "battery-staple" } });
+    assert.equal(viaName.user.id, state.bobId);
+    await fails("GET", "/me", {}, 401, "unauthorized");
+    const me = await ok("GET", "/me", { token: state.bob });
+    assert.equal(me.user.username, "bob");
+    assert.deepEqual(me.orgs, []);
+  });
+
+  it("invalidates the session on logout", async () => {
+    const t = (await ok("POST", "/auth/login", { body: { identifier: "bob", password: "battery-staple" } })).token;
+    await ok("POST", "/auth/logout", { token: t });
+    await fails("GET", "/me", { token: t }, 401);
+  });
+});
+
+describe("organizations, members and invitations", () => {
+  it("creates an organization owned by the creator", async () => {
+    const org = await ok("POST", "/orgs", { token: state.admin, body: { name: "Acme", slug: "acme" } }, 201);
+    state.org = org.id;
+    assert.equal(org.hidden, false);
+    await fails("POST", "/orgs", { token: state.admin, body: { name: "Dup", slug: "acme" } }, 409, "slug_taken");
+    await fails("POST", "/orgs", { token: state.admin, body: { name: "Bad", slug: "Not Valid" } }, 400, "invalid_slug");
+    const hidden = await ok("POST", "/orgs", { token: state.admin, body: { name: "Secret", slug: "secret-lab", hidden: true } }, 201);
+    state.hiddenOrg = hidden.id;
+  });
+
+  it("hides hidden organizations from discovery unless the slug matches exactly", async () => {
+    const all = await ok("GET", "/orgs/discover");
+    assert.deepEqual(all.orgs.map((o) => o.slug), ["acme"]);
+    const exact = await ok("GET", "/orgs/discover?q=secret-lab");
+    assert.deepEqual(exact.orgs.map((o) => o.slug), ["secret-lab"]);
+    const partial = await ok("GET", "/orgs/discover?q=secret");
+    assert.deepEqual(partial.orgs, []);
+  });
+
+  it("denies non-members", async () => {
+    await fails("GET", `/orgs/${state.org}`, { token: state.bob }, 404, "org_not_found");
+    await fails("GET", `/orgs/${state.org}`, {}, 401);
+  });
+
+  it("invites a user by code, enforces use limits, and manages roles", async () => {
+    const invite = await ok("POST", `/orgs/${state.org}/invitations`, { token: state.admin, body: { kind: "code", max_uses: 1 } }, 201);
+    assert.ok(invite.code);
+    const accepted = await ok("POST", "/invitations/accept", { token: state.bob, body: { code: invite.code } });
+    assert.equal(accepted.role, "member");
+    const carol = await ok("POST", "/auth/register", { body: { username: "carol", password: "carol-password" } }, 201);
+    state.carol = carol.token;
+    state.carolId = carol.user.id;
+    await fails("POST", "/invitations/accept", { token: state.carol, body: { code: invite.code } }, 400, "invite_exhausted");
+    await fails("POST", "/invitations/accept", { token: state.carol, body: { code: "nope" } }, 400, "invalid_invite");
+
+    await fails("POST", `/orgs/${state.org}/invitations`, { token: state.bob, body: {} }, 403);
+    await fails("PATCH", `/orgs/${state.org}`, { token: state.bob, body: { hidden: true } }, 403);
+
+    await ok("PATCH", `/orgs/${state.org}/members/${state.bobId}`, { token: state.admin, body: { role: "network_admin" } });
+    const members = await ok("GET", `/orgs/${state.org}/members`, { token: state.bob });
+    assert.equal(members.members.find((m) => m.id === state.bobId).role, "network_admin");
+    await fails("PATCH", `/orgs/${state.org}/members/${state.adminId}`, { token: state.admin, body: { role: "member" } }, 400, "last_owner");
+    await fails("DELETE", `/orgs/${state.org}/members/${state.adminId}`, { token: state.admin }, 400, "last_owner");
+  });
+
+  it("registration can require an invitation", async () => {
+    const invite = await ok("POST", `/orgs/${state.org}/invitations`, { token: state.admin, body: { kind: "link", max_uses: 5 } }, 201);
+    assert.match(invite.link, /^\/join\//);
+    const joined = await ok("POST", "/auth/register", { body: { username: "dave", password: "dave-password-1", invite_code: invite.code } }, 201);
+    const me = await ok("GET", "/me", { token: joined.token });
+    assert.deepEqual(me.orgs.map((o) => o.slug), ["acme"]);
+    await fails("POST", "/auth/register", { body: { username: "erin", password: "erin-password-1", invite_code: "bogus" } }, 400, "invalid_invite");
+  });
+});
+
+describe("networks, ACL, routes and DNS", () => {
+  it("creates networks and rejects overlapping ranges", async () => {
+    const n = await ok("POST", `/orgs/${state.org}/networks`, { token: state.bob, body: { name: "office", cidr: "10.144.0.0/24" } }, 201);
+    state.net = n.id;
+    assert.equal(n.topology, "mesh");
+    await fails("POST", `/orgs/${state.org}/networks`, { token: state.bob, body: { name: "other", cidr: "10.144.0.128/25" } }, 400, "cidr_overlap");
+    await fails("POST", `/orgs/${state.org}/networks`, { token: state.bob, body: { name: "office", cidr: "10.145.0.0/24" } }, 409, "name_taken");
+    await fails("POST", `/orgs/${state.org}/networks`, { token: state.bob, body: { name: "bad", cidr: "nonsense" } }, 400);
+    await fails("POST", `/orgs/${state.org}/networks`, { token: state.carol, body: { name: "x", cidr: "10.9.0.0/24" } }, 404);
+    const list = await ok("GET", `/orgs/${state.org}/networks`, { token: state.bob });
+    assert.equal(list.networks.length, 1);
+  });
+
+  it("stores ACL policies and evaluates tests through the shared domain logic", async () => {
+    const rules = [
+      { id: "ssh", action: "deny", priority: 5, sources: [{ kind: "group", name: "guest" }], destinations: [{ kind: "any" }], ports: [{ from: 22, to: 22 }] },
+    ];
+    await ok("PUT", `/orgs/${state.org}/networks/${state.net}/acl`, { token: state.bob, body: { default_action: "allow", rules } });
+    await fails("PUT", `/orgs/${state.org}/networks/${state.net}/acl`, { token: state.bob, body: { default_action: "allow", rules: [{ nonsense: true }] } }, 400);
+    const acl = await ok("GET", `/orgs/${state.org}/networks/${state.net}/acl`, { token: state.bob });
+    assert.equal(acl.rules[0].id, "ssh");
+    const denied = await ok("POST", `/orgs/${state.org}/networks/${state.net}/acl/test`, {
+      token: state.bob,
+      body: { subject: { groups: ["guest"] }, target: { ip: "10.144.0.2", port: 22, protocol: "tcp" } },
+    });
+    assert.deepEqual(denied, { action: "deny", rule_id: "ssh" });
+    const allowed = await ok("POST", `/orgs/${state.org}/networks/${state.net}/acl/test`, {
+      token: state.bob,
+      body: { subject: { groups: ["staff"] }, target: { ip: "10.144.0.2", port: 22, protocol: "tcp" } },
+    });
+    assert.deepEqual(allowed, { action: "allow", rule_id: null });
+  });
+
+  it("manages DNS records", async () => {
+    const created = await ok("POST", `/orgs/${state.org}/networks/${state.net}/dns`, { token: state.bob, body: { name: "nas", type: "a", value: "10.144.0.9" } }, 201);
+    await fails("POST", `/orgs/${state.org}/networks/${state.net}/dns`, { token: state.bob, body: { name: "nas", type: "A", value: "10.144.0.9" } }, 409, "record_exists");
+    await fails("POST", `/orgs/${state.org}/networks/${state.net}/dns`, { token: state.bob, body: { name: "bad", type: "A", value: "not-an-ip" } }, 400);
+    await fails("POST", `/orgs/${state.org}/networks/${state.net}/dns`, { token: state.bob, body: { name: "x", type: "PTR", value: "a" } }, 400, "invalid_dns_type");
+    const list = await ok("GET", `/orgs/${state.org}/networks/${state.net}/dns`, { token: state.bob });
+    assert.deepEqual(list.records.map((r) => [r.name, r.type, r.value]), [["nas", "A", "10.144.0.9"]]);
+    await ok("DELETE", `/orgs/${state.org}/networks/${state.net}/dns/${created.id}`, { token: state.bob });
+  });
+});
+
+describe("nodes: join keys, map, routes", () => {
+  it("enrolls nodes with a join key and assigns sequential addresses", async () => {
+    const key = await ok("POST", `/orgs/${state.org}/join-keys`, { token: state.bob, body: { label: "dc", network_ids: [state.net], max_uses: 2 } }, 201);
+    state.joinKey = key.key;
+    const a = await ok("POST", "/control/v2/enroll", { body: { kind: "node", method: "join_key", join_key: key.key, name: "node-a", public_key: "PUB-A", os: "linux" } }, 201);
+    const b = await ok("POST", "/control/v2/enroll", { body: { kind: "node", method: "join_key", join_key: key.key, name: "node-b" } }, 201);
+    assert.equal(a.status, "active");
+    state.nodeA = a;
+    state.nodeB = b;
+    await fails("POST", "/control/v2/enroll", { body: { kind: "node", method: "join_key", join_key: key.key, name: "node-c" } }, 401, "join_key_exhausted");
+    await fails("POST", "/control/v2/enroll", { body: { kind: "node", method: "join_key", join_key: "ftk_wrong", name: "x" } }, 401, "invalid_join_key");
+
+    const map = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.equal(map.kind, "node");
+    assert.equal(map.networks.length, 1);
+    assert.equal(map.networks[0].ip, "10.144.0.1");
+    assert.ok(map.networks[0].network_name.startsWith("ft-"));
+    assert.deepEqual(map.networks[0].peers.map((p) => [p.name, p.ip]), [["node-b", "10.144.0.2"]]);
+    state.revision = map.revision;
+  });
+
+  it("returns changed=false when the revision is current and bumps on change", async () => {
+    const same = await ok("GET", `/control/v2/map?since=${state.revision}`, { token: state.nodeA.device_token });
+    assert.deepEqual(same, { changed: false, revision: state.revision });
+    await ok("POST", `/orgs/${state.org}/networks/${state.net}/dns`, { token: state.bob, body: { name: "git", type: "A", value: "10.144.0.2" } }, 201);
+    const next = await ok("GET", `/control/v2/map?since=${state.revision}`, { token: state.nodeA.device_token });
+    assert.equal(next.changed, true);
+    assert.ok(next.revision > state.revision);
+    assert.deepEqual(next.networks[0].dns.map((d) => d.name), ["git"]);
+    state.revision = next.revision;
+  });
+
+  it("rejects unknown device tokens", async () => {
+    await fails("GET", "/control/v2/map", { token: "ftd_bogus" }, 401);
+    await fails("GET", "/control/v2/map", {}, 401);
+  });
+
+  it("requires approval before advertised subnets reach the map", async () => {
+    const route = await ok("POST", `/orgs/${state.org}/networks/${state.net}/routes`, {
+      token: state.bob,
+      body: { cidr: "192.168.50.0/24", via_node_id: state.nodeA.device_id, backup_node_id: state.nodeB.device_id },
+    }, 201);
+    await fails("POST", `/orgs/${state.org}/networks/${state.net}/routes`, { token: state.bob, body: { cidr: "10.144.0.0/25", via_node_id: state.nodeA.device_id } }, 400, "route_overlaps_network");
+    const before = await ok("GET", "/control/v2/map", { token: state.nodeB.device_token });
+    assert.deepEqual(before.networks[0].routes, []);
+    await ok("POST", `/orgs/${state.org}/networks/${state.net}/routes/${route.id}/approve`, { token: state.bob });
+    const after = await ok("GET", "/control/v2/map", { token: state.nodeB.device_token });
+    assert.deepEqual(after.networks[0].routes.map((r) => [r.cidr, r.via_node_id]), [["192.168.50.0/24", state.nodeA.device_id]]);
+  });
+
+  it("accepts reports and marks the node online", async () => {
+    await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: { load: 0.1, public_addrs: ["udp://203.0.113.5:11010"], version: "2.7.1" } });
+    await ok("POST", "/control/v2/report", { token: state.nodeB.device_token, body: { load: 0.7, public_addrs: ["udp://203.0.113.6:11010"] } });
+    const nodes = await ok("GET", `/orgs/${state.org}/nodes`, { token: state.bob });
+    assert.ok(nodes.nodes.every((n) => n.online));
+    assert.deepEqual(nodes.nodes.find((n) => n.name === "node-a").public_addrs, ["udp://203.0.113.5:11010"]);
+  });
+});
+
+describe("terminals", () => {
+  it("enrolls via user login, joins networks and is scheduled to the least loaded online node", async () => {
+    await fails("POST", "/control/v2/enroll", { body: { kind: "terminal", method: "user_login", org_id: state.org, identifier: "erin", password: "x" } }, 401, "invalid_credentials");
+    await fails("POST", "/control/v2/enroll", { body: { kind: "terminal", method: "user_login", org_id: state.org, identifier: "carol", password: "carol-password" } }, 403, "not_a_member");
+    const t = await ok("POST", "/control/v2/enroll", {
+      body: { kind: "terminal", method: "user_login", org_id: state.org, identifier: "bob", password: "battery-staple", name: "bob-phone", public_key: "WG-BOB" },
+    }, 201);
+    state.terminal = t;
+    const map = await ok("GET", "/control/v2/map", { token: t.device_token });
+    assert.equal(map.kind, "terminal");
+    assert.equal(map.node.id, state.nodeA.device_id, "node-a has the lower load");
+    assert.equal(map.networks[0].ip, "10.144.0.3");
+    const nodeMap = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.deepEqual(nodeMap.networks[0].terminals.map((x) => [x.name, x.public_key, x.ip]), [["bob-phone", "WG-BOB", "10.144.0.3"]]);
+    const other = await ok("GET", "/control/v2/map", { token: state.nodeB.device_token });
+    assert.deepEqual(other.networks[0].terminals, []);
+  });
+
+  it("enforces the per-user terminal quota", async () => {
+    await ok("PATCH", `/orgs/${state.org}`, { token: state.admin, body: { max_terminals_per_user: 1 } });
+    await fails("POST", "/control/v2/enroll", {
+      body: { kind: "terminal", method: "user_login", org_id: state.org, identifier: "bob", password: "battery-staple", name: "bob-laptop" },
+    }, 403, "terminal_quota_exceeded");
+  });
+
+  it("lets owners list their terminals and admins disable them", async () => {
+    const mine = await ok("GET", `/orgs/${state.org}/terminals`, { token: state.bob });
+    assert.equal(mine.terminals.length, 1);
+    await ok("PATCH", `/orgs/${state.org}/terminals/${state.terminal.device_id}`, { token: state.bob, body: { status: "disabled" } });
+    await fails("GET", "/control/v2/map", { token: state.terminal.device_token }, 403, "device_disabled");
+  });
+});
+
+describe("pending approval and device replacement", () => {
+  it("only allows pending enrollment when the organization enables it", async () => {
+    await fails("POST", "/control/v2/enroll", { body: { kind: "node", method: "pending", org_id: state.org, name: "lab-pc" } }, 403, "pending_disabled");
+    await fails("POST", "/control/v2/enroll", { body: { kind: "terminal", method: "pending", org_id: state.org, name: "x" } }, 400);
+    await ok("PATCH", `/orgs/${state.org}`, { token: state.admin, body: { allow_pending: true } });
+    const pending = await ok("POST", "/control/v2/enroll", { body: { kind: "node", method: "pending", org_id: state.org, name: "lab-pc" } }, 201);
+    state.pending = pending;
+    assert.equal(pending.status, "pending");
+    assert.deepEqual(await ok("GET", "/control/v2/map", { token: pending.device_token }), { status: "pending" });
+  });
+
+  it("assigns an owner and networks on approval", async () => {
+    const approved = await ok("POST", `/orgs/${state.org}/nodes/${state.pending.device_id}/approve`, {
+      token: state.bob,
+      body: { owner_user_id: state.bobId, network_ids: [state.net] },
+    });
+    assert.equal(approved.status, "active");
+    assert.equal(approved.owner_user_id, state.bobId);
+    const map = await ok("GET", "/control/v2/map", { token: state.pending.device_token });
+    assert.equal(map.networks.length, 1);
+    await fails("POST", `/orgs/${state.org}/nodes/${state.pending.device_id}/approve`, { token: state.bob, body: {} }, 400, "not_pending");
+  });
+
+  it("refuses to replace an online device but replaces an offline one", async () => {
+    await fails("POST", "/control/v2/enroll", {
+      body: { kind: "node", method: "replace", org_id: state.org, device_id: state.nodeA.device_id, identifier: "bob", password: "battery-staple" },
+    }, 409, "device_online");
+    // This node was enrolled but never connected, so it counts as offline.
+    const idle = await ok("POST", "/control/v2/enroll", { body: { kind: "node", method: "pending", org_id: state.org, name: "idle" } }, 201);
+    await ok("POST", `/orgs/${state.org}/nodes/${idle.device_id}/approve`, { token: state.bob, body: { owner_user_id: state.bobId } });
+    await fails("POST", "/control/v2/enroll", {
+      body: { kind: "node", method: "replace", org_id: state.org, device_id: idle.device_id, identifier: "dave", password: "dave-password-1" },
+    }, 403);
+    const replaced = await ok("POST", "/control/v2/enroll", {
+      body: { kind: "node", method: "replace", org_id: state.org, device_id: idle.device_id, identifier: "bob", password: "battery-staple", public_key: "NEW" },
+    });
+    assert.equal(replaced.device_id, idle.device_id);
+    assert.notEqual(replaced.device_token, idle.device_token);
+    await fails("GET", "/control/v2/map", { token: idle.device_token }, 401);
+    await ok("GET", "/control/v2/map", { token: replaced.device_token });
+  });
+});
+
+describe("audit log and cleanup", () => {
+  it("records administrative actions for admins and auditors only", async () => {
+    const logs = await ok("GET", `/orgs/${state.org}/audit?limit=200`, { token: state.admin });
+    const actions = logs.logs.map((l) => l.action);
+    for (const expected of ["org.create", "network.create", "acl.update", "device.enroll", "node.approve", "device.replace"]) {
+      assert.ok(actions.includes(expected), `missing ${expected} in ${actions.join(",")}`);
+    }
+    await fails("GET", `/orgs/${state.org}/audit`, { token: state.bob }, 403);
+    await ok("PATCH", `/orgs/${state.org}/members/${state.bobId}`, { token: state.admin, body: { role: "auditor" } });
+    await ok("GET", `/orgs/${state.org}/audit`, { token: state.bob });
+  });
+
+  it("removing a member removes their terminals", async () => {
+    await ok("DELETE", `/orgs/${state.org}/members/${state.bobId}`, { token: state.admin });
+    const terminals = await ok("GET", `/orgs/${state.org}/terminals`, { token: state.admin });
+    assert.equal(terminals.terminals.length, 0);
+    const nodes = await ok("GET", `/orgs/${state.org}/nodes`, { token: state.admin });
+    assert.ok(nodes.nodes.every((n) => n.owner_user_id !== state.bobId));
+  });
+
+  it("deleting a network releases its addresses", async () => {
+    await ok("DELETE", `/orgs/${state.org}/networks/${state.net}`, { token: state.admin });
+    const list = await ok("GET", `/orgs/${state.org}/networks`, { token: state.admin });
+    assert.equal(list.networks.length, 0);
+    const map = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.deepEqual(map.networks, []);
+  });
+});

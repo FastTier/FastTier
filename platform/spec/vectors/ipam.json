@@ -1,0 +1,17 @@
+[
+  { "name": "lowest free host", "op": "ipam.allocate",
+    "input": { "cidr": "10.144.0.0/24", "used": ["10.144.0.1"] },
+    "expect": { "ok": { "ip": "10.144.0.2", "cidr": "10.144.0.2/24" } } },
+  { "name": "skip first and reserved", "op": "ipam.allocate",
+    "input": { "cidr": "10.144.0.0/24", "used": [], "reserved": ["10.144.0.11"], "skip_first": 10 },
+    "expect": { "ok": { "ip": "10.144.0.12", "cidr": "10.144.0.12/24" } } },
+  { "name": "exhausted", "op": "ipam.allocate",
+    "input": { "cidr": "10.0.0.0/30", "used": ["10.0.0.1", "10.0.0.2"] },
+    "expect": { "error": "no free address left in 10.0.0.0/30" } },
+  { "name": "preferred in use", "op": "ipam.allocate",
+    "input": { "cidr": "10.0.0.0/24", "used": ["10.0.0.9"], "preferred": "10.0.0.9" },
+    "expect": { "error": "10.0.0.9 is already in use" } },
+  { "name": "overlaps", "op": "ipam.overlaps",
+    "input": { "cidr": "10.0.0.0/16", "others": ["10.0.5.0/24", "10.1.0.0/16"] },
+    "expect": { "ok": ["10.0.5.0/24"] } }
+]

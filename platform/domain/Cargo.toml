@@ -1,0 +1,14 @@
+[package]
+name = "fasttier-platform-domain"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure platform logic (IPAM, limits, scheduling, ACL, pricing) shared by the Rust backend and the Cloudflare Worker (via wasm)."
+license = "LGPL-3.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true

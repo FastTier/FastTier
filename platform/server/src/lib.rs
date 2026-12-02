@@ -1,0 +1,107 @@
+//! FastTier platform API for the Rust backend. The Cloudflare Worker in
+//! `platform/worker` implements the same HTTP contract; both are checked by
+//! `platform/conformance`.
+
+use axum::{
+    Json, Router,
+    routing::{delete, get, patch, post},
+};
+use serde_json::{Value, json};
+use sqlx::{
+    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
+use std::str::FromStr;
+
+mod access;
+mod auth_orgs;
+mod control;
+mod devices;
+mod networks;
+pub mod util;
+
+#[derive(Clone)]
+pub struct App {
+    pub pool: SqlitePool,
+    pub backend: &'static str,
+}
+
+const MIGRATIONS: &[(&str, &str)] = &[("0001_core.sql", include_str!("../../migrations/0001_core.sql"))];
+
+/// Opens (and migrates) the platform database. `:memory:` gives a private,
+/// single-connection in-memory database.
+pub async fn open(database: &str) -> anyhow::Result<SqlitePool> {
+    let in_memory = database == ":memory:";
+    let url = if in_memory { "sqlite::memory:".to_string() } else { format!("sqlite://{database}?mode=rwc") };
+    let options = SqliteConnectOptions::from_str(&url)?.foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(if in_memory { 1 } else { 5 })
+        .connect_with(options)
+        .await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)")
+        .execute(&pool)
+        .await?;
+    for (name, sql) in MIGRATIONS {
+        let applied: Option<(String,)> = sqlx::query_as("SELECT name FROM _migrations WHERE name = ?")
+            .bind(name)
+            .fetch_optional(&pool)
+            .await?;
+        if applied.is_none() {
+            sqlx::raw_sql(sql).execute(&pool).await?;
+            sqlx::query("INSERT INTO _migrations (name, applied_at) VALUES (?, ?)")
+                .bind(name)
+                .bind(util::now())
+                .execute(&pool)
+                .await?;
+        }
+    }
+    Ok(pool)
+}
+
+async fn health(axum::extract::State(app): axum::extract::State<App>) -> Json<Value> {
+    Json(json!({ "status": "ok", "backend": app.backend }))
+}
+
+pub fn router(app: App) -> Router {
+    use auth_orgs as a;
+    use control as c;
+    use devices as d;
+    use networks as n;
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/auth/register", post(a::register))
+        .route("/auth/login", post(a::login))
+        .route("/auth/logout", post(a::logout))
+        .route("/me", get(a::me))
+        .route("/orgs/discover", get(a::discover))
+        .route("/orgs", post(a::create_org))
+        .route("/orgs/{org}", get(a::get_org).patch(a::patch_org))
+        .route("/orgs/{org}/members", get(a::list_members))
+        .route("/orgs/{org}/members/{user}", patch(a::patch_member).delete(a::delete_member))
+        .route("/orgs/{org}/invitations", get(a::list_invitations).post(a::create_invitation))
+        .route("/orgs/{org}/invitations/{id}", delete(a::delete_invitation))
+        .route("/invitations/accept", post(a::accept_invitation))
+        .route("/orgs/{org}/networks", get(n::list).post(n::create))
+        .route("/orgs/{org}/networks/{id}", get(n::get_one).patch(n::update).delete(n::remove))
+        .route("/orgs/{org}/networks/{id}/acl", get(n::get_acl).put(n::put_acl))
+        .route("/orgs/{org}/networks/{id}/acl/test", post(n::test_acl))
+        .route("/orgs/{org}/networks/{id}/routes", get(n::list_routes).post(n::create_route))
+        .route("/orgs/{org}/networks/{id}/routes/{rid}/approve", post(n::approve_route))
+        .route("/orgs/{org}/networks/{id}/routes/{rid}", delete(n::delete_route))
+        .route("/orgs/{org}/networks/{id}/dns", get(n::list_dns).post(n::create_dns))
+        .route("/orgs/{org}/networks/{id}/dns/{rid}", delete(n::delete_dns))
+        .route("/orgs/{org}/join-keys", get(d::list_keys).post(d::create_key))
+        .route("/orgs/{org}/join-keys/{id}", delete(d::delete_key))
+        .route("/orgs/{org}/nodes", get(d::list_nodes))
+        .route("/orgs/{org}/nodes/{id}", patch(d::patch_node).delete(d::delete_node))
+        .route("/orgs/{org}/nodes/{id}/approve", post(d::approve_node))
+        .route("/orgs/{org}/nodes/{id}/networks", post(d::join_node))
+        .route("/orgs/{org}/nodes/{id}/networks/{network}", delete(d::leave_node))
+        .route("/orgs/{org}/terminals", get(d::list_terminals))
+        .route("/orgs/{org}/terminals/{id}", patch(d::patch_terminal).delete(d::delete_terminal))
+        .route("/orgs/{org}/audit", get(a::audit_log))
+        .route("/control/v2/enroll", post(c::enroll))
+        .route("/control/v2/map", get(c::map))
+        .route("/control/v2/report", post(c::report));
+    Router::new().nest("/api/platform/v1", api).with_state(app)
+}

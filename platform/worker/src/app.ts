@@ -1,0 +1,1113 @@
+import { Hono, type Context } from "hono";
+import { hashPassword, randomToken, sha256Hex, verifyPassword } from "./crypto";
+import { exec, many, one, type D1Like } from "./db";
+import type { Domain } from "./domain";
+
+export interface Deps {
+  db: D1Like;
+  domain: Domain;
+  backend: string;
+  now?: () => number;
+}
+
+type Role = "owner" | "admin" | "network_admin" | "billing_admin" | "auditor" | "member";
+const ROLES: Role[] = ["owner", "admin", "network_admin", "billing_admin", "auditor", "member"];
+const MANAGE: Role[] = ["owner", "admin"];
+const NETWORK: Role[] = [...MANAGE, "network_admin"];
+const AUDIT: Role[] = [...MANAGE, "auditor"];
+const ONLINE_WINDOW = 90;
+const SESSION_TTL = 30 * 86400;
+
+class HttpError extends Error {
+  constructor(public status: number, public code: string, message?: string) {
+    super(message ?? code);
+  }
+}
+const bad = (code: string, message?: string) => new HttpError(400, code, message);
+const forbidden = (code = "forbidden") => new HttpError(403, code);
+const notFound = (what = "not_found") => new HttpError(404, what);
+
+type Vars = { user: UserRow | null; session: string | null };
+interface UserRow {
+  id: string;
+  email: string | null;
+  username: string | null;
+  phone: string | null;
+  password_hash: string | null;
+  display_name: string;
+  is_super_admin: number;
+  status: string;
+  locale: string;
+  created_at: number;
+}
+
+const publicUser = (u: UserRow) => ({
+  id: u.id,
+  email: u.email,
+  username: u.username,
+  phone: u.phone,
+  display_name: u.display_name,
+  is_super_admin: !!u.is_super_admin,
+  locale: u.locale,
+});
+
+const uuid = () => crypto.randomUUID();
+const json = (text: string, fallback: unknown = []) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return fallback;
+  }
+};
+
+function str(body: any, key: string, opts: { required?: boolean; max?: number } = {}): string | undefined {
+  const value = body?.[key];
+  if (value === undefined || value === null || value === "") {
+    if (opts.required) throw bad("invalid_request", `${key} is required`);
+    return undefined;
+  }
+  if (typeof value !== "string") throw bad("invalid_request", `${key} must be a string`);
+  if (value.length > (opts.max ?? 256)) throw bad("invalid_request", `${key} is too long`);
+  return value;
+}
+
+function flag(body: any, key: string): number | undefined {
+  const value = body?.[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") throw bad("invalid_request", `${key} must be a boolean`);
+  return value ? 1 : 0;
+}
+
+export function createApp(deps: Deps) {
+  const { db, domain } = deps;
+  const now = () => deps.now?.() ?? Math.floor(Date.now() / 1000);
+  const app = new Hono<{ Variables: Vars }>();
+  const api = new Hono<{ Variables: Vars }>();
+
+  const call = <T>(op: string, input: unknown): T => {
+    const result = domain.call<T>(op, input);
+    if ("error" in result) throw bad("invalid_request", result.error);
+    return result.ok;
+  };
+
+  async function audit(orgId: string | null, actor: string | null, action: string, kind = "", id = "", detail: unknown = {}) {
+    await exec(
+      db,
+      "INSERT INTO audit_logs (id, org_id, actor_user_id, action, target_kind, target_id, detail, created_at) VALUES (?,?,?,?,?,?,?,?)",
+      uuid(), orgId, actor, action, kind, id, JSON.stringify(detail), now(),
+    );
+  }
+
+  const bump = (orgId: string) => exec(db, "UPDATE organizations SET revision = revision + 1 WHERE id = ?", orgId);
+
+  async function createSession(userId: string, userAgent: string) {
+    const token = randomToken();
+    await exec(
+      db,
+      "INSERT INTO sessions (token_hash, user_id, expires_at, created_at, user_agent) VALUES (?,?,?,?,?)",
+      await sha256Hex(token), userId, now() + SESSION_TTL, now(), userAgent.slice(0, 200),
+    );
+    return token;
+  }
+
+  function bearer(c: Context): string | null {
+    const header = c.req.header("authorization");
+    if (header?.toLowerCase().startsWith("bearer ")) return header.slice(7).trim();
+    const cookie = c.req.header("cookie")?.match(/(?:^|;\s*)ft_session=([^;]+)/);
+    return cookie?.[1] ?? null;
+  }
+
+  app.onError((error, c) => {
+    if (error instanceof HttpError) {
+      return c.json({ error: { code: error.code, message: error.message } }, error.status as any);
+    }
+    console.error(error);
+    return c.json({ error: { code: "internal", message: "internal error" } }, 500);
+  });
+
+  api.use("*", async (c, next) => {
+    c.set("user", null);
+    c.set("session", null);
+    const token = bearer(c);
+    if (token) {
+      const hash = await sha256Hex(token);
+      const row = await one<UserRow>(
+        db,
+        "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND u.status = 'active'",
+        hash, now(),
+      );
+      if (row) {
+        c.set("user", row);
+        c.set("session", hash);
+      }
+    }
+    await next();
+  });
+
+  const requireUser = (c: Context<{ Variables: Vars }>): UserRow => {
+    const user = c.get("user");
+    if (!user) throw new HttpError(401, "unauthorized");
+    return user;
+  };
+
+  async function orgAccess(c: Context<{ Variables: Vars }>, orgId: string, allowed: Role[] | "any" = "any") {
+    const user = requireUser(c);
+    const org = await one<any>(db, "SELECT * FROM organizations WHERE id = ?", orgId);
+    if (!org) throw notFound("org_not_found");
+    let role: Role | null = null;
+    if (user.is_super_admin) role = "owner";
+    else {
+      const member = await one<{ role: Role }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", orgId, user.id);
+      role = member?.role ?? null;
+    }
+    if (!role) throw notFound("org_not_found");
+    if (allowed !== "any" && !allowed.includes(role)) throw forbidden();
+    return { user, org, role };
+  }
+
+  const orgView = (o: any) => ({
+    id: o.id,
+    slug: o.slug,
+    name: o.name,
+    hidden: !!o.hidden,
+    self_enroll: !!o.self_enroll,
+    allow_pending: !!o.allow_pending,
+    max_terminals_per_user: o.max_terminals_per_user,
+    revision: o.revision,
+  });
+
+  // ---------------------------------------------------------------- health
+  api.get("/health", (c) => c.json({ status: "ok", backend: deps.backend }));
+
+  // ------------------------------------------------------------------ auth
+  api.post("/auth/register", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const email = str(body, "email")?.toLowerCase();
+    const username = str(body, "username", { max: 64 })?.toLowerCase();
+    const password = str(body, "password", { required: true, max: 256 })!;
+    if (!email && !username) throw bad("invalid_request", "email or username is required");
+    if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw bad("invalid_email");
+    if (username && !/^[a-z0-9_.-]{3,64}$/.test(username)) throw bad("invalid_username");
+    if (password.length < 8) throw bad("weak_password", "password must be at least 8 characters");
+
+    const total = (await one<{ n: number }>(db, "SELECT COUNT(*) AS n FROM users"))!.n;
+    const policy = (await one<{ value: string }>(db, "SELECT value FROM settings WHERE key = 'registration'"))?.value ?? "open";
+    const inviteCode = str(body, "invite_code");
+    let invite: any = null;
+    if (inviteCode) invite = await usableInvite(inviteCode);
+    if (total > 0 && policy === "closed") throw forbidden("registration_closed");
+    if (total > 0 && policy === "invite_only" && !invite) throw forbidden("invite_required");
+
+    if (email && (await one(db, "SELECT 1 FROM users WHERE email = ?", email))) throw new HttpError(409, "email_taken");
+    if (username && (await one(db, "SELECT 1 FROM users WHERE username = ?", username))) throw new HttpError(409, "username_taken");
+
+    const id = uuid();
+    await exec(
+      db,
+      "INSERT INTO users (id, email, username, password_hash, display_name, is_super_admin, created_at) VALUES (?,?,?,?,?,?,?)",
+      id, email ?? null, username ?? null, await hashPassword(password),
+      str(body, "display_name") ?? username ?? email ?? "", total === 0 ? 1 : 0, now(),
+    );
+    if (invite) await consumeInvite(invite, id);
+    const user = (await one<UserRow>(db, "SELECT * FROM users WHERE id = ?", id))!;
+    const token = await createSession(id, c.req.header("user-agent") ?? "");
+    return c.json({ token, user: publicUser(user) }, 201);
+  });
+
+  async function findUser(identifier: string): Promise<UserRow | null> {
+    const id = identifier.toLowerCase();
+    return one<UserRow>(db, "SELECT * FROM users WHERE (email = ? OR username = ? OR phone = ?) AND status = 'active'", id, id, identifier);
+  }
+
+  async function authenticate(identifier: string, password: string): Promise<UserRow> {
+    const user = await findUser(identifier);
+    if (!user || !(await verifyPassword(password, user.password_hash))) throw new HttpError(401, "invalid_credentials");
+    return user;
+  }
+
+  api.post("/auth/login", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const user = await authenticate(str(body, "identifier", { required: true })!, str(body, "password", { required: true })!);
+    const token = await createSession(user.id, c.req.header("user-agent") ?? "");
+    return c.json({ token, user: publicUser(user) });
+  });
+
+  api.post("/auth/logout", async (c) => {
+    const session = c.get("session");
+    if (session) await exec(db, "DELETE FROM sessions WHERE token_hash = ?", session);
+    return c.json({ ok: true });
+  });
+
+  api.get("/me", async (c) => {
+    const user = requireUser(c);
+    const orgs = user.is_super_admin
+      ? (await many(db, "SELECT o.*, 'owner' AS role FROM organizations o ORDER BY o.name")).map((o) => ({ ...orgView(o), role: o.role }))
+      : (await many(db, "SELECT o.*, m.role FROM org_members m JOIN organizations o ON o.id = m.org_id WHERE m.user_id = ? ORDER BY o.name", user.id)).map(
+          (o) => ({ ...orgView(o), role: o.role }),
+        );
+    return c.json({ user: publicUser(user), orgs });
+  });
+
+  // ---------------------------------------------------------- organizations
+  api.get("/orgs/discover", async (c) => {
+    const q = (c.req.query("q") ?? "").trim().toLowerCase();
+    const rows = await many(
+      db,
+      "SELECT * FROM organizations WHERE (hidden = 0 AND (? = '' OR lower(name) LIKE ? OR slug LIKE ?)) OR slug = ? ORDER BY name LIMIT 50",
+      q, `%${q}%`, `%${q}%`, q,
+    );
+    return c.json({
+      orgs: rows.map((o) => ({ id: o.id, slug: o.slug, name: o.name, self_enroll: !!o.self_enroll, allow_pending: !!o.allow_pending })),
+    });
+  });
+
+  api.post("/orgs", async (c) => {
+    const user = requireUser(c);
+    const body = await c.req.json().catch(() => ({}));
+    const name = str(body, "name", { required: true, max: 100 })!;
+    const slug = (str(body, "slug", { required: true, max: 48 })!).toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-]{1,47}$/.test(slug)) throw bad("invalid_slug");
+    if (await one(db, "SELECT 1 FROM organizations WHERE slug = ?", slug)) throw new HttpError(409, "slug_taken");
+    const id = uuid();
+    await db.batch([
+      db.prepare("INSERT INTO organizations (id, slug, name, hidden, self_enroll, allow_pending, created_at) VALUES (?,?,?,?,?,?,?)").bind(
+        id, slug, name, flag(body, "hidden") ?? 0, flag(body, "self_enroll") ?? 0, flag(body, "allow_pending") ?? 0, now(),
+      ),
+      db.prepare("INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?,?,?,?)").bind(id, user.id, "owner", now()),
+    ]);
+    await audit(id, user.id, "org.create", "org", id);
+    return c.json(orgView((await one(db, "SELECT * FROM organizations WHERE id = ?", id))!), 201);
+  });
+
+  api.get("/orgs/:org", async (c) => {
+    const { org, role } = await orgAccess(c, c.req.param("org"));
+    return c.json({ ...orgView(org), role });
+  });
+
+  api.patch("/orgs/:org", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), MANAGE);
+    const body = await c.req.json().catch(() => ({}));
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    const name = str(body, "name", { max: 100 });
+    if (name !== undefined) (sets.push("name = ?"), values.push(name));
+    for (const key of ["hidden", "self_enroll", "allow_pending"]) {
+      const v = flag(body, key);
+      if (v !== undefined) (sets.push(`${key} = ?`), values.push(v));
+    }
+    if (body.max_terminals_per_user !== undefined) {
+      const n = body.max_terminals_per_user;
+      if (!Number.isInteger(n) || n < 0 || n > 10000) throw bad("invalid_request", "max_terminals_per_user");
+      sets.push("max_terminals_per_user = ?");
+      values.push(n);
+    }
+    if (sets.length) {
+      await exec(db, `UPDATE organizations SET ${sets.join(", ")}, revision = revision + 1 WHERE id = ?`, ...values, org.id);
+      await audit(org.id, user.id, "org.update", "org", org.id, body);
+    }
+    return c.json(orgView((await one(db, "SELECT * FROM organizations WHERE id = ?", org.id))!));
+  });
+
+  // ---------------------------------------------------------------- members
+  api.get("/orgs/:org/members", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"));
+    const rows = await many(
+      db,
+      "SELECT u.id, u.email, u.username, u.display_name, m.role, m.created_at FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? ORDER BY m.created_at",
+      org.id,
+    );
+    return c.json({ members: rows });
+  });
+
+  async function ownerCount(orgId: string) {
+    return (await one<{ n: number }>(db, "SELECT COUNT(*) AS n FROM org_members WHERE org_id = ? AND role = 'owner'", orgId))!.n;
+  }
+
+  api.patch("/orgs/:org/members/:user", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), MANAGE);
+    const target = c.req.param("user");
+    const body = await c.req.json().catch(() => ({}));
+    const role = str(body, "role", { required: true }) as Role;
+    if (!ROLES.includes(role)) throw bad("invalid_role");
+    const current = await one<{ role: Role }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", org.id, target);
+    if (!current) throw notFound("member_not_found");
+    if (current.role === "owner" && role !== "owner" && (await ownerCount(org.id)) <= 1) throw bad("last_owner");
+    await exec(db, "UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?", role, org.id, target);
+    await audit(org.id, user.id, "member.role", "user", target, { role });
+    return c.json({ ok: true });
+  });
+
+  api.delete("/orgs/:org/members/:user", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), MANAGE);
+    const target = c.req.param("user");
+    const current = await one<{ role: Role }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", org.id, target);
+    if (!current) throw notFound("member_not_found");
+    if (current.role === "owner" && (await ownerCount(org.id)) <= 1) throw bad("last_owner");
+    await db.batch([
+      db.prepare("DELETE FROM org_members WHERE org_id = ? AND user_id = ?").bind(org.id, target),
+      db.prepare("DELETE FROM terminals WHERE org_id = ? AND user_id = ?").bind(org.id, target),
+      db.prepare("UPDATE nodes SET owner_user_id = NULL WHERE org_id = ? AND owner_user_id = ?").bind(org.id, target),
+    ]);
+    await bump(org.id);
+    await audit(org.id, user.id, "member.remove", "user", target);
+    return c.json({ ok: true });
+  });
+
+  // ------------------------------------------------------------ invitations
+  async function usableInvite(code: string) {
+    const invite = await one<any>(db, "SELECT * FROM invitations WHERE code = ?", code);
+    if (!invite) throw bad("invalid_invite");
+    if (invite.expires_at && invite.expires_at < now()) throw bad("invite_expired");
+    if (invite.used_count >= invite.max_uses) throw bad("invite_exhausted");
+    return invite;
+  }
+
+  async function consumeInvite(invite: any, userId: string) {
+    const existing = await one(db, "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?", invite.org_id, userId);
+    if (existing) return;
+    await db.batch([
+      db.prepare("INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?,?,?,?)").bind(invite.org_id, userId, invite.role, now()),
+      db.prepare("UPDATE invitations SET used_count = used_count + 1 WHERE id = ?").bind(invite.id),
+    ]);
+    await audit(invite.org_id, userId, "invite.accept", "invitation", invite.id);
+  }
+
+  api.post("/orgs/:org/invitations", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), MANAGE);
+    const body = await c.req.json().catch(() => ({}));
+    const kind = str(body, "kind") ?? "code";
+    if (!["code", "link", "email", "phone"].includes(kind)) throw bad("invalid_kind");
+    const target = str(body, "target");
+    if ((kind === "email" || kind === "phone") && !target) throw bad("invalid_request", "target is required");
+    const role = (str(body, "role") ?? "member") as Role;
+    if (!ROLES.includes(role) || role === "owner") throw bad("invalid_role");
+    const maxUses = body.max_uses === undefined ? 1 : Number(body.max_uses);
+    if (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > 100000) throw bad("invalid_request", "max_uses");
+    const expiresIn = body.expires_in === undefined ? 7 * 86400 : Number(body.expires_in);
+    const id = uuid();
+    const code = randomToken(12);
+    await exec(
+      db,
+      "INSERT INTO invitations (id, org_id, code, kind, target, role, max_uses, expires_at, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+      id, org.id, code, kind, target ?? null, role, maxUses, expiresIn > 0 ? now() + expiresIn : null, user.id, now(),
+    );
+    await audit(org.id, user.id, "invite.create", "invitation", id, { kind, role });
+    return c.json({ id, code, kind, target: target ?? null, role, max_uses: maxUses, link: `/join/${code}` }, 201);
+  });
+
+  api.get("/orgs/:org/invitations", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"), MANAGE);
+    return c.json({
+      invitations: await many(db, "SELECT id, code, kind, target, role, max_uses, used_count, expires_at, created_at FROM invitations WHERE org_id = ? ORDER BY created_at DESC", org.id),
+    });
+  });
+
+  api.delete("/orgs/:org/invitations/:id", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), MANAGE);
+    const res = await exec(db, "DELETE FROM invitations WHERE id = ? AND org_id = ?", c.req.param("id"), org.id);
+    if (!res.meta.changes) throw notFound();
+    await audit(org.id, user.id, "invite.delete", "invitation", c.req.param("id"));
+    return c.json({ ok: true });
+  });
+
+  api.post("/invitations/accept", async (c) => {
+    const user = requireUser(c);
+    const body = await c.req.json().catch(() => ({}));
+    const invite = await usableInvite(str(body, "code", { required: true })!);
+    await consumeInvite(invite, user.id);
+    const org = await one<any>(db, "SELECT * FROM organizations WHERE id = ?", invite.org_id);
+    return c.json({ org: orgView(org), role: invite.role });
+  });
+
+  // --------------------------------------------------------------- networks
+  const networkView = (n: any) => ({
+    id: n.id,
+    org_id: n.org_id,
+    name: n.name,
+    cidr: n.cidr,
+    topology: n.topology,
+    discovery: !!n.discovery,
+    created_at: n.created_at,
+  });
+
+  async function getNetwork(orgId: string, id: string) {
+    const network = await one<any>(db, "SELECT * FROM networks WHERE id = ? AND org_id = ?", id, orgId);
+    if (!network) throw notFound("network_not_found");
+    return network;
+  }
+
+  api.get("/orgs/:org/networks", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"));
+    return c.json({ networks: (await many(db, "SELECT * FROM networks WHERE org_id = ? ORDER BY name", org.id)).map(networkView) });
+  });
+
+  api.post("/orgs/:org/networks", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const body = await c.req.json().catch(() => ({}));
+    const name = str(body, "name", { required: true, max: 64 })!;
+    const cidr = str(body, "cidr", { required: true })!;
+    const topology = str(body, "topology") ?? "mesh";
+    if (!["mesh", "hub_spoke", "custom"].includes(topology)) throw bad("invalid_topology");
+    const existing = await many<{ cidr: string }>(db, "SELECT cidr FROM networks WHERE org_id = ?", org.id);
+    const overlaps = call<string[]>("ipam.overlaps", { cidr, others: existing.map((n) => n.cidr) });
+    if (overlaps.length) throw bad("cidr_overlap", `overlaps ${overlaps.join(", ")}`);
+    if (await one(db, "SELECT 1 FROM networks WHERE org_id = ? AND name = ?", org.id, name)) throw new HttpError(409, "name_taken");
+    const id = uuid();
+    await db.batch([
+      db.prepare(
+        "INSERT INTO networks (id, org_id, name, cidr, topology, discovery, network_name, network_secret, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+      ).bind(id, org.id, name, cidr, topology, flag(body, "discovery") ?? 1, `ft-${id.slice(0, 8)}`, randomToken(18), now()),
+      db.prepare("INSERT INTO acl_policies (network_id, updated_at) VALUES (?,?)").bind(id, now()),
+    ]);
+    await bump(org.id);
+    await audit(org.id, user.id, "network.create", "network", id, { name, cidr });
+    return c.json(networkView((await one(db, "SELECT * FROM networks WHERE id = ?", id))!), 201);
+  });
+
+  api.get("/orgs/:org/networks/:id", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"));
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const members = [
+      ...(await many(db, "SELECT n.id, n.name, 'node' AS kind, nn.ip FROM node_networks nn JOIN nodes n ON n.id = nn.node_id WHERE nn.network_id = ?", network.id)),
+      ...(await many(db, "SELECT t.id, t.name, 'terminal' AS kind, tn.ip FROM terminal_networks tn JOIN terminals t ON t.id = tn.terminal_id WHERE tn.network_id = ?", network.id)),
+    ];
+    return c.json({ ...networkView(network), members });
+  });
+
+  api.patch("/orgs/:org/networks/:id", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const body = await c.req.json().catch(() => ({}));
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    const name = str(body, "name", { max: 64 });
+    if (name !== undefined) (sets.push("name = ?"), values.push(name));
+    const topology = str(body, "topology");
+    if (topology !== undefined) {
+      if (!["mesh", "hub_spoke", "custom"].includes(topology)) throw bad("invalid_topology");
+      sets.push("topology = ?");
+      values.push(topology);
+    }
+    const discovery = flag(body, "discovery");
+    if (discovery !== undefined) (sets.push("discovery = ?"), values.push(discovery));
+    if (sets.length) {
+      await exec(db, `UPDATE networks SET ${sets.join(", ")} WHERE id = ?`, ...values, network.id);
+      await bump(org.id);
+      await audit(org.id, user.id, "network.update", "network", network.id, body);
+    }
+    return c.json(networkView((await one(db, "SELECT * FROM networks WHERE id = ?", network.id))!));
+  });
+
+  api.delete("/orgs/:org/networks/:id", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    await exec(db, "DELETE FROM networks WHERE id = ?", network.id);
+    await bump(org.id);
+    await audit(org.id, user.id, "network.delete", "network", network.id);
+    return c.json({ ok: true });
+  });
+
+  // ------------------------------------------------------------ IP assignment
+  async function allocateIp(network: any, preferred?: string): Promise<string> {
+    const used = [
+      ...(await many<{ ip: string }>(db, "SELECT ip FROM node_networks WHERE network_id = ?", network.id)),
+      ...(await many<{ ip: string }>(db, "SELECT ip FROM terminal_networks WHERE network_id = ?", network.id)),
+    ].map((r) => r.ip);
+    const result = call<{ ip: string }>("ipam.allocate", { cidr: network.cidr, used, preferred });
+    return result.ip;
+  }
+
+  async function joinDevice(kind: "node" | "terminal", deviceId: string, network: any, preferred?: string) {
+    const table = kind === "node" ? "node_networks" : "terminal_networks";
+    const column = kind === "node" ? "node_id" : "terminal_id";
+    const existing = await one<{ ip: string }>(db, `SELECT ip FROM ${table} WHERE ${column} = ? AND network_id = ?`, deviceId, network.id);
+    if (existing) return existing.ip;
+    const ip = await allocateIp(network, preferred);
+    await exec(db, `INSERT INTO ${table} (${column}, network_id, ip) VALUES (?,?,?)`, deviceId, network.id, ip);
+    return ip;
+  }
+
+  // ------------------------------------------------------------------- ACL
+  api.get("/orgs/:org/networks/:id/acl", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const acl = (await one<any>(db, "SELECT * FROM acl_policies WHERE network_id = ?", network.id))!;
+    return c.json({ default_action: acl.default_action, rules: json(acl.rules) });
+  });
+
+  api.put("/orgs/:org/networks/:id/acl", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const body = await c.req.json().catch(() => ({}));
+    const defaultAction = str(body, "default_action") ?? "allow";
+    if (!["allow", "deny"].includes(defaultAction)) throw bad("invalid_action");
+    if (!Array.isArray(body.rules)) throw bad("invalid_request", "rules must be an array");
+    // The domain crate validates the rule shape by dry-running an evaluation.
+    call("acl.evaluate", {
+      default_action: defaultAction,
+      rules: body.rules,
+      subject: {},
+      target: { ip: "0.0.0.0" },
+      now: now(),
+    });
+    await exec(db, "UPDATE acl_policies SET default_action = ?, rules = ?, updated_at = ? WHERE network_id = ?", defaultAction, JSON.stringify(body.rules), now(), network.id);
+    await bump(org.id);
+    await audit(org.id, user.id, "acl.update", "network", network.id);
+    return c.json({ default_action: defaultAction, rules: body.rules });
+  });
+
+  api.post("/orgs/:org/networks/:id/acl/test", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const body = await c.req.json().catch(() => ({}));
+    const acl = (await one<any>(db, "SELECT * FROM acl_policies WHERE network_id = ?", network.id))!;
+    const decision = call("acl.evaluate", {
+      default_action: acl.default_action,
+      rules: json(acl.rules),
+      subject: body.subject ?? {},
+      target: body.target ?? { ip: "0.0.0.0" },
+      now: Number.isInteger(body.now) ? body.now : now(),
+    });
+    return c.json(decision);
+  });
+
+  // ---------------------------------------------------------------- routes
+  api.get("/orgs/:org/networks/:id/routes", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"));
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const rows = await many(db, "SELECT * FROM routes WHERE network_id = ? ORDER BY created_at", network.id);
+    return c.json({ routes: rows.map((r) => ({ ...r, approved: !!r.approved, enabled: !!r.enabled })) });
+  });
+
+  api.post("/orgs/:org/networks/:id/routes", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const body = await c.req.json().catch(() => ({}));
+    const kind = str(body, "kind") ?? "subnet";
+    if (!["subnet", "exit", "static"].includes(kind)) throw bad("invalid_kind");
+    const cidr = kind === "exit" ? "0.0.0.0/0" : str(body, "cidr", { required: true })!;
+    const via = str(body, "via_node_id", { required: true })!;
+    const backup = str(body, "backup_node_id");
+    for (const nodeId of [via, backup].filter(Boolean) as string[]) {
+      if (!(await one(db, "SELECT 1 FROM nodes WHERE id = ? AND org_id = ?", nodeId, org.id))) throw bad("node_not_found", nodeId);
+    }
+    if (kind !== "exit") {
+      const clash = call<string[]>("ipam.overlaps", { cidr, others: [network.cidr] });
+      if (clash.length) throw bad("route_overlaps_network", "route overlaps the virtual network range");
+    }
+    const id = uuid();
+    await exec(
+      db,
+      "INSERT INTO routes (id, network_id, cidr, kind, via_node_id, backup_node_id, approved, created_at) VALUES (?,?,?,?,?,?,?,?)",
+      id, network.id, cidr, kind, via, backup ?? null, flag(body, "approved") ?? 0, now(),
+    );
+    await bump(org.id);
+    await audit(org.id, user.id, "route.create", "route", id, { cidr, kind });
+    return c.json({ id }, 201);
+  });
+
+  api.post("/orgs/:org/networks/:id/routes/:rid/approve", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const res = await exec(db, "UPDATE routes SET approved = 1 WHERE id = ? AND network_id = ?", c.req.param("rid"), network.id);
+    if (!res.meta.changes) throw notFound();
+    await bump(org.id);
+    await audit(org.id, user.id, "route.approve", "route", c.req.param("rid"));
+    return c.json({ ok: true });
+  });
+
+  api.delete("/orgs/:org/networks/:id/routes/:rid", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const res = await exec(db, "DELETE FROM routes WHERE id = ? AND network_id = ?", c.req.param("rid"), network.id);
+    if (!res.meta.changes) throw notFound();
+    await bump(org.id);
+    await audit(org.id, user.id, "route.delete", "route", c.req.param("rid"));
+    return c.json({ ok: true });
+  });
+
+  // ------------------------------------------------------------------- DNS
+  const DNS_TYPES = ["A", "AAAA", "CNAME", "TXT", "SRV", "MX"];
+
+  api.get("/orgs/:org/networks/:id/dns", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"));
+    const network = await getNetwork(org.id, c.req.param("id"));
+    return c.json({ records: await many(db, "SELECT id, name, type, value, ttl FROM dns_records WHERE network_id = ? ORDER BY name, type", network.id) });
+  });
+
+  api.post("/orgs/:org/networks/:id/dns", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const body = await c.req.json().catch(() => ({}));
+    const name = str(body, "name", { required: true, max: 253 })!.toLowerCase();
+    const type = (str(body, "type", { required: true }) as string).toUpperCase();
+    const value = str(body, "value", { required: true, max: 512 })!;
+    if (!DNS_TYPES.includes(type)) throw bad("invalid_dns_type");
+    if (!/^(@|[a-z0-9_*]([a-z0-9_.-]*[a-z0-9_])?)$/.test(name)) throw bad("invalid_dns_name");
+    // The domain crate rejects anything that is not a valid IPv4 address.
+    if (type === "A") call("ipam.overlaps", { cidr: `${value}/32`, others: [] });
+    const ttl = body.ttl === undefined ? 60 : Number(body.ttl);
+    if (!Number.isInteger(ttl) || ttl < 1 || ttl > 86400) throw bad("invalid_ttl");
+    if (await one(db, "SELECT 1 FROM dns_records WHERE network_id = ? AND name = ? AND type = ? AND value = ?", network.id, name, type, value)) {
+      throw new HttpError(409, "record_exists");
+    }
+    const id = uuid();
+    await exec(db, "INSERT INTO dns_records (id, network_id, name, type, value, ttl) VALUES (?,?,?,?,?,?)", id, network.id, name, type, value, ttl);
+    await bump(org.id);
+    await audit(org.id, user.id, "dns.create", "dns", id, { name, type, value });
+    return c.json({ id }, 201);
+  });
+
+  api.delete("/orgs/:org/networks/:id/dns/:rid", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const res = await exec(db, "DELETE FROM dns_records WHERE id = ? AND network_id = ?", c.req.param("rid"), network.id);
+    if (!res.meta.changes) throw notFound();
+    await bump(org.id);
+    await audit(org.id, user.id, "dns.delete", "dns", c.req.param("rid"));
+    return c.json({ ok: true });
+  });
+
+  // ------------------------------------------------------------- join keys
+  api.get("/orgs/:org/join-keys", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const rows = await many(db, "SELECT id, label, network_ids, tags, max_uses, used_count, expires_at, created_at FROM join_keys WHERE org_id = ? ORDER BY created_at DESC", org.id);
+    return c.json({ keys: rows.map((r) => ({ ...r, network_ids: json(r.network_ids), tags: json(r.tags) })) });
+  });
+
+  api.post("/orgs/:org/join-keys", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const body = await c.req.json().catch(() => ({}));
+    const networkIds: string[] = Array.isArray(body.network_ids) ? body.network_ids : [];
+    for (const id of networkIds) await getNetwork(org.id, String(id));
+    const tags: string[] = Array.isArray(body.tags) ? body.tags.map(String) : [];
+    const maxUses = body.max_uses === undefined || body.max_uses === null ? null : Number(body.max_uses);
+    if (maxUses !== null && (!Number.isInteger(maxUses) || maxUses < 1)) throw bad("invalid_request", "max_uses");
+    const expiresIn = body.expires_in === undefined || body.expires_in === null ? null : Number(body.expires_in);
+    const key = `ftk_${randomToken(24)}`;
+    const id = uuid();
+    await exec(
+      db,
+      "INSERT INTO join_keys (id, org_id, key_hash, label, network_ids, tags, max_uses, expires_at, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+      id, org.id, await sha256Hex(key), str(body, "label") ?? "", JSON.stringify(networkIds), JSON.stringify(tags), maxUses,
+      expiresIn ? now() + expiresIn : null, user.id, now(),
+    );
+    await audit(org.id, user.id, "joinkey.create", "join_key", id);
+    return c.json({ id, key }, 201);
+  });
+
+  api.delete("/orgs/:org/join-keys/:id", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const res = await exec(db, "DELETE FROM join_keys WHERE id = ? AND org_id = ?", c.req.param("id"), org.id);
+    if (!res.meta.changes) throw notFound();
+    await audit(org.id, user.id, "joinkey.delete", "join_key", c.req.param("id"));
+    return c.json({ ok: true });
+  });
+
+  // ----------------------------------------------------------------- nodes
+  const nodeView = (n: any) => ({
+    id: n.id,
+    org_id: n.org_id,
+    owner_user_id: n.owner_user_id,
+    name: n.name,
+    status: n.status,
+    online: !!n.last_seen && n.last_seen > now() - ONLINE_WINDOW,
+    last_seen: n.last_seen,
+    os: n.os,
+    version: n.version,
+    public_addrs: json(n.public_addrs),
+    tags: json(n.tags),
+    allow_relay: !!n.allow_relay,
+    allow_terminal: !!n.allow_terminal,
+    max_terminals: n.max_terminals,
+    load: n.load,
+  });
+
+  api.get("/orgs/:org/nodes", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"));
+    const rows = await many(db, "SELECT * FROM nodes WHERE org_id = ? ORDER BY created_at", org.id);
+    return c.json({ nodes: rows.map(nodeView) });
+  });
+
+  async function getNode(orgId: string, id: string) {
+    const node = await one<any>(db, "SELECT * FROM nodes WHERE id = ? AND org_id = ?", id, orgId);
+    if (!node) throw notFound("node_not_found");
+    return node;
+  }
+
+  api.patch("/orgs/:org/nodes/:id", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const node = await getNode(org.id, c.req.param("id"));
+    const body = await c.req.json().catch(() => ({}));
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    const name = str(body, "name", { max: 100 });
+    if (name !== undefined) (sets.push("name = ?"), values.push(name));
+    const status = str(body, "status");
+    if (status !== undefined) {
+      if (!["active", "disabled"].includes(status)) throw bad("invalid_status");
+      sets.push("status = ?");
+      values.push(status);
+    }
+    for (const key of ["allow_relay", "allow_terminal"]) {
+      const v = flag(body, key);
+      if (v !== undefined) (sets.push(`${key} = ?`), values.push(v));
+    }
+    if (body.max_terminals !== undefined) {
+      if (body.max_terminals !== null && (!Number.isInteger(body.max_terminals) || body.max_terminals < 0)) throw bad("invalid_request", "max_terminals");
+      sets.push("max_terminals = ?");
+      values.push(body.max_terminals);
+    }
+    if (Array.isArray(body.tags)) (sets.push("tags = ?"), values.push(JSON.stringify(body.tags.map(String))));
+    if (sets.length) {
+      await exec(db, `UPDATE nodes SET ${sets.join(", ")} WHERE id = ?`, ...values, node.id);
+      await bump(org.id);
+      await audit(org.id, user.id, "node.update", "node", node.id, body);
+    }
+    return c.json(nodeView((await one(db, "SELECT * FROM nodes WHERE id = ?", node.id))!));
+  });
+
+  api.delete("/orgs/:org/nodes/:id", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const node = await getNode(org.id, c.req.param("id"));
+    await exec(db, "DELETE FROM nodes WHERE id = ?", node.id);
+    await bump(org.id);
+    await audit(org.id, user.id, "node.delete", "node", node.id);
+    return c.json({ ok: true });
+  });
+
+  api.post("/orgs/:org/nodes/:id/approve", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const node = await getNode(org.id, c.req.param("id"));
+    if (node.status !== "pending") throw bad("not_pending");
+    const body = await c.req.json().catch(() => ({}));
+    const owner = str(body, "owner_user_id");
+    if (owner && !(await one(db, "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?", org.id, owner))) throw bad("owner_not_member");
+    await exec(db, "UPDATE nodes SET status = 'active', owner_user_id = ? WHERE id = ?", owner ?? null, node.id);
+    for (const id of Array.isArray(body.network_ids) ? body.network_ids : []) {
+      await joinDevice("node", node.id, await getNetwork(org.id, String(id)));
+    }
+    await bump(org.id);
+    await audit(org.id, user.id, "node.approve", "node", node.id, { owner });
+    return c.json(nodeView((await one(db, "SELECT * FROM nodes WHERE id = ?", node.id))!));
+  });
+
+  api.post("/orgs/:org/nodes/:id/networks", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const node = await getNode(org.id, c.req.param("id"));
+    const body = await c.req.json().catch(() => ({}));
+    const network = await getNetwork(org.id, str(body, "network_id", { required: true })!);
+    const ip = await joinDevice("node", node.id, network, str(body, "ip"));
+    await bump(org.id);
+    await audit(org.id, user.id, "node.join", "node", node.id, { network: network.id, ip });
+    return c.json({ ip }, 201);
+  });
+
+  api.delete("/orgs/:org/nodes/:id/networks/:network", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const node = await getNode(org.id, c.req.param("id"));
+    await exec(db, "DELETE FROM node_networks WHERE node_id = ? AND network_id = ?", node.id, c.req.param("network"));
+    await bump(org.id);
+    await audit(org.id, user.id, "node.leave", "node", node.id, { network: c.req.param("network") });
+    return c.json({ ok: true });
+  });
+
+  // ------------------------------------------------------------- terminals
+  const terminalView = (t: any) => ({
+    id: t.id,
+    user_id: t.user_id,
+    org_id: t.org_id,
+    name: t.name,
+    protocol: t.protocol,
+    node_id: t.node_id,
+    status: t.status,
+    last_seen: t.last_seen,
+  });
+
+  api.get("/orgs/:org/terminals", async (c) => {
+    const { user, org, role } = await orgAccess(c, c.req.param("org"));
+    const all = NETWORK.includes(role);
+    const rows = all
+      ? await many(db, "SELECT * FROM terminals WHERE org_id = ? ORDER BY created_at", org.id)
+      : await many(db, "SELECT * FROM terminals WHERE org_id = ? AND user_id = ? ORDER BY created_at", org.id, user.id);
+    return c.json({ terminals: rows.map(terminalView) });
+  });
+
+  api.patch("/orgs/:org/terminals/:id", async (c) => {
+    const { user, org, role } = await orgAccess(c, c.req.param("org"));
+    const terminal = await one<any>(db, "SELECT * FROM terminals WHERE id = ? AND org_id = ?", c.req.param("id"), org.id);
+    if (!terminal) throw notFound("terminal_not_found");
+    const manager = NETWORK.includes(role);
+    if (!manager && terminal.user_id !== user.id) throw forbidden();
+    const body = await c.req.json().catch(() => ({}));
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    const name = str(body, "name", { max: 100 });
+    if (name !== undefined) (sets.push("name = ?"), values.push(name));
+    const status = str(body, "status");
+    if (status !== undefined) {
+      if (!["active", "disabled"].includes(status)) throw bad("invalid_status");
+      if (!manager) throw forbidden();
+      sets.push("status = ?");
+      values.push(status);
+    }
+    if (body.node_id !== undefined) {
+      if (!manager) throw forbidden();
+      if (body.node_id !== null) await getNode(org.id, String(body.node_id));
+      sets.push("node_id = ?");
+      values.push(body.node_id);
+    }
+    if (sets.length) {
+      await exec(db, `UPDATE terminals SET ${sets.join(", ")} WHERE id = ?`, ...values, terminal.id);
+      await bump(org.id);
+      await audit(org.id, user.id, "terminal.update", "terminal", terminal.id, body);
+    }
+    return c.json(terminalView((await one(db, "SELECT * FROM terminals WHERE id = ?", terminal.id))!));
+  });
+
+  api.delete("/orgs/:org/terminals/:id", async (c) => {
+    const { user, org, role } = await orgAccess(c, c.req.param("org"));
+    const terminal = await one<any>(db, "SELECT * FROM terminals WHERE id = ? AND org_id = ?", c.req.param("id"), org.id);
+    if (!terminal) throw notFound("terminal_not_found");
+    if (!NETWORK.includes(role) && terminal.user_id !== user.id) throw forbidden();
+    await exec(db, "DELETE FROM terminals WHERE id = ?", terminal.id);
+    await bump(org.id);
+    await audit(org.id, user.id, "terminal.delete", "terminal", terminal.id);
+    return c.json({ ok: true });
+  });
+
+  // ----------------------------------------------------------------- audit
+  api.get("/orgs/:org/audit", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"), AUDIT);
+    const limit = Math.min(Number(c.req.query("limit") ?? 50) || 50, 200);
+    const rows = await many(
+      db,
+      "SELECT id, actor_user_id, action, target_kind, target_id, detail, created_at FROM audit_logs WHERE org_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+      org.id, limit,
+    );
+    return c.json({ logs: rows.map((r) => ({ ...r, detail: json(r.detail, {}) })) });
+  });
+
+  // ------------------------------------------------------------ control v2
+  api.post("/control/v2/enroll", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const kind = str(body, "kind", { required: true });
+    const method = str(body, "method", { required: true });
+    if (kind !== "node" && kind !== "terminal") throw bad("invalid_kind");
+    const name = str(body, "name", { max: 100 }) ?? kind;
+    const publicKey = str(body, "public_key", { max: 256 }) ?? "";
+    const token = `ftd_${randomToken(32)}`;
+    const tokenHash = await sha256Hex(token);
+
+    let org: any;
+    let owner: UserRow | null = null;
+    let status = "active";
+    let joinKey: any = null;
+    let networkIds: string[] | null = null;
+
+    if (method === "join_key") {
+      if (kind !== "node") throw bad("join_key_nodes_only");
+      joinKey = await one<any>(db, "SELECT * FROM join_keys WHERE key_hash = ?", await sha256Hex(str(body, "join_key", { required: true })!));
+      if (!joinKey) throw new HttpError(401, "invalid_join_key");
+      if (joinKey.expires_at && joinKey.expires_at < now()) throw new HttpError(401, "join_key_expired");
+      if (joinKey.max_uses !== null && joinKey.used_count >= joinKey.max_uses) throw new HttpError(401, "join_key_exhausted");
+      org = await one<any>(db, "SELECT * FROM organizations WHERE id = ?", joinKey.org_id);
+      networkIds = json(joinKey.network_ids);
+    } else if (method === "user_login" || method === "replace") {
+      owner = await authenticate(str(body, "identifier", { required: true })!, str(body, "password", { required: true })!);
+      const orgId = str(body, "org_id", { required: true })!;
+      org = await one<any>(db, "SELECT * FROM organizations WHERE id = ?", orgId);
+      if (!org) throw notFound("org_not_found");
+      const member = owner.is_super_admin ? { role: "owner" } : await one<{ role: Role }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", org.id, owner.id);
+      if (!member) throw forbidden("not_a_member");
+      if (method === "user_login") {
+        const privileged = NETWORK.includes(member.role as Role);
+        if (kind === "node" && !org.self_enroll && !privileged) throw forbidden("self_enroll_disabled");
+        if (kind === "terminal") {
+          const count = (await one<{ n: number }>(db, "SELECT COUNT(*) AS n FROM terminals WHERE org_id = ? AND user_id = ?", org.id, owner.id))!.n;
+          if (count >= org.max_terminals_per_user) throw forbidden("terminal_quota_exceeded");
+        }
+      }
+    } else if (method === "pending") {
+      if (kind !== "node") throw bad("pending_nodes_only");
+      org = await one<any>(db, "SELECT * FROM organizations WHERE id = ?", str(body, "org_id", { required: true })!);
+      if (!org) throw notFound("org_not_found");
+      if (!org.allow_pending) throw forbidden("pending_disabled");
+      status = "pending";
+    } else {
+      throw bad("invalid_method");
+    }
+
+    if (method === "replace") {
+      const deviceId = str(body, "device_id", { required: true })!;
+      const table = kind === "node" ? "nodes" : "terminals";
+      const target = await one<any>(db, `SELECT * FROM ${table} WHERE id = ? AND org_id = ?`, deviceId, org.id);
+      if (!target) throw notFound("device_not_found");
+      const ownerId = kind === "node" ? target.owner_user_id : target.user_id;
+      const member = owner!.is_super_admin ? "owner" : (await one<{ role: Role }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", org.id, owner!.id))!.role;
+      if (ownerId !== owner!.id && !NETWORK.includes(member as Role)) throw forbidden("not_device_owner");
+      if (target.last_seen && target.last_seen > now() - ONLINE_WINDOW) throw new HttpError(409, "device_online");
+      await exec(db, `UPDATE ${table} SET token_hash = ?, public_key = ?, last_seen = NULL WHERE id = ?`, tokenHash, publicKey, deviceId);
+      await bump(org.id);
+      await audit(org.id, owner!.id, "device.replace", kind, deviceId);
+      return c.json({ device_id: deviceId, kind, org_id: org.id, status: target.status, device_token: token });
+    }
+
+    const id = uuid();
+    if (kind === "node") {
+      await exec(
+        db,
+        "INSERT INTO nodes (id, org_id, owner_user_id, name, token_hash, public_key, hardware_id, status, os, version, tags, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        id, org.id, owner?.id ?? null, name, tokenHash, publicKey, str(body, "hardware_id") ?? "", status,
+        str(body, "os") ?? "", str(body, "version") ?? "", joinKey?.tags ?? "[]", now(),
+      );
+      if (joinKey) await exec(db, "UPDATE join_keys SET used_count = used_count + 1 WHERE id = ?", joinKey.id);
+      for (const networkId of networkIds ?? []) {
+        const network = await one<any>(db, "SELECT * FROM networks WHERE id = ? AND org_id = ?", networkId, org.id);
+        if (network) await joinDevice("node", id, network);
+      }
+    } else {
+      await exec(
+        db,
+        "INSERT INTO terminals (id, user_id, org_id, name, token_hash, public_key, protocol, status, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        id, owner!.id, org.id, name, tokenHash, publicKey, "wireguard", status, now(),
+      );
+      const requested: string[] | null = Array.isArray(body.network_ids) ? body.network_ids.map(String) : null;
+      const networks = await many<any>(db, "SELECT * FROM networks WHERE org_id = ?", org.id);
+      for (const network of networks) {
+        if (requested && !requested.includes(network.id)) continue;
+        await joinDevice("terminal", id, network);
+      }
+    }
+    await bump(org.id);
+    await audit(org.id, owner?.id ?? null, "device.enroll", kind, id, { method });
+    return c.json({ device_id: id, kind, org_id: org.id, status, device_token: token }, 201);
+  });
+
+  async function deviceAuth(c: Context<{ Variables: Vars }>) {
+    const token = bearer(c);
+    if (!token) throw new HttpError(401, "unauthorized");
+    const hash = await sha256Hex(token);
+    const node = await one<any>(db, "SELECT * FROM nodes WHERE token_hash = ?", hash);
+    if (node) return { kind: "node" as const, device: node };
+    const terminal = await one<any>(db, "SELECT * FROM terminals WHERE token_hash = ?", hash);
+    if (terminal) return { kind: "terminal" as const, device: terminal };
+    throw new HttpError(401, "unauthorized");
+  }
+
+  async function scheduleTerminal(terminal: any): Promise<string | null> {
+    const nodes = await many<any>(
+      db,
+      "SELECT n.*, (SELECT COUNT(*) FROM terminals t WHERE t.node_id = n.id) AS terminals FROM nodes n WHERE n.org_id = ? AND n.status = 'active'",
+      terminal.org_id,
+    );
+    if (terminal.node_id) {
+      const current = nodes.find((n) => n.id === terminal.node_id);
+      if (current && current.last_seen && current.last_seen > now() - ONLINE_WINDOW) return current.id;
+    }
+    const picked = call<string | null>("scheduler.pick", {
+      strategy: { kind: "least_loaded" },
+      nodes: nodes.map((n) => ({
+        id: n.id,
+        online: !!n.last_seen && n.last_seen > now() - ONLINE_WINDOW,
+        allow_terminal: !!n.allow_terminal,
+        load: n.load,
+        terminals: n.id === terminal.node_id ? Math.max(0, n.terminals - 1) : n.terminals,
+        max_terminals: n.max_terminals ?? undefined,
+        lat: n.lat ?? undefined,
+        lon: n.lon ?? undefined,
+      })),
+    });
+    if (picked !== terminal.node_id) {
+      await exec(db, "UPDATE terminals SET node_id = ? WHERE id = ?", picked, terminal.id);
+      await bump(terminal.org_id);
+    }
+    return picked;
+  }
+
+  api.get("/control/v2/map", async (c) => {
+    const { kind, device } = await deviceAuth(c);
+    const table = kind === "node" ? "nodes" : "terminals";
+    await exec(db, `UPDATE ${table} SET last_seen = ? WHERE id = ?`, now(), device.id);
+    if (device.status === "pending") return c.json({ status: "pending" });
+    if (device.status === "disabled") throw forbidden("device_disabled");
+
+    let nodeId: string | null = null;
+    if (kind === "terminal") nodeId = await scheduleTerminal(device);
+    const org = (await one<any>(db, "SELECT revision FROM organizations WHERE id = ?", device.org_id))!;
+    const since = Number(c.req.query("since") ?? 0);
+    if (since && since === org.revision) return c.json({ changed: false, revision: org.revision });
+
+    const joined = await many<any>(
+      db,
+      kind === "node"
+        ? "SELECT n.*, x.ip FROM node_networks x JOIN networks n ON n.id = x.network_id WHERE x.node_id = ? ORDER BY n.name"
+        : "SELECT n.*, x.ip FROM terminal_networks x JOIN networks n ON n.id = x.network_id WHERE x.terminal_id = ? ORDER BY n.name",
+      device.id,
+    );
+    const networks = [];
+    for (const network of joined) {
+      const acl = (await one<any>(db, "SELECT * FROM acl_policies WHERE network_id = ?", network.id))!;
+      const routes = await many<any>(db, "SELECT cidr, kind, via_node_id, backup_node_id FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1", network.id);
+      const dns = await many(db, "SELECT name, type, value, ttl FROM dns_records WHERE network_id = ?", network.id);
+      const entry: any = {
+        id: network.id,
+        name: network.name,
+        cidr: network.cidr,
+        ip: network.ip,
+        discovery: !!network.discovery,
+        routes,
+        dns,
+        acl: { default_action: acl.default_action, rules: json(acl.rules) },
+      };
+      if (kind === "node") {
+        entry.network_name = network.network_name;
+        entry.network_secret = network.network_secret;
+        entry.peers = (
+          await many<any>(
+            db,
+            "SELECT n.id, n.name, n.public_addrs, x.ip FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.network_id = ? AND n.id != ? AND n.status = 'active'",
+            network.id, device.id,
+          )
+        ).map((p) => ({ id: p.id, name: p.name, ip: p.ip, endpoints: json(p.public_addrs) }));
+        entry.terminals = await many(
+          db,
+          "SELECT t.id, t.name, t.public_key, x.ip FROM terminal_networks x JOIN terminals t ON t.id = x.terminal_id WHERE x.network_id = ? AND t.node_id = ? AND t.status = 'active'",
+          network.id, device.id,
+        );
+      }
+      networks.push(entry);
+    }
+    const response: any = { changed: true, revision: org.revision, kind, device: { id: device.id, name: device.name, org_id: device.org_id }, networks };
+    if (kind === "terminal") {
+      const node = nodeId ? await one<any>(db, "SELECT id, name, public_key, public_addrs FROM nodes WHERE id = ?", nodeId) : null;
+      response.node = node ? { id: node.id, name: node.name, public_key: node.public_key, endpoints: json(node.public_addrs) } : null;
+    }
+    return c.json(response);
+  });
+
+  api.post("/control/v2/report", async (c) => {
+    const { kind, device } = await deviceAuth(c);
+    const body = await c.req.json().catch(() => ({}));
+    if (kind === "node") {
+      const sets = ["last_seen = ?"];
+      const values: unknown[] = [now()];
+      if (typeof body.load === "number" && body.load >= 0 && body.load <= 1) (sets.push("load = ?"), values.push(body.load));
+      if (Array.isArray(body.public_addrs)) (sets.push("public_addrs = ?"), values.push(JSON.stringify(body.public_addrs.map(String))));
+      if (typeof body.version === "string") (sets.push("version = ?"), values.push(body.version.slice(0, 64)));
+      if (typeof body.os === "string") (sets.push("os = ?"), values.push(body.os.slice(0, 64)));
+      if (typeof body.lat === "number") (sets.push("lat = ?"), values.push(body.lat));
+      if (typeof body.lon === "number") (sets.push("lon = ?"), values.push(body.lon));
+      const addrsChanged = Array.isArray(body.public_addrs) && JSON.stringify(body.public_addrs.map(String)) !== device.public_addrs;
+      await exec(db, `UPDATE nodes SET ${sets.join(", ")} WHERE id = ?`, ...values, device.id);
+      if (addrsChanged) await bump(device.org_id);
+    } else {
+      await exec(db, "UPDATE terminals SET last_seen = ? WHERE id = ?", now(), device.id);
+    }
+    const org = (await one<any>(db, "SELECT revision FROM organizations WHERE id = ?", device.org_id))!;
+    return c.json({ ok: true, revision: org.revision });
+  });
+
+  app.route("/api/platform/v1", api);
+  return app;
+}

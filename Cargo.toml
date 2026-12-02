@@ -5,6 +5,8 @@ members = [
     "easytier-proto",
     "easytier",
     "easytier-web",
+    "platform/domain",
+    "platform/server",
     "easytier-gui/src-tauri",
     "easytier-contrib/easytier-mini",
     "easytier-contrib/easytier-ffi",

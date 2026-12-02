@@ -1,0 +1,413 @@
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::HeaderMap,
+};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+use crate::{
+    App,
+    access::*,
+    p,
+    util::*,
+};
+
+pub async fn register(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Out {
+    let b = body(&bytes);
+    let email = str_opt(&b, "email", 256)?.map(|e| e.to_lowercase());
+    let username = str_opt(&b, "username", 64)?.map(|u| u.to_lowercase());
+    let password = str_req(&b, "password", 256)?;
+    if email.is_none() && username.is_none() {
+        return Err(bad("invalid_request").msg("email or username is required"));
+    }
+    if let Some(email) = &email {
+        let valid = email.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && !email.contains(char::is_whitespace) && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
+        });
+        if !valid {
+            return Err(bad("invalid_email"));
+        }
+    }
+    if let Some(username) = &username {
+        let valid = (3..=64).contains(&username.len())
+            && username.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'));
+        if !valid {
+            return Err(bad("invalid_username"));
+        }
+    }
+    if password.chars().count() < 8 {
+        return Err(bad("weak_password").msg("password must be at least 8 characters"));
+    }
+
+    let total = i(&first(&app.pool, "SELECT COUNT(*) AS n FROM users", p![]).await?.unwrap(), "n");
+    let policy = first(&app.pool, "SELECT value FROM settings WHERE key = 'registration'", p![])
+        .await?
+        .map(|v| s(&v, "value").to_string())
+        .unwrap_or_else(|| "open".into());
+    let invite = match str_opt(&b, "invite_code", 256)? {
+        Some(code) => Some(usable_invite(&app, &code).await?),
+        None => None,
+    };
+    if total > 0 && policy == "closed" {
+        return Err(forbidden("registration_closed"));
+    }
+    if total > 0 && policy == "invite_only" && invite.is_none() {
+        return Err(forbidden("invite_required"));
+    }
+    if let Some(email) = &email {
+        if exists(&app.pool, "SELECT 1 FROM users WHERE email = ?", p![email]).await? {
+            return Err(conflict("email_taken"));
+        }
+    }
+    if let Some(username) = &username {
+        if exists(&app.pool, "SELECT 1 FROM users WHERE username = ?", p![username]).await? {
+            return Err(conflict("username_taken"));
+        }
+    }
+
+    let id = uuid();
+    let display = str_opt(&b, "display_name", 256)?.or_else(|| username.clone()).or_else(|| email.clone()).unwrap_or_default();
+    run(
+        &app.pool,
+        "INSERT INTO users (id, email, username, password_hash, display_name, is_super_admin, created_at) VALUES (?,?,?,?,?,?,?)",
+        p![&id, email, username, hash_password(&password), display, if total == 0 { 1 } else { 0 }, now()],
+    )
+    .await?;
+    if let Some(invite) = &invite {
+        consume_invite(&app, invite, &id).await?;
+    }
+    let user = first(&app.pool, "SELECT * FROM users WHERE id = ?", p![&id]).await?.unwrap();
+    let token = create_session(&app, &id, &headers).await?;
+    created(json!({ "token": token, "user": public_user(&user) }))
+}
+
+async fn create_session(app: &App, user_id: &str, headers: &HeaderMap) -> Res<String> {
+    let token = random_token(32);
+    let agent: String = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").chars().take(200).collect();
+    run(
+        &app.pool,
+        "INSERT INTO sessions (token_hash, user_id, expires_at, created_at, user_agent) VALUES (?,?,?,?,?)",
+        p![sha256_hex(&token), user_id, now() + SESSION_TTL, now(), agent],
+    )
+    .await?;
+    Ok(token)
+}
+
+pub async fn authenticate(app: &App, identifier: &str, password: &str) -> Res<Value> {
+    let lowered = identifier.to_lowercase();
+    let user = first(
+        &app.pool,
+        "SELECT * FROM users WHERE (email = ? OR username = ? OR phone = ?) AND status = 'active'",
+        p![&lowered, &lowered, identifier],
+    )
+    .await?;
+    match user {
+        Some(user) if verify_password(password, user["password_hash"].as_str()) => Ok(user),
+        _ => Err(unauthorized("invalid_credentials")),
+    }
+}
+
+pub async fn login(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Out {
+    let b = body(&bytes);
+    let user = authenticate(&app, &str_req(&b, "identifier", 256)?, &str_req(&b, "password", 256)?).await?;
+    let token = create_session(&app, s(&user, "id"), &headers).await?;
+    ok(json!({ "token": token, "user": public_user(&user) }))
+}
+
+pub async fn logout(State(app): State<App>, headers: HeaderMap) -> Out {
+    let c = ctx(&app, &headers).await?;
+    if let Some(session) = &c.session {
+        run(&app.pool, "DELETE FROM sessions WHERE token_hash = ?", p![session]).await?;
+    }
+    ok(json!({ "ok": true }))
+}
+
+pub async fn me(State(app): State<App>, headers: HeaderMap) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let user = c.user()?;
+    let rows = if i(user, "is_super_admin") != 0 {
+        all(&app.pool, "SELECT o.*, 'owner' AS role FROM organizations o ORDER BY o.name", p![]).await?
+    } else {
+        all(
+            &app.pool,
+            "SELECT o.*, m.role FROM org_members m JOIN organizations o ON o.id = m.org_id WHERE m.user_id = ? ORDER BY o.name",
+            p![s(user, "id")],
+        )
+        .await?
+    };
+    let orgs: Vec<Value> = rows
+        .iter()
+        .map(|o| {
+            let mut view = org_view(o);
+            view["role"] = o["role"].clone();
+            view
+        })
+        .collect();
+    ok(json!({ "user": public_user(user), "orgs": orgs }))
+}
+
+// ---------------------------------------------------------- organizations
+
+pub async fn discover(State(app): State<App>, Query(q): Query<HashMap<String, String>>) -> Out {
+    let q = q.get("q").map(|v| v.trim().to_lowercase()).unwrap_or_default();
+    let like = format!("%{q}%");
+    let rows = all(
+        &app.pool,
+        "SELECT * FROM organizations WHERE (hidden = 0 AND (? = '' OR lower(name) LIKE ? OR slug LIKE ?)) OR slug = ? ORDER BY name LIMIT 50",
+        p![&q, &like, &like, &q],
+    )
+    .await?;
+    let orgs: Vec<Value> = rows
+        .iter()
+        .map(|o| json!({ "id": o["id"], "slug": o["slug"], "name": o["name"], "self_enroll": i(o, "self_enroll") != 0, "allow_pending": i(o, "allow_pending") != 0 }))
+        .collect();
+    ok(json!({ "orgs": orgs }))
+}
+
+pub async fn create_org(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let user = c.user()?;
+    let b = body(&bytes);
+    let name = str_req(&b, "name", 100)?;
+    let slug = str_req(&b, "slug", 48)?.to_lowercase();
+    let valid = slug.len() >= 2
+        && slug.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !valid {
+        return Err(bad("invalid_slug"));
+    }
+    if exists(&app.pool, "SELECT 1 FROM organizations WHERE slug = ?", p![&slug]).await? {
+        return Err(conflict("slug_taken"));
+    }
+    let id = uuid();
+    batch(
+        &app.pool,
+        vec![
+            (
+                "INSERT INTO organizations (id, slug, name, hidden, self_enroll, allow_pending, created_at) VALUES (?,?,?,?,?,?,?)",
+                p![&id, &slug, name, flag(&b, "hidden")?.unwrap_or(0), flag(&b, "self_enroll")?.unwrap_or(0), flag(&b, "allow_pending")?.unwrap_or(0), now()],
+            ),
+            ("INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?,?,?,?)", p![&id, s(user, "id"), "owner", now()]),
+        ],
+    )
+    .await?;
+    audit(&app, Some(&id), Some(s(user, "id")), "org.create", "org", &id, json!({})).await?;
+    let org = first(&app.pool, "SELECT * FROM organizations WHERE id = ?", p![&id]).await?.unwrap();
+    created(org_view(&org))
+}
+
+pub async fn get_org(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, None).await?;
+    let mut view = org_view(&a.org);
+    view["role"] = json!(a.role);
+    ok(view)
+}
+
+pub async fn patch_org(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>, bytes: Bytes) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(MANAGE)).await?;
+    let b = body(&bytes);
+    let mut sets: Vec<String> = vec![];
+    let mut values: Vec<P> = vec![];
+    if let Some(name) = str_opt(&b, "name", 100)? {
+        sets.push("name = ?".into());
+        values.push(name.into());
+    }
+    for key in ["hidden", "self_enroll", "allow_pending"] {
+        if let Some(v) = flag(&b, key)? {
+            sets.push(format!("{key} = ?"));
+            values.push(v.into());
+        }
+    }
+    if !b["max_terminals_per_user"].is_null() {
+        let n = b["max_terminals_per_user"].as_i64().filter(|n| (0..=10000).contains(n));
+        let Some(n) = n else { return Err(bad("invalid_request").msg("max_terminals_per_user")) };
+        sets.push("max_terminals_per_user = ?".into());
+        values.push(n.into());
+    }
+    if !sets.is_empty() {
+        values.push(s(&a.org, "id").into());
+        run(&app.pool, &format!("UPDATE organizations SET {}, revision = revision + 1 WHERE id = ?", sets.join(", ")), values).await?;
+        audit(&app, Some(s(&a.org, "id")), Some(s(&a.user, "id")), "org.update", "org", s(&a.org, "id"), b.clone()).await?;
+    }
+    let org = first(&app.pool, "SELECT * FROM organizations WHERE id = ?", p![s(&a.org, "id")]).await?.unwrap();
+    ok(org_view(&org))
+}
+
+// --------------------------------------------------------------- members
+
+pub async fn list_members(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, None).await?;
+    let rows = all(
+        &app.pool,
+        "SELECT u.id, u.email, u.username, u.display_name, m.role, m.created_at FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? ORDER BY m.created_at",
+        p![s(&a.org, "id")],
+    )
+    .await?;
+    ok(json!({ "members": rows }))
+}
+
+async fn owner_count(app: &App, org_id: &str) -> Res<i64> {
+    Ok(i(&first(&app.pool, "SELECT COUNT(*) AS n FROM org_members WHERE org_id = ? AND role = 'owner'", p![org_id]).await?.unwrap(), "n"))
+}
+
+pub async fn patch_member(State(app): State<App>, headers: HeaderMap, Path((org, user)): Path<(String, String)>, bytes: Bytes) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(MANAGE)).await?;
+    let b = body(&bytes);
+    let role = str_req(&b, "role", 64)?;
+    if !ROLES.contains(&role.as_str()) {
+        return Err(bad("invalid_role"));
+    }
+    let org_id = s(&a.org, "id").to_string();
+    let current = first(&app.pool, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", p![&org_id, &user])
+        .await?
+        .ok_or_else(|| not_found("member_not_found"))?;
+    if s(&current, "role") == "owner" && role != "owner" && owner_count(&app, &org_id).await? <= 1 {
+        return Err(bad("last_owner"));
+    }
+    run(&app.pool, "UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?", p![&role, &org_id, &user]).await?;
+    audit(&app, Some(&org_id), Some(s(&a.user, "id")), "member.role", "user", &user, json!({ "role": role })).await?;
+    ok(json!({ "ok": true }))
+}
+
+pub async fn delete_member(State(app): State<App>, headers: HeaderMap, Path((org, user)): Path<(String, String)>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(MANAGE)).await?;
+    let org_id = s(&a.org, "id").to_string();
+    let current = first(&app.pool, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", p![&org_id, &user])
+        .await?
+        .ok_or_else(|| not_found("member_not_found"))?;
+    if s(&current, "role") == "owner" && owner_count(&app, &org_id).await? <= 1 {
+        return Err(bad("last_owner"));
+    }
+    batch(
+        &app.pool,
+        vec![
+            ("DELETE FROM org_members WHERE org_id = ? AND user_id = ?", p![&org_id, &user]),
+            ("DELETE FROM terminals WHERE org_id = ? AND user_id = ?", p![&org_id, &user]),
+            ("UPDATE nodes SET owner_user_id = NULL WHERE org_id = ? AND owner_user_id = ?", p![&org_id, &user]),
+        ],
+    )
+    .await?;
+    bump(&app, &org_id).await?;
+    audit(&app, Some(&org_id), Some(s(&a.user, "id")), "member.remove", "user", &user, json!({})).await?;
+    ok(json!({ "ok": true }))
+}
+
+// ----------------------------------------------------------- invitations
+
+async fn usable_invite(app: &App, code: &str) -> Res<Value> {
+    let invite = first(&app.pool, "SELECT * FROM invitations WHERE code = ?", p![code]).await?.ok_or_else(|| bad("invalid_invite"))?;
+    if invite["expires_at"].as_i64().is_some_and(|t| t < now()) {
+        return Err(bad("invite_expired"));
+    }
+    if i(&invite, "used_count") >= i(&invite, "max_uses") {
+        return Err(bad("invite_exhausted"));
+    }
+    Ok(invite)
+}
+
+async fn consume_invite(app: &App, invite: &Value, user_id: &str) -> Res<()> {
+    if exists(&app.pool, "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?", p![s(invite, "org_id"), user_id]).await? {
+        return Ok(());
+    }
+    batch(
+        &app.pool,
+        vec![
+            ("INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?,?,?,?)", p![s(invite, "org_id"), user_id, s(invite, "role"), now()]),
+            ("UPDATE invitations SET used_count = used_count + 1 WHERE id = ?", p![s(invite, "id")]),
+        ],
+    )
+    .await?;
+    audit(app, Some(s(invite, "org_id")), Some(user_id), "invite.accept", "invitation", s(invite, "id"), json!({})).await
+}
+
+pub async fn create_invitation(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>, bytes: Bytes) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(MANAGE)).await?;
+    let b = body(&bytes);
+    let kind = str_opt(&b, "kind", 16)?.unwrap_or_else(|| "code".into());
+    if !["code", "link", "email", "phone"].contains(&kind.as_str()) {
+        return Err(bad("invalid_kind"));
+    }
+    let target = str_opt(&b, "target", 256)?;
+    if (kind == "email" || kind == "phone") && target.is_none() {
+        return Err(bad("invalid_request").msg("target is required"));
+    }
+    let role = str_opt(&b, "role", 64)?.unwrap_or_else(|| "member".into());
+    if !ROLES.contains(&role.as_str()) || role == "owner" {
+        return Err(bad("invalid_role"));
+    }
+    let max_uses = if b["max_uses"].is_null() { 1 } else { b["max_uses"].as_i64().filter(|n| (1..=100000).contains(n)).ok_or_else(|| bad("invalid_request").msg("max_uses"))? };
+    let expires_in = if b["expires_in"].is_null() { 7 * 86400 } else { b["expires_in"].as_i64().unwrap_or(0) };
+    let id = uuid();
+    let code = random_token(12);
+    let org_id = s(&a.org, "id").to_string();
+    let expires_at = if expires_in > 0 { P::I(now() + expires_in) } else { P::N };
+    run(
+        &app.pool,
+        "INSERT INTO invitations (id, org_id, code, kind, target, role, max_uses, expires_at, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        vec![id.clone().into(), org_id.clone().into(), code.clone().into(), kind.clone().into(), target.clone().into(), role.clone().into(), max_uses.into(), expires_at, s(&a.user, "id").into(), now().into()],
+    )
+    .await?;
+    audit(&app, Some(&org_id), Some(s(&a.user, "id")), "invite.create", "invitation", &id, json!({ "kind": kind, "role": role })).await?;
+    created(json!({ "id": id, "code": code, "kind": kind, "target": target, "role": role, "max_uses": max_uses, "link": format!("/join/{code}") }))
+}
+
+pub async fn list_invitations(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(MANAGE)).await?;
+    let rows = all(
+        &app.pool,
+        "SELECT id, code, kind, target, role, max_uses, used_count, expires_at, created_at FROM invitations WHERE org_id = ? ORDER BY created_at DESC",
+        p![s(&a.org, "id")],
+    )
+    .await?;
+    ok(json!({ "invitations": rows }))
+}
+
+pub async fn delete_invitation(State(app): State<App>, headers: HeaderMap, Path((org, id)): Path<(String, String)>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(MANAGE)).await?;
+    let changed = run(&app.pool, "DELETE FROM invitations WHERE id = ? AND org_id = ?", p![&id, s(&a.org, "id")]).await?;
+    if changed == 0 {
+        return Err(not_found("not_found"));
+    }
+    audit(&app, Some(s(&a.org, "id")), Some(s(&a.user, "id")), "invite.delete", "invitation", &id, json!({})).await?;
+    ok(json!({ "ok": true }))
+}
+
+pub async fn accept_invitation(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let user = c.user()?;
+    let b = body(&bytes);
+    let invite = usable_invite(&app, &str_req(&b, "code", 256)?).await?;
+    consume_invite(&app, &invite, s(user, "id")).await?;
+    let org = first(&app.pool, "SELECT * FROM organizations WHERE id = ?", p![s(&invite, "org_id")]).await?.unwrap();
+    ok(json!({ "org": org_view(&org), "role": invite["role"] }))
+}
+
+pub async fn audit_log(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>, Query(q): Query<HashMap<String, String>>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(AUDIT)).await?;
+    let limit = q.get("limit").and_then(|v| v.parse::<i64>().ok()).filter(|n| *n > 0).unwrap_or(50).min(200);
+    let rows = all(
+        &app.pool,
+        "SELECT id, actor_user_id, action, target_kind, target_id, detail, created_at FROM audit_logs WHERE org_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        p![s(&a.org, "id"), limit],
+    )
+    .await?;
+    let logs: Vec<Value> = rows
+        .into_iter()
+        .map(|mut r| {
+            r["detail"] = serde_json::from_str(s(&r, "detail")).unwrap_or_else(|_| json!({}));
+            r
+        })
+        .collect();
+    ok(json!({ "logs": logs }))
+}
+
