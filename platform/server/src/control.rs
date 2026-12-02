@@ -188,6 +188,7 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
         return ok(json!({ "device_id": device_id, "kind": kind, "org_id": org_id, "status": target["status"], "device_token": token }));
     }
 
+    crate::billing::enforce_quota(&app, &org_id, if kind == "node" { "nodes" } else { "terminals" }).await?;
     let id = uuid();
     if kind == "node" {
         let tags = join_key.as_ref().map(|k| s(k, "tags").to_string()).unwrap_or_else(|| "[]".into());

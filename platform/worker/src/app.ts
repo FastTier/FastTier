@@ -16,6 +16,7 @@ const ROLES: Role[] = ["owner", "admin", "network_admin", "billing_admin", "audi
 const MANAGE: Role[] = ["owner", "admin"];
 const NETWORK: Role[] = [...MANAGE, "network_admin"];
 const AUDIT: Role[] = [...MANAGE, "auditor"];
+const BILLING: Role[] = [...MANAGE, "billing_admin"];
 const ONLINE_WINDOW = 90;
 const SESSION_TTL = 30 * 86400;
 /** Longest a long-poll or event stream stays open; clients simply reconnect. */
@@ -456,6 +457,7 @@ export function createApp(deps: Deps) {
     const overlaps = call<string[]>("ipam.overlaps", { cidr, others: existing.map((n) => n.cidr) });
     if (overlaps.length) throw bad("cidr_overlap", `overlaps ${overlaps.join(", ")}`);
     if (await one(db, "SELECT 1 FROM networks WHERE org_id = ? AND name = ?", org.id, name)) throw new HttpError(409, "name_taken");
+    await enforceQuota(org.id, "networks");
     const id = uuid();
     await db.batch([
       db.prepare(
@@ -892,6 +894,266 @@ export function createApp(deps: Deps) {
     return c.json({ logs: rows.map((r) => ({ ...r, detail: json(r.detail, {}) })) });
   });
 
+  // ----------------------------------------------------------------- billing
+  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements"];
+  const cents = (value: unknown, key: string, min = 0) => {
+    if (!Number.isInteger(value) || (value as number) < min || (value as number) > 10 ** 12) throw bad("invalid_request", `${key} must be an integer >= ${min}`);
+    return value as number;
+  };
+  const requireSuper = (c: Context<{ Variables: Vars }>) => {
+    const user = requireUser(c);
+    if (!user.is_super_admin) throw forbidden();
+    return user;
+  };
+  const setting = async (key: string) => (await one<{ value: string }>(db, "SELECT value FROM settings WHERE key = ?", key))?.value ?? null;
+
+  /** Plans, add-ons and the free-tier default merged into one set of quotas. */
+  async function entitlementsOf(orgId: string): Promise<Record<string, any>> {
+    const subs = await many<any>(
+      db,
+      "SELECT s.qty, p.kind, p.payload FROM subscriptions s JOIN products p ON p.id = s.product_id WHERE s.org_id = ? AND (s.expires_at IS NULL OR s.expires_at > ?)",
+      orgId, now(),
+    );
+    const plans: unknown[] = [json((await setting("billing_default_entitlements")) ?? "{}", {})];
+    const addons: unknown[] = [];
+    for (const sub of subs) {
+      const payload = json(sub.payload, {});
+      if (sub.kind === "plan") for (let i = 0; i < sub.qty; i++) plans.push(payload);
+      else addons.push({ ...payload, qty: sub.qty });
+    }
+    return call("pricing.entitlements", { plans, addons });
+  }
+
+  const enforcing = async () => (await setting("billing_enforce")) === "1";
+
+  async function enforceQuota(orgId: string, resource: "networks" | "nodes" | "terminals") {
+    if (!(await enforcing())) return;
+    const quota = (await entitlementsOf(orgId))[resource];
+    if (quota === "unlimited") return;
+    const used = (await one<{ n: number }>(db, `SELECT COUNT(*) AS n FROM ${resource} WHERE org_id = ?`, orgId))!.n;
+    if (used >= quota) throw new HttpError(402, "quota_exceeded", `the ${resource} allowance of ${quota} is used up`);
+  }
+
+  const balanceOf = async (orgId: string) => (await one<{ balance_cents: number }>(db, "SELECT balance_cents FROM wallets WHERE org_id = ?", orgId))?.balance_cents ?? 0;
+
+  /** Moves money in or out of an organization's wallet and records the ledger entry. */
+  async function moveMoney(orgId: string, delta: number, kind: string, ref = "", note = "") {
+    if (delta > 0) {
+      await exec(
+        db,
+        "INSERT INTO wallets (org_id, balance_cents, updated_at) VALUES (?,?,?) ON CONFLICT(org_id) DO UPDATE SET balance_cents = balance_cents + excluded.balance_cents, updated_at = excluded.updated_at",
+        orgId, delta, now(),
+      );
+    } else {
+      const changed = await exec(db, "UPDATE wallets SET balance_cents = balance_cents + ?, updated_at = ? WHERE org_id = ? AND balance_cents + ? >= 0", delta, now(), orgId, delta);
+      if (changed.meta.changes === 0) throw new HttpError(402, "insufficient_balance");
+    }
+    const balance = await balanceOf(orgId);
+    await exec(db, "INSERT INTO wallet_ledger (id, org_id, delta_cents, balance_after, kind, ref, note, created_at) VALUES (?,?,?,?,?,?,?,?)", uuid(), orgId, delta, balance, kind, ref, note.slice(0, 200), now());
+    return balance;
+  }
+
+  const productView = (p: any) => ({
+    id: p.id, code: p.code, kind: p.kind, name: p.name, description: p.description,
+    price_cents: p.price_cents, months: p.months, payload: json(p.payload, {}), active: !!p.active, sort: p.sort,
+  });
+
+  function checkPayload(kind: string, payload: any) {
+    if (!payload || typeof payload !== "object") throw bad("invalid_request", "payload");
+    if (kind === "plan") call("pricing.entitlements", { plans: [payload] });
+    else call("pricing.entitlements", { plans: [], addons: [{ ...payload, qty: 1 }] });
+  }
+
+  api.get("/billing/products", async (c) => {
+    requireUser(c);
+    return c.json({ products: (await many(db, "SELECT * FROM products WHERE active = 1 ORDER BY sort, price_cents")).map(productView) });
+  });
+
+  api.get("/admin/products", async (c) => {
+    requireSuper(c);
+    return c.json({ products: (await many(db, "SELECT * FROM products ORDER BY sort, price_cents")).map(productView) });
+  });
+
+  api.post("/admin/products", async (c) => {
+    const user = requireSuper(c);
+    const body = await c.req.json().catch(() => ({}));
+    const code = str(body, "code", { required: true, max: 40 })!;
+    if (!/^[a-z0-9][a-z0-9_-]{1,39}$/.test(code)) throw bad("invalid_request", "code");
+    const kind = str(body, "kind", { required: true })!;
+    if (kind !== "plan" && kind !== "addon") throw bad("invalid_kind");
+    checkPayload(kind, body.payload);
+    if (await one(db, "SELECT 1 FROM products WHERE code = ?", code)) throw new HttpError(409, "code_taken");
+    const id = uuid();
+    await exec(
+      db,
+      "INSERT INTO products (id, code, kind, name, description, price_cents, months, payload, active, sort, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+      id, code, kind, str(body, "name", { required: true, max: 100 })!, str(body, "description", { max: 500 }) ?? "",
+      cents(body.price_cents, "price_cents"), cents(body.months ?? 1, "months"), JSON.stringify(body.payload),
+      flag(body, "active") ?? 1, cents(body.sort ?? 0, "sort"), now(),
+    );
+    await audit(null, user.id, "product.create", "product", id, { code });
+    return c.json(productView((await one(db, "SELECT * FROM products WHERE id = ?", id))!), 201);
+  });
+
+  api.patch("/admin/products/:id", async (c) => {
+    const user = requireSuper(c);
+    const product = await one<any>(db, "SELECT * FROM products WHERE id = ?", c.req.param("id"));
+    if (!product) throw notFound("product_not_found");
+    const body = await c.req.json().catch(() => ({}));
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    const name = str(body, "name", { max: 100 });
+    if (name !== undefined) (sets.push("name = ?"), values.push(name));
+    if (body.description !== undefined) (sets.push("description = ?"), values.push(str(body, "description", { max: 500 }) ?? ""));
+    if (body.price_cents !== undefined) (sets.push("price_cents = ?"), values.push(cents(body.price_cents, "price_cents")));
+    if (body.sort !== undefined) (sets.push("sort = ?"), values.push(cents(body.sort, "sort")));
+    const active = flag(body, "active");
+    if (active !== undefined) (sets.push("active = ?"), values.push(active));
+    if (sets.length) await exec(db, `UPDATE products SET ${sets.join(", ")} WHERE id = ?`, ...values, product.id);
+    await audit(null, user.id, "product.update", "product", product.id);
+    return c.json(productView((await one(db, "SELECT * FROM products WHERE id = ?", product.id))!));
+  });
+
+  api.get("/admin/settings", async (c) => {
+    requireSuper(c);
+    const rows = await many<{ key: string; value: string }>(db, "SELECT key, value FROM settings");
+    return c.json({ settings: Object.fromEntries(rows.filter((r) => SETTINGS.includes(r.key)).map((r) => [r.key, r.value])) });
+  });
+
+  api.put("/admin/settings", async (c) => {
+    const user = requireSuper(c);
+    const body = await c.req.json().catch(() => ({}));
+    const key = str(body, "key", { required: true })!;
+    const value = str(body, "value", { required: true, max: 2000 })!;
+    if (!SETTINGS.includes(key)) throw bad("invalid_setting");
+    if (key === "registration" && !["open", "closed", "invite_only"].includes(value)) throw bad("invalid_request", "value");
+    if (key === "billing_enforce" && !["0", "1"].includes(value)) throw bad("invalid_request", "value");
+    if (key === "billing_default_entitlements") call("pricing.entitlements", { plans: [json(value, null)] });
+    await exec(db, "INSERT INTO settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value);
+    await audit(null, user.id, "setting.update", "setting", key, { value });
+    return c.json({ key, value });
+  });
+
+  api.post("/admin/orgs/:org/wallet", async (c) => {
+    const user = requireSuper(c);
+    const org = await one<any>(db, "SELECT id FROM organizations WHERE id = ?", c.req.param("org"));
+    if (!org) throw notFound("org_not_found");
+    const body = await c.req.json().catch(() => ({}));
+    const delta = cents(body.cents, "cents", -(10 ** 12));
+    if (delta === 0) throw bad("invalid_request", "cents must not be zero");
+    const balance = await moveMoney(org.id, delta, "adjust", user.id, str(body, "note", { max: 200 }) ?? "");
+    await audit(org.id, user.id, "wallet.adjust", "wallet", org.id, { cents: delta });
+    return c.json({ balance_cents: balance });
+  });
+
+  api.get("/admin/redeem-codes", async (c) => {
+    requireSuper(c);
+    return c.json({ codes: await many(db, "SELECT id, cents, max_uses, used_count, expires_at, note, created_at FROM redeem_codes ORDER BY created_at DESC LIMIT 200") });
+  });
+
+  api.post("/admin/redeem-codes", async (c) => {
+    const user = requireSuper(c);
+    const body = await c.req.json().catch(() => ({}));
+    const value = cents(body.cents, "cents", 1);
+    const maxUses = cents(body.max_uses ?? 1, "max_uses", 1);
+    const expiresIn = body.expires_in === undefined ? null : cents(body.expires_in, "expires_in", 1);
+    const code = str(body, "code", { max: 64 }) ?? `FTR-${randomToken(8).toUpperCase()}`;
+    const hash = await sha256Hex(code);
+    if (await one(db, "SELECT 1 FROM redeem_codes WHERE code_hash = ?", hash)) throw new HttpError(409, "code_taken");
+    const id = uuid();
+    await exec(
+      db,
+      "INSERT INTO redeem_codes (id, code_hash, cents, max_uses, expires_at, note, created_by, created_at) VALUES (?,?,?,?,?,?,?,?)",
+      id, hash, value, maxUses, expiresIn ? now() + expiresIn : null, str(body, "note", { max: 200 }) ?? "", user.id, now(),
+    );
+    await audit(null, user.id, "redeem_code.create", "redeem_code", id, { cents: value });
+    return c.json({ id, code, cents: value, max_uses: maxUses }, 201);
+  });
+
+  api.delete("/admin/redeem-codes/:id", async (c) => {
+    const user = requireSuper(c);
+    const changed = await exec(db, "DELETE FROM redeem_codes WHERE id = ?", c.req.param("id"));
+    if (changed.meta.changes === 0) throw notFound();
+    await audit(null, user.id, "redeem_code.delete", "redeem_code", c.req.param("id"));
+    return c.json({ ok: true });
+  });
+
+  api.get("/orgs/:org/billing", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"), BILLING);
+    const used = async (table: string) => (await one<{ n: number }>(db, `SELECT COUNT(*) AS n FROM ${table} WHERE org_id = ?`, org.id))!.n;
+    const subs = await many<any>(
+      db,
+      "SELECT s.id, s.product_id, p.name AS product_name, p.kind, s.qty, s.starts_at, s.expires_at FROM subscriptions s JOIN products p ON p.id = s.product_id WHERE s.org_id = ? ORDER BY s.created_at DESC",
+      org.id,
+    );
+    return c.json({
+      balance_cents: await balanceOf(org.id),
+      enforce: await enforcing(),
+      entitlements: await entitlementsOf(org.id),
+      usage: { networks: await used("networks"), nodes: await used("nodes"), terminals: await used("terminals") },
+      subscriptions: subs.map((s) => ({ ...s, active: s.expires_at === null || s.expires_at > now() })),
+    });
+  });
+
+  api.get("/orgs/:org/billing/ledger", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"), BILLING);
+    const limit = Math.min(200, Math.max(1, Number(c.req.query("limit") ?? 50) || 50));
+    return c.json({ entries: await many(db, "SELECT id, delta_cents, balance_after, kind, ref, note, created_at FROM wallet_ledger WHERE org_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?", org.id, limit) });
+  });
+
+  api.get("/orgs/:org/billing/orders", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"), BILLING);
+    return c.json({ orders: await many(db, "SELECT id, product_id, product_name, qty, periods, subtotal_cents, discount_cents, total_cents, status, created_at FROM orders WHERE org_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 100", org.id) });
+  });
+
+  api.post("/orgs/:org/billing/purchase", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), BILLING);
+    const body = await c.req.json().catch(() => ({}));
+    const product = await one<any>(db, "SELECT * FROM products WHERE id = ? AND active = 1", str(body, "product_id", { required: true })!);
+    if (!product) throw notFound("product_not_found");
+    const qty = cents(body.qty ?? 1, "qty", 1);
+    const periods = cents(body.periods ?? 1, "periods", 1);
+    if (qty > 1000 || periods > 120) throw bad("invalid_request", "qty or periods too large");
+    if (product.kind === "plan" && qty !== 1) throw bad("invalid_request", "plans are bought one at a time");
+    if (product.months === 0 && periods !== 1) throw bad("invalid_request", "one-off products have a single period");
+    const quote = call<{ subtotal_cents: number; discount_cents: number; total_cents: number }>("pricing.quote", {
+      items: [{ unit_cents: product.price_cents, qty, months: product.months > 0 ? periods : 1 }],
+    });
+
+    const orderId = uuid();
+    if (quote.total_cents > 0) await moveMoney(org.id, -quote.total_cents, "purchase", orderId, product.name);
+    const start = now();
+    try {
+      await db.batch([
+        db.prepare("INSERT INTO orders (id, org_id, user_id, product_id, product_name, qty, periods, subtotal_cents, discount_cents, total_cents, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+          .bind(orderId, org.id, user.id, product.id, product.name, qty, periods, quote.subtotal_cents, quote.discount_cents, quote.total_cents, "paid", start),
+        db.prepare("INSERT INTO subscriptions (id, org_id, product_id, order_id, qty, starts_at, expires_at, created_at) VALUES (?,?,?,?,?,?,?,?)")
+          .bind(uuid(), org.id, product.id, orderId, qty, start, product.months > 0 ? start + periods * product.months * 30 * 86400 : null, start),
+      ]);
+    } catch (error) {
+      if (quote.total_cents > 0) await moveMoney(org.id, quote.total_cents, "refund", orderId, "order failed");
+      throw error;
+    }
+    await bump(org.id);
+    await audit(org.id, user.id, "billing.purchase", "order", orderId, { product: product.code, total_cents: quote.total_cents });
+    return c.json({ order_id: orderId, ...quote, balance_cents: await balanceOf(org.id) }, 201);
+  });
+
+  api.post("/orgs/:org/billing/redeem", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), BILLING);
+    const body = await c.req.json().catch(() => ({}));
+    const code = await one<any>(db, "SELECT * FROM redeem_codes WHERE code_hash = ?", await sha256Hex(str(body, "code", { required: true })!.trim()));
+    if (!code) throw bad("invalid_code");
+    if (code.expires_at && code.expires_at < now()) throw bad("code_expired");
+    if (await one(db, "SELECT 1 FROM redemptions WHERE code_id = ? AND org_id = ?", code.id, org.id)) throw new HttpError(409, "already_redeemed");
+    const claimed = await exec(db, "UPDATE redeem_codes SET used_count = used_count + 1 WHERE id = ? AND used_count < max_uses", code.id);
+    if (claimed.meta.changes === 0) throw bad("code_exhausted");
+    await exec(db, "INSERT INTO redemptions (code_id, org_id, user_id, redeemed_at) VALUES (?,?,?,?)", code.id, org.id, user.id, now());
+    const balance = await moveMoney(org.id, code.cents, "redeem", code.id, code.note);
+    await audit(org.id, user.id, "billing.redeem", "redeem_code", code.id, { cents: code.cents });
+    return c.json({ credited_cents: code.cents, balance_cents: balance });
+  });
+
   // ----------------------------------------------------------------- limits
   const SCOPE_KINDS = ["org", "network", "node", "terminal", "user"];
   const MAX_COUNT = 2 ** 50;
@@ -956,6 +1218,12 @@ export function createApp(deps: Deps) {
         on_exceed: json(policy.on_exceed, { kind: "block" }),
         used_bytes: (await usageOf(policy)).used,
       });
+    }
+    if (await enforcing()) {
+      const cap = (await entitlementsOf(device.org_id)).bandwidth_bps;
+      if (typeof cap === "number" && cap > 0) {
+        input.push({ scope: `plan:${device.org_id}`, bandwidth_up_bps: cap, bandwidth_down_bps: cap, cycle: { kind: "never" }, on_exceed: { kind: "block" }, used_bytes: 0 });
+      }
     }
     return call<Record<string, unknown>>("limits.evaluate", { policies: input });
   }
@@ -1133,6 +1401,7 @@ export function createApp(deps: Deps) {
     }
 
     const id = uuid();
+    await enforceQuota(org.id, kind === "node" ? "nodes" : "terminals");
     if (kind === "node") {
       await exec(
         db,

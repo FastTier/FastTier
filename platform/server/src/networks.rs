@@ -47,6 +47,7 @@ pub async fn create(State(app): State<App>, headers: HeaderMap, Path(org): Path<
     if exists(&app.pool, "SELECT 1 FROM networks WHERE org_id = ? AND name = ?", p![&org_id, &name]).await? {
         return Err(conflict("name_taken"));
     }
+    crate::billing::enforce_quota(&app, &org_id, "networks").await?;
     let id = uuid();
     batch(
         &app.pool,

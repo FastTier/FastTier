@@ -451,6 +451,130 @@ describe("limits and usage", () => {
   });
 });
 
+describe("billing", () => {
+  const billing = (suffix = "") => `/orgs/${state.org}/billing${suffix}`;
+
+  it("lets only the super admin manage the catalogue and validates products", async () => {
+    const plan = { code: "team", kind: "plan", name: "Team", price_cents: 5000, months: 1, payload: { networks: 3, nodes: "unlimited", terminals: 10, bandwidth_bps: 1_000_000, features: ["acl"] } };
+    await fails("POST", "/admin/products", { token: state.bob, body: plan }, 403);
+    await fails("POST", "/admin/products", {}, 401);
+    await fails("POST", "/admin/products", { token: state.admin, body: { ...plan, code: "Bad Code" } }, 400);
+    await fails("POST", "/admin/products", { token: state.admin, body: { ...plan, kind: "bundle" } }, 400, "invalid_kind");
+    await fails("POST", "/admin/products", { token: state.admin, body: { ...plan, code: "broken", payload: { networks: "lots" } } }, 400);
+    await fails("POST", "/admin/products", { token: state.admin, body: { ...plan, price_cents: -1 } }, 400);
+    state.plan = await ok("POST", "/admin/products", { token: state.admin, body: plan }, 201);
+    state.addon = await ok("POST", "/admin/products", {
+      token: state.admin,
+      body: { code: "extra-net", kind: "addon", name: "Extra networks", price_cents: 1000, months: 0, payload: { kind: "networks", amount: 2 } },
+    }, 201);
+    await fails("POST", "/admin/products", { token: state.admin, body: plan }, 409, "code_taken");
+
+    const draft = await ok("POST", "/admin/products", { token: state.admin, body: { ...plan, code: "draft", name: "Draft", active: false } }, 201);
+    const visible = await ok("GET", "/billing/products", { token: state.bob });
+    assert.deepEqual(visible.products.map((p) => p.code).sort(), ["extra-net", "team"]);
+    await ok("PATCH", `/admin/products/${draft.id}`, { token: state.admin, body: { active: true, price_cents: 1 } });
+    assert.equal((await ok("GET", "/billing/products", { token: state.bob })).products.length, 3);
+    await ok("PATCH", `/admin/products/${draft.id}`, { token: state.admin, body: { active: false } });
+  });
+
+  it("limits billing pages to billing roles and starts with an empty wallet", async () => {
+    await fails("GET", billing(), { token: state.bob }, 403);
+    await fails("POST", billing("/purchase"), { token: state.bob, body: { product_id: state.plan.id } }, 403);
+    const start = await ok("GET", billing(), { token: state.admin });
+    assert.equal(start.balance_cents, 0);
+    assert.equal(start.enforce, false);
+    assert.deepEqual(start.subscriptions, []);
+    await fails("POST", billing("/purchase"), { token: state.admin, body: { product_id: state.plan.id } }, 402, "insufficient_balance");
+  });
+
+  it("tops up with manual adjustments and one-time redeem codes", async () => {
+    await fails("POST", `/admin/orgs/${state.org}/wallet`, { token: state.bob, body: { cents: 100 } }, 403);
+    await fails("POST", `/admin/orgs/${state.org}/wallet`, { token: state.admin, body: { cents: 0 } }, 400);
+    await fails("POST", `/admin/orgs/${state.org}/wallet`, { token: state.admin, body: { cents: -1 } }, 402, "insufficient_balance");
+    assert.equal((await ok("POST", `/admin/orgs/${state.org}/wallet`, { token: state.admin, body: { cents: 10000, note: "invoice 7" } })).balance_cents, 10000);
+
+    const code = await ok("POST", "/admin/redeem-codes", { token: state.admin, body: { cents: 2500, max_uses: 1, note: "promo" } }, 201);
+    assert.match(code.code, /^FTR-/);
+    await fails("POST", "/admin/redeem-codes", { token: state.admin, body: { cents: 5, code: code.code } }, 409, "code_taken");
+    await fails("POST", billing("/redeem"), { token: state.bob, body: { code: code.code } }, 403);
+    await fails("POST", billing("/redeem"), { token: state.admin, body: { code: "FTR-NOPE" } }, 400, "invalid_code");
+    const redeemed = await ok("POST", billing("/redeem"), { token: state.admin, body: { code: code.code } });
+    assert.deepEqual([redeemed.credited_cents, redeemed.balance_cents], [2500, 12500]);
+    await fails("POST", billing("/redeem"), { token: state.admin, body: { code: code.code } }, 409, "already_redeemed");
+
+    const expired = await ok("POST", "/admin/redeem-codes", { token: state.admin, body: { cents: 100, expires_in: 1 } }, 201);
+    await new Promise((r) => setTimeout(r, 2100));
+    await fails("POST", billing("/redeem"), { token: state.admin, body: { code: expired.code } }, 400, "code_expired");
+    const listed = await ok("GET", "/admin/redeem-codes", { token: state.admin });
+    assert.ok(listed.codes.every((c) => c.code === undefined && c.code_hash === undefined), "codes are never listed in clear");
+    assert.equal(listed.codes.find((c) => c.id === code.id).used_count, 1);
+  });
+
+  it("charges the wallet for plans and add-ons and records ledger entries", async () => {
+    await fails("POST", billing("/purchase"), { token: state.admin, body: { product_id: state.plan.id, qty: 2 } }, 400);
+    await fails("POST", billing("/purchase"), { token: state.admin, body: { product_id: state.addon.id, periods: 2 } }, 400);
+    await fails("POST", billing("/purchase"), { token: state.admin, body: { product_id: "nope" } }, 404, "product_not_found");
+
+    const plan = await ok("POST", billing("/purchase"), { token: state.admin, body: { product_id: state.plan.id, periods: 2 } }, 201);
+    assert.deepEqual([plan.subtotal_cents, plan.total_cents, plan.balance_cents], [10000, 10000, 2500]);
+    await fails("POST", billing("/purchase"), { token: state.admin, body: { product_id: state.addon.id, qty: 3 } }, 402, "insufficient_balance");
+    assert.equal((await ok("GET", billing(), { token: state.admin })).balance_cents, 2500, "a failed purchase leaves the wallet untouched");
+    const addon = await ok("POST", billing("/purchase"), { token: state.admin, body: { product_id: state.addon.id, qty: 2 } }, 201);
+    assert.equal(addon.balance_cents, 500);
+
+    const ledger = await ok("GET", billing("/ledger"), { token: state.admin });
+    assert.deepEqual(ledger.entries.map((e) => [e.kind, e.delta_cents, e.balance_after]), [["purchase", -2000, 500], ["purchase", -10000, 2500], ["redeem", 2500, 12500], ["adjust", 10000, 10000]]);
+    const orders = await ok("GET", billing("/orders"), { token: state.admin });
+    assert.deepEqual(orders.orders.map((o) => [o.product_name, o.total_cents]), [["Extra networks", 2000], ["Team", 10000]]);
+  });
+
+  it("merges plans and add-ons into entitlements", async () => {
+    const summary = await ok("GET", billing(), { token: state.admin });
+    assert.equal(summary.entitlements.networks, 7, "3 from the plan plus 2 x 2 from the add-on");
+    assert.equal(summary.entitlements.nodes, "unlimited");
+    assert.equal(summary.entitlements.terminals, 10);
+    assert.deepEqual(summary.entitlements.features, ["acl"]);
+    assert.equal(summary.subscriptions.length, 2);
+    assert.ok(summary.subscriptions.every((s) => s.active));
+    const plan = summary.subscriptions.find((s) => s.kind === "plan");
+    assert.equal(plan.expires_at - plan.starts_at, 2 * 30 * 86400);
+    assert.equal(summary.subscriptions.find((s) => s.kind === "addon").expires_at, null);
+    assert.ok(summary.usage.networks >= 1);
+  });
+
+  it("enforces quotas and bandwidth only when billing enforcement is on", async () => {
+    await fails("PUT", "/admin/settings", { token: state.bob, body: { key: "billing_enforce", value: "1" } }, 403);
+    await fails("PUT", "/admin/settings", { token: state.admin, body: { key: "nope", value: "1" } }, 400, "invalid_setting");
+    await fails("PUT", "/admin/settings", { token: state.admin, body: { key: "billing_enforce", value: "yes" } }, 400);
+    await fails("PUT", "/admin/settings", { token: state.admin, body: { key: "billing_default_entitlements", value: "{\"networks\":\"many\"}" } }, 400);
+
+    const poor = await ok("POST", "/orgs", { token: state.admin, body: { name: "Free tier", slug: "free-tier" } }, 201);
+    const net = (name, cidr) => ok("POST", `/orgs/${poor.id}/networks`, { token: state.admin, body: { name, cidr } }, 201);
+    await net("before", "10.50.0.0/24");
+
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "billing_enforce", value: "1" } });
+    await fails("POST", `/orgs/${poor.id}/networks`, { token: state.admin, body: { name: "blocked", cidr: "10.51.0.0/24" } }, 402, "quota_exceeded");
+
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "billing_default_entitlements", value: "{\"networks\":2}" } });
+    await net("within-free-tier", "10.52.0.0/24");
+    await fails("POST", `/orgs/${poor.id}/networks`, { token: state.admin, body: { name: "third", cidr: "10.53.0.0/24" } }, 402, "quota_exceeded");
+    await fails("POST", "/control/v2/enroll", { body: { kind: "node", method: "pending", org_id: poor.id, name: "x" } }, 403);
+
+    const settings = await ok("GET", "/admin/settings", { token: state.admin });
+    assert.equal(settings.settings.billing_enforce, "1");
+    assert.equal(settings.settings.billing_default_entitlements, "{\"networks\":2}");
+
+    const capped = await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: {} });
+    assert.deepEqual(capped.limit, { action: "allow", up_bps: 1_000_000, down_bps: 1_000_000 });
+
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "billing_enforce", value: "0" } });
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "billing_default_entitlements", value: "{}" } });
+    await net("unlimited-again", "10.54.0.0/24");
+    const uncapped = await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: {} });
+    assert.deepEqual(uncapped.limit, { action: "allow", up_bps: null, down_bps: null });
+  });
+});
+
 describe("audit log and cleanup", () => {
   it("records administrative actions for admins and auditors only", async () => {
     const logs = await ok("GET", `/orgs/${state.org}/audit?limit=200`, { token: state.admin });

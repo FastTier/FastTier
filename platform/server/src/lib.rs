@@ -15,6 +15,7 @@ use std::str::FromStr;
 
 mod access;
 mod auth_orgs;
+mod billing;
 mod control;
 mod devices;
 mod limits;
@@ -30,6 +31,7 @@ pub struct App {
 const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_core.sql", include_str!("../../migrations/0001_core.sql")),
     ("0002_limits.sql", include_str!("../../migrations/0002_limits.sql")),
+    ("0003_billing.sql", include_str!("../../migrations/0003_billing.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -68,6 +70,7 @@ async fn health(axum::extract::State(app): axum::extract::State<App>) -> Json<Va
 
 pub fn router(app: App) -> Router {
     use auth_orgs as a;
+    use billing as bil;
     use control as c;
     use devices as d;
     use limits as lim;
@@ -107,6 +110,18 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/limits", get(lim::list).put(lim::put))
         .route("/orgs/{org}/limits/{id}", delete(lim::delete))
         .route("/orgs/{org}/usage", get(lim::usage))
+        .route("/billing/products", get(bil::public_products))
+        .route("/admin/products", get(bil::admin_products).post(bil::create_product))
+        .route("/admin/products/{id}", patch(bil::patch_product))
+        .route("/admin/settings", get(bil::get_settings).put(bil::put_setting))
+        .route("/admin/orgs/{org}/wallet", post(bil::adjust_wallet))
+        .route("/admin/redeem-codes", get(bil::list_codes).post(bil::create_code))
+        .route("/admin/redeem-codes/{id}", delete(bil::delete_code))
+        .route("/orgs/{org}/billing", get(bil::summary))
+        .route("/orgs/{org}/billing/ledger", get(bil::ledger))
+        .route("/orgs/{org}/billing/orders", get(bil::orders))
+        .route("/orgs/{org}/billing/purchase", post(bil::purchase))
+        .route("/orgs/{org}/billing/redeem", post(bil::redeem))
         .route("/orgs/{org}/audit", get(a::audit_log))
         .route("/control/v2/enroll", post(c::enroll))
         .route("/control/v2/events", get(c::events))

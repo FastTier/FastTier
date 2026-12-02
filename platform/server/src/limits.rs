@@ -102,6 +102,15 @@ pub async fn verdict_for(app: &App, kind: &str, device: &Value) -> Res<Value> {
             "cycle": cycle_of(policy), "on_exceed": on_exceed_of(policy), "used_bytes": used,
         }));
     }
+    if crate::billing::enforcing(app).await? {
+        let cap = crate::billing::entitlements_of(app, s(device, "org_id")).await?["bandwidth_bps"].clone();
+        if let Some(cap) = cap.as_i64().filter(|c| *c > 0) {
+            input.push(json!({
+                "scope": format!("plan:{}", s(device, "org_id")), "bandwidth_up_bps": cap, "bandwidth_down_bps": cap,
+                "cycle": { "kind": "never" }, "on_exceed": { "kind": "block" }, "used_bytes": 0,
+            }));
+        }
+    }
     call_domain("limits.evaluate", json!({ "policies": input }))
 }
 
