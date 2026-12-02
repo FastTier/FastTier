@@ -11,7 +11,7 @@ import TabPanel from 'primevue/tabpanel';
 import TabPanels from 'primevue/tabpanels';
 import Tabs from 'primevue/tabs';
 import Textarea from 'primevue/textarea';
-import { api, type DnsRecord, type Network, type NodeInfo, type Route } from '../api';
+import { api, type DnsRecord, type Forward, type Network, type NodeInfo, type Route } from '../api';
 import { can, currentOrg } from '../session';
 import { tr, type MessageKey } from '../i18n';
 import { useConfirmDelete, useNotify } from '../use';
@@ -37,6 +37,9 @@ const aclResult = ref('');
 
 const routeForm = ref({ kind: 'subnet', cidr: '', via_node_id: '', backup_node_id: '' });
 const routeKinds = ['subnet', 'exit', 'static'];
+const forwards = ref<Forward[]>([]);
+const forwardForm = ref({ node_id: '', proto: 'tcp', public_port: null as number | null, target_ip: '', target_port: null as number | null, label: '' });
+const memberNodes = computed(() => (network.value?.members ?? []).filter(member => member.kind === 'node'));
 const dnsForm = ref({ name: '', type: 'A', value: '', ttl: 300 });
 const dnsTypes = ['A', 'AAAA', 'CNAME', 'TXT', 'SRV', 'MX'];
 
@@ -47,6 +50,7 @@ async function load() {
         nodes.value = (await api.nodes(orgId.value)).nodes;
         records.value = (await api.dns(orgId.value, id.value)).records;
         routes.value = (await api.routes(orgId.value, id.value)).routes;
+        forwards.value = (await api.forwards(orgId.value, id.value)).forwards;
         if (can.network()) {
             const acl = await api.acl(orgId.value, id.value);
             aclDefault.value = acl.default_action;
@@ -102,6 +106,25 @@ function removeRoute(route: Route) {
     });
 }
 
+async function addForward() {
+    const f = forwardForm.value;
+    try {
+        await api.createForward(orgId.value, id.value, {
+            node_id: f.node_id, proto: f.proto, public_port: f.public_port ?? 0,
+            target_ip: f.target_ip.trim(), target_port: f.target_port ?? 0, label: f.label.trim() || undefined,
+        });
+        forwardForm.value = { ...f, public_port: null, target_ip: '', target_port: null, label: '' };
+        notify.ok(tr('common.created'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+function removeForward(item: Forward) {
+    confirmDelete(`${item.proto}/${item.public_port}`, async () => {
+        try { await api.deleteForward(orgId.value, id.value, item.id); await load(); } catch (error) { notify.fail(error); }
+    });
+}
+
 async function addDns() {
     const f = dnsForm.value;
     try {
@@ -131,6 +154,7 @@ function removeDns(record: DnsRecord) {
                 <Tab value="members">{{ tr('networks.tab_members') }}</Tab>
                 <Tab v-if="can.network()" value="acl">{{ tr('networks.tab_acl') }}</Tab>
                 <Tab value="routes">{{ tr('networks.tab_routes') }}</Tab>
+                <Tab value="forwards">{{ tr('networks.tab_forwards') }}</Tab>
                 <Tab value="dns">{{ tr('networks.tab_dns') }}</Tab>
             </TabList>
             <TabPanels>
@@ -185,6 +209,31 @@ function removeDns(record: DnsRecord) {
                                 <Button v-if="can.network() && !item.approved" size="small" :label="tr('routes.approve')" text @click="approveRoute(item)" />
                                 <Button v-if="can.network()" icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removeRoute(item)" />
                             </td>
+                        </tr></tbody>
+                    </table></div>
+                </TabPanel>
+
+                <TabPanel value="forwards">
+                    <div v-if="can.network()" class="ft-row" style="margin-bottom: 14px">
+                        <Select v-model="forwardForm.node_id" data-testid="forward-node" :options="memberNodes" option-label="name" option-value="id" :placeholder="tr('forwards.node')" />
+                        <Select v-model="forwardForm.proto" :options="['tcp', 'udp']" />
+                        <InputNumber v-model="forwardForm.public_port" :min="1" :max="65535" :use-grouping="false" :placeholder="tr('forwards.public_port')" :input-style="{ width: '120px' }" />
+                        <InputText v-model="forwardForm.target_ip" :placeholder="tr('forwards.target_ip')" class="ft-mono" />
+                        <InputNumber v-model="forwardForm.target_port" :min="1" :max="65535" :use-grouping="false" :placeholder="tr('forwards.target_port')" :input-style="{ width: '120px' }" />
+                        <InputText v-model="forwardForm.label" :placeholder="tr('forwards.label')" />
+                        <Button icon="pi pi-plus" :label="tr('forwards.new')" data-testid="forward-add"
+                            :disabled="!forwardForm.node_id || !forwardForm.public_port || !forwardForm.target_port || !forwardForm.target_ip.trim()" @click="addForward" />
+                    </div>
+                    <div v-if="!forwards.length" class="ft-empty">{{ tr('common.empty') }}</div>
+                    <div v-else class="ft-table-wrap"><table class="ft-table" data-testid="forward-table">
+                        <thead><tr><th>{{ tr('forwards.node') }}</th><th>{{ tr('forwards.proto') }}</th><th>{{ tr('forwards.public_port') }}</th><th>{{ tr('forwards.target_ip') }}</th><th>{{ tr('forwards.label') }}</th><th /></tr></thead>
+                        <tbody><tr v-for="item in forwards" :key="item.id">
+                            <td>{{ nodeName(item.node_id) }}</td>
+                            <td>{{ item.proto }}</td>
+                            <td class="ft-mono">{{ item.public_port }}</td>
+                            <td class="ft-mono">{{ item.target_ip }}:{{ item.target_port }}</td>
+                            <td>{{ item.label }}</td>
+                            <td><Button v-if="can.network()" icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removeForward(item)" /></td>
                         </tr></tbody>
                     </table></div>
                 </TabPanel>

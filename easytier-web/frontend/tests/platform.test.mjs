@@ -225,6 +225,49 @@ test('a user adds a WireGuard terminal and receives a scannable config', async (
     assert.equal(updated.nodes.find(n => n.name === 'wg-edge').wg_port, 51900);
 });
 
+test('an admin publishes a service through a node with a port forward', async () => {
+    const api = async (method, path, body, token) => {
+        const response = await fetch(`${base}/api/platform/v1${path}`, {
+            method,
+            headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        assert.ok(response.ok, `${method} ${path} -> ${response.status}`);
+        return response.json();
+    };
+    const login = await api('POST', '/auth/login', { identifier: `admin-${suffix}@example.com`, password: 'correct-horse-battery' });
+    const { orgs } = await api('GET', '/me', undefined, login.token);
+    const org = orgs.find(o => o.name === `Acme ${suffix}`);
+    const { networks } = await api('GET', `/orgs/${org.id}/networks`, undefined, login.token);
+    const detail = await api('GET', `/orgs/${org.id}/networks/${networks[0].id}`, undefined, login.token);
+    const key = await api('POST', `/orgs/${org.id}/join-keys`, { network_ids: [networks[0].id], label: 'fw' }, login.token);
+    const node = await api('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'fw-edge' });
+    const target = detail.members.find(member => member.name === 'wg-edge').ip;
+    const forwardsSeenByNode = async () => (await api('GET', '/control/v2/map', undefined, node.device_token)).networks.flatMap(entry => entry.forwards ?? []);
+
+    await page.goto(`${base}/#/p/networks`);
+    await page.locator('tbody').getByText(networks[0].name).first().click();
+    await page.getByRole('tab', { name: 'Port forwards' }).click();
+    await page.locator('[data-testid=forward-node]').click();
+    await page.getByRole('option', { name: 'fw-edge' }).click();
+    await page.getByPlaceholder('Public port').fill('8443');
+    await page.getByPlaceholder('Public port').press('Tab');
+    await page.getByPlaceholder('Target address').fill(target);
+    await page.getByPlaceholder('Target port').fill('443');
+    await page.getByPlaceholder('Target port').press('Tab');
+    await page.locator('[data-testid=forward-add]').click();
+    const row = page.locator('[data-testid=forward-table] tr', { hasText: '8443' });
+    await row.waitFor({ timeout: 8000 });
+    await row.getByText(`${target}:443`).waitFor();
+    await shot('port-forwards');
+    assert.deepEqual(await forwardsSeenByNode(), [{ proto: 'tcp', public_port: 8443, target_ip: target, target_port: 443 }]);
+
+    await row.locator('button').click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
+    await page.locator('[data-testid=forward-table]').waitFor({ state: 'detached', timeout: 8000 });
+    assert.deepEqual(await forwardsSeenByNode(), []);
+});
+
 test('collapsing the sidebar keeps two-character labels', async () => {
     await page.goto(`${base}/#/p`);
     await page.locator('[data-nav=collapse]').click();
