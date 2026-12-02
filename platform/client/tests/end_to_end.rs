@@ -40,18 +40,26 @@ async fn post(http: &reqwest::Client, url: &str, token: Option<&str>, body: Valu
 }
 
 async fn fixture() -> Fixture {
-    let pool = open(":memory:").await.unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let app = router(App { pool, backend: "rust" });
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    // FASTTIER_E2E_URL points the suite at an already running server, e.g. the Worker backend.
+    let url = match std::env::var("FASTTIER_E2E_URL") {
+        Ok(url) => url,
+        Err(_) => {
+            let pool = open(":memory:").await.unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let app = router(App { pool, backend: "rust" });
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            url
+        }
+    };
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
 
     let _ = rustls::crypto::ring::default_provider().install_default();
     let http = reqwest::Client::new();
     let api = format!("{url}/api/platform/v1");
-    let admin = post(&http, &format!("{api}/auth/register"), None, json!({ "username": "admin", "password": "correct-horse" })).await;
+    let admin = post(&http, &format!("{api}/auth/register"), None, json!({ "username": format!("admin-{suffix}"), "password": "correct-horse" })).await;
     let token = admin["token"].as_str().unwrap().to_string();
-    let org = post(&http, &format!("{api}/orgs"), Some(&token), json!({ "name": "Acme", "slug": "acme" })).await;
+    let org = post(&http, &format!("{api}/orgs"), Some(&token), json!({ "name": "Acme", "slug": format!("acme-{suffix}") })).await;
     let org_id = org["id"].as_str().unwrap();
     let network = post(&http, &format!("{api}/orgs/{org_id}/networks"), Some(&token), json!({ "name": "office", "cidr": "10.144.0.0/24" })).await;
     let network_id = network["id"].as_str().unwrap().to_string();
