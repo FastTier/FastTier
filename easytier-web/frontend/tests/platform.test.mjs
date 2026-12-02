@@ -85,6 +85,20 @@ test('creates a join key and an invitation', async () => {
     await page.getByRole('dialog').getByRole('button', { name: 'Create' }).click();
     const code = await page.locator('[data-testid=invite-code]').inputValue();
     assert.ok(code.length >= 8);
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+});
+
+test('creates an organisation-wide traffic limit', async () => {
+    await page.locator('[data-nav=p-usage]').click();
+    await page.locator('[data-testid=new-limit]').click();
+    const dialog = page.getByRole('dialog');
+    await dialog.locator('.ft-field', { hasText: 'Traffic quota' }).locator('input').fill('5');
+    await dialog.getByRole('button', { name: 'Save' }).click();
+    const row = page.locator('[data-policy=org]');
+    await row.getByText('Whole organisation').waitFor();
+    await row.getByText(/0 B \/ 5\.00 GB/).waitFor();
+    await shot('usage');
 });
 
 test('collapsing the sidebar keeps two-character labels', async () => {

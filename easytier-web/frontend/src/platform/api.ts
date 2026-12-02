@@ -62,6 +62,10 @@ export interface Route { id: string; cidr: string; kind: string; via_node_id: st
 export interface DnsRecord { id: string; name: string; type: string; value: string; ttl: number }
 export interface JoinKey { id: string; label: string; network_ids: string[]; tags: string[]; max_uses: number | null; used_count: number; expires_at: number | null; created_at: number }
 export interface AuditLog { id: string; actor_user_id: string | null; action: string; target_kind: string; target_id: string; detail: Record<string, unknown>; created_at: number }
+export type ResetCycle = { kind: 'never' } | { kind: 'daily' } | { kind: 'weekly'; weekday: number } | { kind: 'monthly'; day: number };
+export type OnExceed = { kind: 'block' } | { kind: 'throttle'; rate_bps: number };
+export interface LimitPolicy { id: string; scope_kind: string; scope_id: string; traffic_bytes: number | null; bandwidth_up_bps: number | null; bandwidth_down_bps: number | null; cycle: ResetCycle; on_exceed: OnExceed; used_bytes: number; period: { start: number | null; end: number | null } }
+export interface UsageTotal { scope_kind: string; scope_id: string; up_bytes: number; down_bytes: number; updated_at: number }
 export interface Acl { default_action: 'allow' | 'deny'; rules: unknown[] }
 export interface DiscoveredOrg { id: string; slug: string; name: string; self_enroll: boolean; allow_pending: boolean }
 
@@ -118,6 +122,11 @@ export const api = {
     terminals: (org: string) => get<{ terminals: TerminalInfo[] }>(`${o(org)}/terminals`),
     updateTerminal: (org: string, id: string, b: Record<string, unknown>) => patch<TerminalInfo>(`${o(org)}/terminals/${id}`, b),
     deleteTerminal: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/terminals/${id}`),
+
+    limits: (org: string) => get<{ policies: LimitPolicy[] }>(`${o(org)}/limits`),
+    saveLimit: (org: string, b: { scope_kind: string; scope_id?: string; traffic_bytes?: number | null; bandwidth_up_bps?: number | null; bandwidth_down_bps?: number | null; cycle: ResetCycle; on_exceed: OnExceed }) => put<LimitPolicy>(`${o(org)}/limits`, b),
+    deleteLimit: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/limits/${id}`),
+    usage: (org: string) => get<{ totals: UsageTotal[] }>(`${o(org)}/usage`),
 
     audit: (org: string, limit = 100) => get<{ logs: AuditLog[] }>(`${o(org)}/audit?limit=${limit}`),
 };
