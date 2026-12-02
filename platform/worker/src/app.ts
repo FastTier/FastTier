@@ -684,6 +684,140 @@ export function createApp(deps: Deps) {
     return c.json({ ok: true });
   });
 
+  // ----------------------------------------------------------- access gateway
+  const GATEWAY_REQUIRE = ["public", "login", "org", "rules"];
+  const SIGNING_KEY = "gateway_signing_key";
+  const GRANT_TTL = 3600;
+
+  async function signingKey() {
+    let row = await one<{ value: string }>(db, "SELECT value FROM settings WHERE key = ?", SIGNING_KEY);
+    if (!row) {
+      const seed = crypto.getRandomValues(new Uint8Array(32));
+      await exec(db, "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING", SIGNING_KEY, btoa(String.fromCharCode(...seed)));
+      row = (await one<{ value: string }>(db, "SELECT value FROM settings WHERE key = ?", SIGNING_KEY))!;
+    }
+    return { privateKey: row.value, pair: call<{ public_key: string; kid: string }>("jwt.keypair", { seed: row.value }) };
+  }
+
+  api.get("/gateway/jwks", async (c) => {
+    const { pair } = await signingKey();
+    return c.json(call("jwt.jwks", { keys: [{ kid: pair.kid, x: pair.public_key }] }));
+  });
+
+  const stringList = (value: unknown, key: string, allowed?: string[]): string[] => {
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value) || value.length > 50) throw bad("invalid_request", `${key} must be a list of at most 50 strings`);
+    return value.map((item) => {
+      const text = typeof item === "string" ? item.trim() : "";
+      if (!text || text.length > 120) throw bad("invalid_request", key);
+      if (allowed && !allowed.includes(text)) throw bad("invalid_request", `${key}: unknown value ${text}`);
+      return text;
+    });
+  };
+
+  const policyOf = (body: any) => {
+    const require = str(body, "require", { max: 16 }) ?? "public";
+    if (!GATEWAY_REQUIRE.includes(require)) throw bad("invalid_request", "require");
+    return {
+      require,
+      roles: stringList(body?.roles, "roles", ROLES),
+      emails: stringList(body?.emails, "emails"),
+      email_domains: stringList(body?.email_domains, "email_domains"),
+    };
+  };
+
+  const appPolicy = (row: any) => ({ require: row.require, roles: json(row.roles), emails: json(row.emails), email_domains: json(row.email_domains) });
+  const appView = (r: any) => ({
+    id: r.id, network_id: r.network_id, node_id: r.node_id, host: r.host, scheme: r.scheme, target_ip: r.target_ip,
+    target_port: r.target_port, label: r.label, policy: appPolicy(r), enabled: !!r.enabled, created_at: r.created_at,
+  });
+
+  api.get("/orgs/:org/networks/:id/apps", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"));
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const rows = await many(db, "SELECT * FROM gateway_apps WHERE network_id = ? ORDER BY created_at", network.id);
+    return c.json({ apps: rows.map(appView) });
+  });
+
+  api.post("/orgs/:org/networks/:id/apps", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const body = await c.req.json().catch(() => ({}));
+    const host = call<{ host: string }>("access.host", { host: str(body, "host", { required: true, max: 253 }) }).host;
+    const scheme = str(body, "scheme", { max: 8 }) ?? "http";
+    if (!["http", "https"].includes(scheme)) throw bad("invalid_request", "scheme");
+    const nodeId = str(body, "node_id", { required: true })!;
+    const targetIp = str(body, "target_ip", { required: true })!;
+    const targetPort = portField(body, "target_port");
+    const label = str(body, "label", { max: 120 }) ?? "";
+    const policy = policyOf(body.policy);
+    if (!(await one(db, "SELECT 1 FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.node_id = ? AND x.network_id = ? AND n.org_id = ?", nodeId, network.id, org.id))) {
+      throw bad("node_not_in_network");
+    }
+    const routes = await many<any>(db, "SELECT cidr FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1 AND kind != 'exit'", network.id);
+    const hits = call<string[]>("ipam.overlaps", { cidr: `${targetIp}/32`, others: [network.cidr, ...routes.map((r) => r.cidr)] });
+    if (!hits.length) throw bad("target_unreachable", "target is outside the virtual network and its approved routes");
+    if (await one(db, "SELECT 1 FROM gateway_apps WHERE host = ?", host)) throw new HttpError(409, "host_in_use");
+    const id = uuid();
+    await exec(
+      db,
+      "INSERT INTO gateway_apps (id, org_id, network_id, node_id, host, scheme, target_ip, target_port, label, require, roles, emails, email_domains, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      id, org.id, network.id, nodeId, host, scheme, targetIp, targetPort, label, policy.require,
+      JSON.stringify(policy.roles), JSON.stringify(policy.emails), JSON.stringify(policy.email_domains), now(),
+    );
+    await bump(org.id);
+    await audit(org.id, user.id, "app.create", "gateway_app", id, { host, require: policy.require });
+    return c.json({ id }, 201);
+  });
+
+  api.patch("/orgs/:org/networks/:id/apps/:aid", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const row = await one<any>(db, "SELECT * FROM gateway_apps WHERE id = ? AND network_id = ?", c.req.param("aid"), network.id);
+    if (!row) throw notFound();
+    const body = await c.req.json().catch(() => ({}));
+    const label = str(body, "label", { max: 120 }) ?? row.label;
+    const enabled = flag(body, "enabled") ?? row.enabled;
+    const policy = body.policy && typeof body.policy === "object" ? policyOf(body.policy) : { require: row.require, ...Object.fromEntries(["roles", "emails", "email_domains"].map((k) => [k, json(row[k])])) } as ReturnType<typeof policyOf>;
+    await exec(
+      db,
+      "UPDATE gateway_apps SET label = ?, enabled = ?, require = ?, roles = ?, emails = ?, email_domains = ? WHERE id = ?",
+      label, enabled, policy.require, JSON.stringify(policy.roles), JSON.stringify(policy.emails), JSON.stringify(policy.email_domains), row.id,
+    );
+    await bump(org.id);
+    await audit(org.id, user.id, "app.update", "gateway_app", row.id, { require: policy.require, enabled: !!enabled });
+    return c.json({ ok: true });
+  });
+
+  api.delete("/orgs/:org/networks/:id/apps/:aid", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const res = await exec(db, "DELETE FROM gateway_apps WHERE id = ? AND network_id = ?", c.req.param("aid"), network.id);
+    if (!res.meta.changes) throw notFound();
+    await bump(org.id);
+    await audit(org.id, user.id, "app.delete", "gateway_app", c.req.param("aid"));
+    return c.json({ ok: true });
+  });
+
+  api.post("/gateway/grant", async (c) => {
+    const user = requireUser(c);
+    const body = await c.req.json().catch(() => ({}));
+    const host = call<{ host: string }>("access.host", { host: str(body, "host", { required: true, max: 253 }) }).host;
+    const row = await one<any>(db, "SELECT * FROM gateway_apps WHERE host = ? AND enabled = 1", host);
+    if (!row) throw notFound("app_not_found");
+    if (row.require === "public") throw bad("app_is_public");
+    const role = (await one<{ role: string }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", row.org_id, user.id))?.role ?? null;
+    const decision = call<{ allow: boolean; reason: string }>("access.evaluate", { policy: appPolicy(row), subject: { email: user.email, role } });
+    if (!decision.allow) throw new HttpError(403, "access_denied", decision.reason);
+    const { privateKey } = await signingKey();
+    const issued = now();
+    const { token } = call<{ token: string }>("jwt.sign", {
+      private_key: privateKey,
+      claims: { iss: "fasttier", sub: user.id, email: user.email, aud: host, org: row.org_id, role, iat: issued, exp: issued + GRANT_TTL },
+    });
+    return c.json({ token, expires_at: issued + GRANT_TTL });
+  });
+
   // ------------------------------------------------------------------- DNS
   const DNS_TYPES = ["A", "AAAA", "CNAME", "TXT", "SRV", "MX"];
 
@@ -1757,6 +1891,13 @@ export function createApp(deps: Deps) {
           "SELECT proto, public_port, target_ip, target_port FROM port_forwards WHERE network_id = ? AND node_id = ? AND enabled = 1 ORDER BY created_at",
           network.id, device.id,
         );
+        entry.apps = (
+          await many<any>(
+            db,
+            "SELECT id, host, scheme, target_ip, target_port, require, roles, emails, email_domains FROM gateway_apps WHERE network_id = ? AND node_id = ? AND enabled = 1 ORDER BY created_at",
+            network.id, device.id,
+          )
+        ).map((r) => ({ id: r.id, host: r.host, scheme: r.scheme, target_ip: r.target_ip, target_port: r.target_port, policy: appPolicy(r) }));
       }
       networks.push(entry);
     }

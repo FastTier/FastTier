@@ -430,6 +430,83 @@ describe("service tunnelling (port forwards)", () => {
   });
 });
 
+describe("access gateway (published apps)", () => {
+  const base = () => `/orgs/${state.org}/networks/${state.net}/apps`;
+  const app = (extra = {}) => ({ node_id: state.nodeA.device_id, host: "Wiki.Example.com", target_ip: "10.144.0.9", target_port: 8080, policy: { require: "login" }, ...extra });
+
+  it("validates the request", async () => {
+    await fails("POST", base(), { token: state.bob, body: app({ host: "not a host" }) }, 400);
+    await fails("POST", base(), { token: state.bob, body: app({ host: "localhost" }) }, 400);
+    await fails("POST", base(), { token: state.bob, body: app({ scheme: "ftp" }) }, 400);
+    await fails("POST", base(), { token: state.bob, body: app({ target_port: 0 }) }, 400);
+    await fails("POST", base(), { token: state.bob, body: app({ node_id: "nope" }) }, 400, "node_not_in_network");
+    await fails("POST", base(), { token: state.bob, body: app({ target_ip: "8.8.8.8" }) }, 400, "target_unreachable");
+    await fails("POST", base(), { token: state.bob, body: app({ policy: { require: "nobody" } }) }, 400);
+    await fails("POST", base(), { token: state.bob, body: app({ policy: { require: "rules", roles: ["wizard"] } }) }, 400);
+    await fails("POST", base(), { token: state.carol, body: app() }, 404);
+  });
+
+  it("publishes an app only to the node that serves it, and the host is unique", async () => {
+    const created = await ok("POST", base(), { token: state.bob, body: app() }, 201);
+    await fails("POST", base(), { token: state.bob, body: app({ host: "wiki.example.com" }) }, 409, "host_in_use");
+    const listed = await ok("GET", base(), { token: state.bob });
+    assert.equal(listed.apps.length, 1);
+    assert.equal(listed.apps[0].host, "wiki.example.com");
+    assert.equal(listed.apps[0].enabled, true);
+    assert.equal(listed.apps[0].policy.require, "login");
+    const a = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.deepEqual(a.networks[0].apps.map((x) => [x.host, x.scheme, x.target_ip, x.target_port, x.policy.require]), [["wiki.example.com", "http", "10.144.0.9", 8080, "login"]]);
+    const b = await ok("GET", "/control/v2/map", { token: state.nodeB.device_token });
+    assert.deepEqual(b.networks[0].apps, []);
+    state.app = created.id;
+  });
+
+  it("serves a public key that verifies the grants it issues", async () => {
+    const jwks = await ok("GET", "/gateway/jwks");
+    assert.equal(jwks.keys.length, 1);
+    assert.equal(jwks.keys[0].kty, "OKP");
+    assert.equal(jwks.keys[0].crv, "Ed25519");
+    const grant = await ok("POST", "/gateway/grant", { token: state.bob, body: { host: "WIKI.example.com" } });
+    const [header, payload, signature] = grant.token.split(".");
+    const head = JSON.parse(Buffer.from(header, "base64url"));
+    assert.equal(head.alg, "EdDSA");
+    assert.equal(head.kid, jwks.keys[0].kid);
+    const claims = JSON.parse(Buffer.from(payload, "base64url"));
+    assert.equal(claims.aud, "wiki.example.com");
+    assert.equal(claims.sub, state.bobId);
+    assert.equal(claims.role, "network_admin");
+    assert.equal(claims.exp - claims.iat, 3600);
+    const { createPublicKey, verify } = await import("node:crypto");
+    const key = createPublicKey({ key: jwks.keys[0], format: "jwk" });
+    assert.equal(verify(null, Buffer.from(`${header}.${payload}`), key, Buffer.from(signature, "base64url")), true);
+  });
+
+  it("decides access from the policy", async () => {
+    await fails("POST", "/gateway/grant", { body: { host: "wiki.example.com" } }, 401);
+    await ok("POST", "/gateway/grant", { token: state.carol, body: { host: "wiki.example.com" } });
+    await fails("POST", "/gateway/grant", { token: state.bob, body: { host: "nothing.example.com" } }, 404, "app_not_found");
+    await ok("PATCH", `${base()}/${state.app}`, { token: state.bob, body: { policy: { require: "org" } } });
+    await fails("POST", "/gateway/grant", { token: state.carol, body: { host: "wiki.example.com" } }, 403, "access_denied");
+    await ok("POST", "/gateway/grant", { token: state.bob, body: { host: "wiki.example.com" } });
+    await ok("PATCH", `${base()}/${state.app}`, { token: state.bob, body: { policy: { require: "rules", roles: ["owner"] } } });
+    await fails("POST", "/gateway/grant", { token: state.bob, body: { host: "wiki.example.com" } }, 403, "access_denied");
+    await ok("POST", "/gateway/grant", { token: state.admin, body: { host: "wiki.example.com" } });
+    await ok("PATCH", `${base()}/${state.app}`, { token: state.bob, body: { policy: { require: "rules", email_domains: ["example.com"] } } });
+    await ok("POST", "/gateway/grant", { token: state.bob, body: { host: "wiki.example.com" } });
+    await ok("PATCH", `${base()}/${state.app}`, { token: state.bob, body: { policy: { require: "public" } } });
+    await fails("POST", "/gateway/grant", { token: state.bob, body: { host: "wiki.example.com" } }, 400, "app_is_public");
+  });
+
+  it("stops serving a disabled or deleted app", async () => {
+    await ok("PATCH", `${base()}/${state.app}`, { token: state.bob, body: { enabled: false } });
+    assert.deepEqual((await ok("GET", "/control/v2/map", { token: state.nodeA.device_token })).networks[0].apps, []);
+    await ok("PATCH", `${base()}/${state.app}`, { token: state.bob, body: { enabled: true } });
+    await ok("DELETE", `${base()}/${state.app}`, { token: state.bob });
+    await fails("DELETE", `${base()}/${state.app}`, { token: state.bob }, 404);
+    assert.deepEqual((await ok("GET", base(), { token: state.bob })).apps, []);
+  });
+});
+
 describe("pending approval and device replacement", () => {
   it("only allows pending enrollment when the organization enables it", async () => {
     await fails("POST", "/control/v2/enroll", { body: { kind: "node", method: "pending", org_id: state.org, name: "lab-pc" } }, 403, "pending_disabled");

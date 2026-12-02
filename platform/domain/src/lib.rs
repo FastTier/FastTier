@@ -4,9 +4,11 @@
 //! Worker loads the `wasm32-unknown-unknown` build and calls [`dispatch`]
 //! through the JSON C ABI in `wasm_abi`.
 
+pub mod access;
 pub mod acl;
 pub mod dispatch;
 pub mod ipam;
+pub mod jwt;
 pub mod limits;
 pub mod payments;
 pub mod pricing;

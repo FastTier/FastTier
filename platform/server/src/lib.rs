@@ -18,6 +18,7 @@ mod auth_orgs;
 mod billing;
 mod control;
 mod devices;
+mod gateway;
 mod limits;
 mod networks;
 pub mod util;
@@ -35,6 +36,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0004_payments.sql", include_str!("../../migrations/0004_payments.sql")),
     ("0005_wireguard.sql", include_str!("../../migrations/0005_wireguard.sql")),
     ("0006_port_forwards.sql", include_str!("../../migrations/0006_port_forwards.sql")),
+    ("0007_gateway_apps.sql", include_str!("../../migrations/0007_gateway_apps.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -76,6 +78,7 @@ pub fn router(app: App) -> Router {
     use billing as bil;
     use control as c;
     use devices as d;
+    use gateway as g;
     use limits as lim;
     use networks as n;
     let api = Router::new()
@@ -101,6 +104,10 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/networks/{id}/routes/{rid}", delete(n::delete_route))
         .route("/orgs/{org}/networks/{id}/forwards", get(n::list_forwards).post(n::create_forward))
         .route("/orgs/{org}/networks/{id}/forwards/{fid}", delete(n::delete_forward))
+        .route("/orgs/{org}/networks/{id}/apps", get(g::list_apps).post(g::create_app))
+        .route("/orgs/{org}/networks/{id}/apps/{aid}", patch(g::patch_app).delete(g::delete_app))
+        .route("/gateway/jwks", get(g::jwks))
+        .route("/gateway/grant", post(g::grant))
         .route("/orgs/{org}/networks/{id}/dns", get(n::list_dns).post(n::create_dns))
         .route("/orgs/{org}/networks/{id}/dns/{rid}", delete(n::delete_dns))
         .route("/orgs/{org}/join-keys", get(d::list_keys).post(d::create_key))

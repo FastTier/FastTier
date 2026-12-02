@@ -237,6 +237,19 @@ fn port_field(b: &Value, key: &str) -> Res<i64> {
     b[key].as_i64().filter(|n| (1..=65535).contains(n)).ok_or_else(|| bad("invalid_request").msg(key))
 }
 
+/// The target must be reachable through the virtual network: inside its range or an approved route.
+pub async fn ensure_reachable(app: &App, network: &Value, network_id: &str, target_ip: &str) -> Res<()> {
+    let mut reachable = vec![s(network, "cidr").to_string()];
+    for r in all(&app.pool, "SELECT cidr FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1 AND kind != 'exit'", p![network_id]).await? {
+        reachable.push(s(&r, "cidr").to_string());
+    }
+    let hits = call_domain("ipam.overlaps", json!({ "cidr": format!("{target_ip}/32"), "others": reachable }))?;
+    if hits.as_array().is_none_or(|a| a.is_empty()) {
+        return Err(bad("target_unreachable").msg("target is outside the virtual network and its approved routes"));
+    }
+    Ok(())
+}
+
 pub async fn list_forwards(State(app): State<App>, headers: HeaderMap, Path((org, id)): Path<(String, String)>) -> Out {
     let c = ctx(&app, &headers).await?;
     let a = org_access(&app, &c, &org, None).await?;
@@ -270,15 +283,7 @@ pub async fn create_forward(State(app): State<App>, headers: HeaderMap, Path((or
     if !exists(&app.pool, "SELECT 1 FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.node_id = ? AND x.network_id = ? AND n.org_id = ?", p![&node_id, &id, &org_id]).await? {
         return Err(bad("node_not_in_network"));
     }
-    // The target must be reachable through the virtual network: inside its range or an approved route.
-    let mut reachable = vec![s(&network, "cidr").to_string()];
-    for r in all(&app.pool, "SELECT cidr FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1 AND kind != 'exit'", p![&id]).await? {
-        reachable.push(s(&r, "cidr").to_string());
-    }
-    let hits = call_domain("ipam.overlaps", json!({ "cidr": format!("{target_ip}/32"), "others": reachable }))?;
-    if hits.as_array().is_none_or(|a| a.is_empty()) {
-        return Err(bad("target_unreachable").msg("target is outside the virtual network and its approved routes"));
-    }
+    ensure_reachable(&app, &network, &id, &target_ip).await?;
     if exists(&app.pool, "SELECT 1 FROM port_forwards WHERE node_id = ? AND proto = ? AND public_port = ?", p![&node_id, &proto, public_port]).await? {
         return Err(conflict("port_in_use"));
     }

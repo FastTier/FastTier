@@ -33,6 +33,12 @@ pub fn dispatch(op: &str, input: &str) -> String {
         "wg.keypair" => run(input, |r| crate::wg::keypair(&r)),
         "wg.public_key" => run(input, |r: PrivateKeyRequest| Ok(serde_json::json!({ "public_key": crate::wg::public_of(&r.private_key)? }))),
         "wg.config" => run(input, |r| Ok(serde_json::json!({ "config": crate::wg::config(&r)? }))),
+        "jwt.keypair" => run(input, |r| crate::jwt::keypair(&r)),
+        "jwt.sign" => run(input, |r| Ok(serde_json::json!({ "token": crate::jwt::sign(&r)? }))),
+        "jwt.verify" => run(input, |r| crate::jwt::verify(&r)),
+        "jwt.jwks" => run(input, |r| Ok(crate::jwt::jwks(&r))),
+        "access.evaluate" => run(input, |r| Ok(crate::access::evaluate(&r))),
+        "access.host" => run(input, |r| Ok(serde_json::json!({ "host": crate::access::normalize_host(&r)? }))),
         other => Err(format!("unknown operation: {other}")),
     };
     match result {

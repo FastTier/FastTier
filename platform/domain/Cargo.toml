@@ -15,3 +15,4 @@ serde_json.workspace = true
 md-5 = { version = "0.10.6", default-features = false }
 x25519-dalek = { workspace = true, features = ["static_secrets"] }
 base64.workspace = true
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
