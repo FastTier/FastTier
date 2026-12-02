@@ -632,6 +632,58 @@ export function createApp(deps: Deps) {
     return c.json({ ok: true });
   });
 
+  // --------------------------------------------------------- port forwards
+  const portField = (body: any, key: string): number => {
+    if (!Number.isInteger(body[key]) || body[key] < 1 || body[key] > 65535) throw bad("invalid_request", key);
+    return body[key];
+  };
+
+  api.get("/orgs/:org/networks/:id/forwards", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"));
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const rows = await many(db, "SELECT * FROM port_forwards WHERE network_id = ? ORDER BY created_at", network.id);
+    return c.json({ forwards: rows.map((r) => ({ ...r, enabled: !!r.enabled })) });
+  });
+
+  api.post("/orgs/:org/networks/:id/forwards", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const body = await c.req.json().catch(() => ({}));
+    const proto = str(body, "proto") ?? "tcp";
+    if (!["tcp", "udp"].includes(proto)) throw bad("invalid_proto");
+    const nodeId = str(body, "node_id", { required: true })!;
+    const publicPort = portField(body, "public_port");
+    const targetPort = portField(body, "target_port");
+    const targetIp = str(body, "target_ip", { required: true })!;
+    const label = str(body, "label") ?? "";
+    if (!(await one(db, "SELECT 1 FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.node_id = ? AND x.network_id = ? AND n.org_id = ?", nodeId, network.id, org.id))) {
+      throw bad("node_not_in_network");
+    }
+    const routes = await many<any>(db, "SELECT cidr FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1 AND kind != 'exit'", network.id);
+    const hits = call<string[]>("ipam.overlaps", { cidr: `${targetIp}/32`, others: [network.cidr, ...routes.map((r) => r.cidr)] });
+    if (!hits.length) throw bad("target_unreachable", "target is outside the virtual network and its approved routes");
+    if (await one(db, "SELECT 1 FROM port_forwards WHERE node_id = ? AND proto = ? AND public_port = ?", nodeId, proto, publicPort)) throw new HttpError(409, "port_in_use");
+    const id = uuid();
+    await exec(
+      db,
+      "INSERT INTO port_forwards (id, network_id, node_id, proto, public_port, target_ip, target_port, label, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+      id, network.id, nodeId, proto, publicPort, targetIp, targetPort, label, now(),
+    );
+    await bump(org.id);
+    await audit(org.id, user.id, "forward.create", "port_forward", id, { proto, public_port: publicPort });
+    return c.json({ id }, 201);
+  });
+
+  api.delete("/orgs/:org/networks/:id/forwards/:fid", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const res = await exec(db, "DELETE FROM port_forwards WHERE id = ? AND network_id = ?", c.req.param("fid"), network.id);
+    if (!res.meta.changes) throw notFound();
+    await bump(org.id);
+    await audit(org.id, user.id, "forward.delete", "port_forward", c.req.param("fid"));
+    return c.json({ ok: true });
+  });
+
   // ------------------------------------------------------------------- DNS
   const DNS_TYPES = ["A", "AAAA", "CNAME", "TXT", "SRV", "MX"];
 
@@ -1698,6 +1750,11 @@ export function createApp(deps: Deps) {
         entry.terminals = await many(
           db,
           "SELECT t.id, t.name, t.public_key, x.ip FROM terminal_networks x JOIN terminals t ON t.id = x.terminal_id WHERE x.network_id = ? AND t.node_id = ? AND t.status = 'active'",
+          network.id, device.id,
+        );
+        entry.forwards = await many(
+          db,
+          "SELECT proto, public_port, target_ip, target_port FROM port_forwards WHERE network_id = ? AND node_id = ? AND enabled = 1 ORDER BY created_at",
           network.id, device.id,
         );
       }

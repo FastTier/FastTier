@@ -34,6 +34,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0003_billing.sql", include_str!("../../migrations/0003_billing.sql")),
     ("0004_payments.sql", include_str!("../../migrations/0004_payments.sql")),
     ("0005_wireguard.sql", include_str!("../../migrations/0005_wireguard.sql")),
+    ("0006_port_forwards.sql", include_str!("../../migrations/0006_port_forwards.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -98,6 +99,8 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/networks/{id}/routes", get(n::list_routes).post(n::create_route))
         .route("/orgs/{org}/networks/{id}/routes/{rid}/approve", post(n::approve_route))
         .route("/orgs/{org}/networks/{id}/routes/{rid}", delete(n::delete_route))
+        .route("/orgs/{org}/networks/{id}/forwards", get(n::list_forwards).post(n::create_forward))
+        .route("/orgs/{org}/networks/{id}/forwards/{fid}", delete(n::delete_forward))
         .route("/orgs/{org}/networks/{id}/dns", get(n::list_dns).post(n::create_dns))
         .route("/orgs/{org}/networks/{id}/dns/{rid}", delete(n::delete_dns))
         .route("/orgs/{org}/join-keys", get(d::list_keys).post(d::create_key))

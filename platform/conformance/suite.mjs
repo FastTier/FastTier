@@ -393,6 +393,43 @@ describe("wireguard terminals", () => {
   });
 });
 
+describe("service tunnelling (port forwards)", () => {
+  const base = () => `/orgs/${state.org}/networks/${state.net}/forwards`;
+
+  it("validates the request", async () => {
+    const good = { node_id: state.nodeA.device_id, proto: "tcp", public_port: 8443, target_ip: "10.144.0.9", target_port: 443 };
+    await fails("POST", base(), { token: state.bob, body: { ...good, proto: "icmp" } }, 400, "invalid_proto");
+    await fails("POST", base(), { token: state.bob, body: { ...good, public_port: 0 } }, 400);
+    await fails("POST", base(), { token: state.bob, body: { ...good, target_port: 70000 } }, 400);
+    await fails("POST", base(), { token: state.bob, body: { ...good, node_id: "nope" } }, 400, "node_not_in_network");
+    await fails("POST", base(), { token: state.bob, body: { ...good, target_ip: "8.8.8.8" } }, 400, "target_unreachable");
+    await fails("POST", base(), { token: state.bob, body: { ...good, target_ip: "not-an-ip" } }, 400);
+  });
+
+  it("publishes a forward only to the node that listens", async () => {
+    const good = { node_id: state.nodeA.device_id, proto: "tcp", public_port: 8443, target_ip: "10.144.0.9", target_port: 443, label: "web" };
+    const created = await ok("POST", base(), { token: state.bob, body: good }, 201);
+    await fails("POST", base(), { token: state.bob, body: good }, 409, "port_in_use");
+    await ok("POST", base(), { token: state.bob, body: { ...good, proto: "udp" } }, 201);
+    const listed = await ok("GET", base(), { token: state.bob });
+    assert.equal(listed.forwards.length, 2);
+    assert.equal(listed.forwards[0].enabled, true);
+    const a = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.deepEqual(a.networks[0].forwards.map((f) => [f.proto, f.public_port, f.target_ip, f.target_port]), [["tcp", 8443, "10.144.0.9", 443], ["udp", 8443, "10.144.0.9", 443]]);
+    const b = await ok("GET", "/control/v2/map", { token: state.nodeB.device_token });
+    assert.deepEqual(b.networks[0].forwards, []);
+    state.forward = created.id;
+  });
+
+  it("accepts targets behind an approved route and removes forwards", async () => {
+    await ok("POST", base(), { token: state.bob, body: { node_id: state.nodeA.device_id, proto: "tcp", public_port: 2222, target_ip: "192.168.50.20", target_port: 22 } }, 201);
+    await ok("DELETE", `${base()}/${state.forward}`, { token: state.bob });
+    await fails("DELETE", `${base()}/${state.forward}`, { token: state.bob }, 404);
+    const a = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.equal(a.networks[0].forwards.length, 2);
+  });
+});
+
 describe("pending approval and device replacement", () => {
   it("only allows pending enrollment when the organization enables it", async () => {
     await fails("POST", "/control/v2/enroll", { body: { kind: "node", method: "pending", org_id: state.org, name: "lab-pc" } }, 403, "pending_disabled");

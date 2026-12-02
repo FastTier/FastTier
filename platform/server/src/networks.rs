@@ -231,6 +231,82 @@ pub async fn approve_route(State(app): State<App>, headers: HeaderMap, Path((org
     ok(json!({ "ok": true }))
 }
 
+// ---------------------------------------------------------- port forwards
+
+fn port_field(b: &Value, key: &str) -> Res<i64> {
+    b[key].as_i64().filter(|n| (1..=65535).contains(n)).ok_or_else(|| bad("invalid_request").msg(key))
+}
+
+pub async fn list_forwards(State(app): State<App>, headers: HeaderMap, Path((org, id)): Path<(String, String)>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, None).await?;
+    get_network(&app, s(&a.org, "id"), &id).await?;
+    let rows = all(&app.pool, "SELECT * FROM port_forwards WHERE network_id = ? ORDER BY created_at", p![&id]).await?;
+    let forwards: Vec<Value> = rows
+        .into_iter()
+        .map(|mut r| {
+            r["enabled"] = json!(i(&r, "enabled") != 0);
+            r
+        })
+        .collect();
+    ok(json!({ "forwards": forwards }))
+}
+
+pub async fn create_forward(State(app): State<App>, headers: HeaderMap, Path((org, id)): Path<(String, String)>, bytes: Bytes) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
+    let org_id = s(&a.org, "id").to_string();
+    let network = get_network(&app, &org_id, &id).await?;
+    let b = body(&bytes);
+    let proto = str_opt(&b, "proto", 8)?.unwrap_or_else(|| "tcp".into());
+    if !["tcp", "udp"].contains(&proto.as_str()) {
+        return Err(bad("invalid_proto"));
+    }
+    let node_id = str_req(&b, "node_id", 64)?;
+    let public_port = port_field(&b, "public_port")?;
+    let target_port = port_field(&b, "target_port")?;
+    let target_ip = str_req(&b, "target_ip", 64)?;
+    let label = str_opt(&b, "label", 120)?.unwrap_or_default();
+    if !exists(&app.pool, "SELECT 1 FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.node_id = ? AND x.network_id = ? AND n.org_id = ?", p![&node_id, &id, &org_id]).await? {
+        return Err(bad("node_not_in_network"));
+    }
+    // The target must be reachable through the virtual network: inside its range or an approved route.
+    let mut reachable = vec![s(&network, "cidr").to_string()];
+    for r in all(&app.pool, "SELECT cidr FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1 AND kind != 'exit'", p![&id]).await? {
+        reachable.push(s(&r, "cidr").to_string());
+    }
+    let hits = call_domain("ipam.overlaps", json!({ "cidr": format!("{target_ip}/32"), "others": reachable }))?;
+    if hits.as_array().is_none_or(|a| a.is_empty()) {
+        return Err(bad("target_unreachable").msg("target is outside the virtual network and its approved routes"));
+    }
+    if exists(&app.pool, "SELECT 1 FROM port_forwards WHERE node_id = ? AND proto = ? AND public_port = ?", p![&node_id, &proto, public_port]).await? {
+        return Err(conflict("port_in_use"));
+    }
+    let forward_id = uuid();
+    run(
+        &app.pool,
+        "INSERT INTO port_forwards (id, network_id, node_id, proto, public_port, target_ip, target_port, label, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        p![&forward_id, &id, &node_id, &proto, public_port, &target_ip, target_port, &label, now()],
+    )
+    .await?;
+    bump(&app, &org_id).await?;
+    audit(&app, Some(&org_id), Some(s(&a.user, "id")), "forward.create", "port_forward", &forward_id, json!({ "proto": proto, "public_port": public_port })).await?;
+    created(json!({ "id": forward_id }))
+}
+
+pub async fn delete_forward(State(app): State<App>, headers: HeaderMap, Path((org, id, fid)): Path<(String, String, String)>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
+    let org_id = s(&a.org, "id").to_string();
+    get_network(&app, &org_id, &id).await?;
+    if run(&app.pool, "DELETE FROM port_forwards WHERE id = ? AND network_id = ?", p![&fid, &id]).await? == 0 {
+        return Err(not_found("not_found"));
+    }
+    bump(&app, &org_id).await?;
+    audit(&app, Some(&org_id), Some(s(&a.user, "id")), "forward.delete", "port_forward", &fid, json!({})).await?;
+    ok(json!({ "ok": true }))
+}
+
 pub async fn delete_route(State(app): State<App>, headers: HeaderMap, Path((org, id, rid)): Path<(String, String, String)>) -> Out {
     let c = ctx(&app, &headers).await?;
     let a = org_access(&app, &c, &org, Some(NETWORK)).await?;

@@ -417,6 +417,14 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
                 )
                 .await?
             );
+            entry["forwards"] = json!(
+                all(
+                    &app.pool,
+                    "SELECT proto, public_port, target_ip, target_port FROM port_forwards WHERE network_id = ? AND node_id = ? AND enabled = 1 ORDER BY created_at",
+                    p![&nid, s(d, "id")],
+                )
+                .await?
+            );
         }
         networks.push(entry);
     }

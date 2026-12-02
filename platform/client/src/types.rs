@@ -53,6 +53,14 @@ pub struct Route {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct Forward {
+    pub proto: String,
+    pub public_port: u16,
+    pub target_ip: String,
+    pub target_port: u16,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct Peer {
     pub id: String,
     #[serde(default)]
@@ -78,6 +86,8 @@ pub struct NetworkMap {
     pub network_secret: String,
     #[serde(default)]
     pub peers: Vec<Peer>,
+    #[serde(default)]
+    pub forwards: Vec<Forward>,
     #[serde(default)]
     pub acl: Value,
     #[serde(default)]

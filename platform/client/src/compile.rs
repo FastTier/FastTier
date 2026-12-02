@@ -34,6 +34,15 @@ struct Doc {
     peer: Vec<PeerUri>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     proxy_network: Vec<Proxy>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    port_forward: Vec<Forward>,
+}
+
+#[derive(Serialize)]
+struct Forward {
+    bind_addr: String,
+    dst_addr: String,
+    proto: String,
 }
 
 #[derive(Serialize)]
@@ -150,6 +159,19 @@ pub fn compile(device_id: &str, net: &NetworkMap, listen_port: u16) -> Result<Co
         }
     }
 
+    let mut port_forward = Vec::new();
+    for f in &net.forwards {
+        let target: Ipv4Addr = f.target_ip.parse().with_context(|| format!("forward target {:?} is not an IPv4 address", f.target_ip))?;
+        if !matches!(f.proto.as_str(), "tcp" | "udp") {
+            bail!("forward protocol {:?} is not supported", f.proto);
+        }
+        port_forward.push(Forward {
+            bind_addr: format!("0.0.0.0:{}", f.public_port),
+            dst_addr: format!("{target}:{}", f.target_port),
+            proto: f.proto.clone(),
+        });
+    }
+
     let doc = Doc {
         instance_name: net.name.clone(),
         instance_id: instance_id(device_id, &net.id).to_string(),
@@ -160,6 +182,7 @@ pub fn compile(device_id: &str, net: &NetworkMap, listen_port: u16) -> Result<Co
         flags: is_exit.then_some(Flags { enable_exit_node: true }),
         peer,
         proxy_network,
+        port_forward,
     };
     Ok(Compiled {
         network_id: net.id.clone(),
@@ -186,6 +209,7 @@ mod tests {
             network_name: "ft-abc".into(),
             network_secret: "s3cret".into(),
             peers: vec![Peer { id: "p1".into(), name: "hq".into(), ip: "10.126.0.2".into(), endpoints: vec!["tcp://1.2.3.4:11010#net=net-1".into(), "tcp://1.2.3.4:11011#net=other".into(), "5.6.7.8:11010".into(), "garbage".into()] }],
+            forwards: vec![],
             acl: Value::Null,
             dns: Value::Null,
         }
@@ -234,6 +258,27 @@ mod tests {
         let t = parsed(&compile("dev", &n, 11020).unwrap());
         assert_eq!(t["flags"]["enable_exit_node"].as_bool(), Some(true));
         assert!(t.get("exit_nodes").is_none());
+    }
+
+    #[test]
+    fn forwards_become_port_forward_entries() {
+        let mut n = net();
+        n.forwards = vec![
+            crate::types::Forward { proto: "tcp".into(), public_port: 8443, target_ip: "10.126.0.9".into(), target_port: 443 },
+            crate::types::Forward { proto: "udp".into(), public_port: 5353, target_ip: "10.126.0.9".into(), target_port: 53 },
+        ];
+        let t = parsed(&compile("dev", &n, 11020).unwrap());
+        let f = t["port_forward"].as_array().unwrap();
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0]["bind_addr"].as_str(), Some("0.0.0.0:8443"));
+        assert_eq!(f[0]["dst_addr"].as_str(), Some("10.126.0.9:443"));
+        assert_eq!(f[1]["proto"].as_str(), Some("udp"));
+
+        n.forwards[0].proto = "sctp".into();
+        assert!(compile("dev", &n, 11020).is_err());
+        n.forwards[0].proto = "tcp".into();
+        n.forwards[0].target_ip = "nope".into();
+        assert!(compile("dev", &n, 11020).is_err());
     }
 
     #[test]

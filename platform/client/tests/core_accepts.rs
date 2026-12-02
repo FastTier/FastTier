@@ -3,7 +3,7 @@
 use easytier_core::config::toml::{ConfigLoader, TomlConfigLoader};
 use fasttier_platform_client::{
     compile::compile,
-    types::{NetworkMap, Peer, Route},
+    types::{Forward, NetworkMap, Peer, Route},
 };
 use serde_json::Value;
 
@@ -17,6 +17,7 @@ fn map(device: &str, routes: Vec<Route>) -> NetworkMap {
         network_name: "ft-abc".into(),
         network_secret: "s3cret \"quoted\"".into(),
         peers: vec![Peer { id: "exit-1".into(), name: "hq".into(), ip: "10.126.0.2".into(), endpoints: vec!["tcp://1.2.3.4:11010#net=net-1".into(), "udp://5.6.7.8:11010".into()] }],
+        forwards: vec![],
         acl: Value::Null,
         dns: Value::Null,
     }
@@ -56,4 +57,20 @@ fn core_loads_subnet_proxy_and_exit_configs() {
     let client = compile("dev-2", &map("dev-2", vec![route("exit", "0.0.0.0/0", "exit-1")]), 11020).unwrap();
     let cfg = TomlConfigLoader::new_from_str(&client.toml).unwrap_or_else(|e| panic!("{e:#}\n{}", client.toml));
     assert_eq!(cfg.get_exit_nodes().iter().map(|ip| ip.to_string()).collect::<Vec<_>>(), ["10.126.0.2"]);
+}
+
+#[test]
+fn core_loads_port_forwards() {
+    let mut m = map("dev-1", vec![]);
+    m.forwards = vec![
+        Forward { proto: "tcp".into(), public_port: 8443, target_ip: "10.126.0.9".into(), target_port: 443 },
+        Forward { proto: "udp".into(), public_port: 5353, target_ip: "10.126.0.9".into(), target_port: 53 },
+    ];
+    let compiled = compile("dev-1", &m, 11020).unwrap();
+    let cfg = TomlConfigLoader::new_from_str(&compiled.toml).unwrap_or_else(|e| panic!("{e:#}\n{}", compiled.toml));
+    let forwards = cfg.get_port_forwards();
+    assert_eq!(forwards.len(), 2);
+    assert_eq!(forwards[0].bind_addr.to_string(), "0.0.0.0:8443");
+    assert_eq!(forwards[0].dst_addr.to_string(), "10.126.0.9:443");
+    assert_eq!(forwards[1].proto, "udp");
 }
