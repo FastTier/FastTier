@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
+import QRCode from 'qrcode';
 import Button from 'primevue/button';
+import Dialog from 'primevue/dialog';
+import InputText from 'primevue/inputtext';
+import Password from 'primevue/password';
 import { api, type NodeInfo, type TerminalInfo } from '../api';
 import { can, currentOrg, session } from '../session';
 import { tr } from '../i18n';
-import { formatTime, useConfirmDelete, useNotify } from '../use';
+import { copyText, formatTime, useConfirmDelete, useNotify } from '../use';
 
 const notify = useNotify();
 const confirmDelete = useConfirmDelete();
@@ -29,12 +33,64 @@ function remove(terminal: TerminalInfo) {
         try { await api.deleteTerminal(currentOrg.value!.id, terminal.id); await load(); } catch (error) { notify.fail(error); }
     });
 }
+
+const adding = ref(false);
+const busy = ref(false);
+const form = ref({ name: '', password: '' });
+const result = ref<{ name: string; config: string | null } | null>(null);
+const qr = ref('');
+
+function openAdd() {
+    form.value = { name: '', password: '' };
+    adding.value = true;
+}
+
+async function create() {
+    const org = currentOrg.value;
+    const user = session.user;
+    const identifier = user?.email ?? user?.username ?? user?.phone;
+    if (!org || !identifier || busy.value) return;
+    busy.value = true;
+    try {
+        const name = form.value.name.trim() || 'terminal';
+        const issued = await api.enrollTerminal({ org_id: org.id, identifier, password: form.value.password, name });
+        const config = issued.wg_config;
+        qr.value = config ? await QRCode.toDataURL(config, { margin: 1, width: 240, errorCorrectionLevel: 'L' }) : '';
+        result.value = { name, config };
+        adding.value = false;
+        form.value.password = '';
+        await load();
+    } catch (error) { notify.fail(error); } finally { busy.value = false; }
+}
+
+async function copyConfig() {
+    if (result.value?.config && await copyText(result.value.config)) notify.ok(tr('terminals.copied'));
+}
+
+function downloadConfig() {
+    if (!result.value?.config) return;
+    const safe = result.value.name.replace(/[^A-Za-z0-9_-]+/g, '-').slice(0, 15) || 'terminal';
+    const url = URL.createObjectURL(new Blob([result.value.config], { type: 'text/plain' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${safe}.conf`;
+    link.click();
+    URL.revokeObjectURL(url);
+}
+
+function closeResult() {
+    result.value = null;
+    qr.value = '';
+}
 </script>
 
 <template>
     <div class="ft-page-head">
         <h1>{{ tr('terminals.title') }}</h1>
-        <Button icon="pi pi-refresh" text rounded :aria-label="tr('common.refresh')" @click="load" />
+        <div class="ft-row">
+            <Button v-if="currentOrg" :label="tr('terminals.add')" icon="pi pi-plus" size="small" data-testid="terminal-add" @click="openAdd" />
+            <Button icon="pi pi-refresh" text rounded :aria-label="tr('common.refresh')" @click="load" />
+        </div>
     </div>
     <section v-if="!currentOrg" class="ft-card ft-empty">{{ tr('common.no_org') }}</section>
     <section v-else class="ft-card">
@@ -51,4 +107,34 @@ function remove(terminal: TerminalInfo) {
             </tr></tbody>
         </table></div>
     </section>
+
+    <Dialog v-model:visible="adding" modal :header="tr('terminals.add')" style="width: 400px">
+        <form class="ft-form" @submit.prevent="create">
+            <p class="ft-muted" style="margin: 0">{{ tr('terminals.add_hint') }}</p>
+            <div class="ft-field"><label>{{ tr('common.name') }}</label><InputText v-model="form.name" maxlength="100" :placeholder="tr('terminals.name_placeholder')" data-testid="terminal-name" /></div>
+            <div class="ft-field"><label>{{ tr('terminals.password') }}</label><Password v-model="form.password" :feedback="false" toggle-mask fluid :input-props="{ autocomplete: 'current-password' }" /></div>
+            <div class="ft-row" style="justify-content: flex-end">
+                <Button type="button" :label="tr('common.cancel')" severity="secondary" text @click="adding = false" />
+                <Button type="submit" :label="tr('terminals.create')" :loading="busy" :disabled="!form.password" data-testid="terminal-create" />
+            </div>
+        </form>
+    </Dialog>
+
+    <Dialog :visible="!!result" modal :header="tr('terminals.config_title')" style="width: 560px; max-width: 95vw" @update:visible="v => { if (!v) closeResult(); }">
+        <div v-if="result?.config" class="ft-form" data-testid="terminal-config">
+            <p class="ft-muted" style="margin: 0"><i class="pi pi-exclamation-triangle" /> {{ tr('terminals.once') }}</p>
+            <div style="display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start">
+                <div v-if="qr" style="text-align: center">
+                    <img :src="qr" width="240" height="240" alt="WireGuard QR" data-testid="terminal-qr" style="background: #fff; border-radius: 8px" />
+                    <div class="ft-muted" style="font-size: 12px">{{ tr('terminals.scan') }}</div>
+                </div>
+                <pre data-testid="terminal-config-text" style="flex: 1; min-width: 200px; margin: 0; padding: 10px; overflow: auto; max-height: 380px; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--ft-border); border-radius: 8px; font-size: 12px; user-select: all">{{ result.config }}</pre>
+            </div>
+            <div class="ft-row" style="justify-content: flex-end">
+                <Button :label="tr('terminals.copy')" icon="pi pi-copy" severity="secondary" size="small" @click="copyConfig" />
+                <Button :label="tr('terminals.download')" icon="pi pi-download" size="small" data-testid="terminal-download" @click="downloadConfig" />
+            </div>
+        </div>
+        <p v-else class="ft-muted" data-testid="terminal-no-node">{{ tr('terminals.no_node') }}</p>
+    </Dialog>
 </template>

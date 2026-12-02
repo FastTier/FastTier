@@ -173,6 +173,49 @@ test('an online payment is started from the billing page and credited by the gat
     await page.locator('[data-testid=ledger]').getByText('Online payment').waitFor();
 });
 
+test('a user adds a WireGuard terminal and receives a scannable config', async () => {
+    const api = async (method, path, body, token) => {
+        const response = await fetch(`${base}/api/platform/v1${path}`, {
+            method,
+            headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        assert.ok(response.ok, `${method} ${path} -> ${response.status}`);
+        return response.json();
+    };
+    const login = await api('POST', '/auth/login', { identifier: `admin-${suffix}@example.com`, password: 'correct-horse-battery' });
+    const { orgs } = await api('GET', '/me', undefined, login.token);
+    const org = orgs.find(o => o.name === `Acme ${suffix}`);
+    const { networks } = await api('GET', `/orgs/${org.id}/networks`, undefined, login.token);
+    const key = await api('POST', `/orgs/${org.id}/join-keys`, { network_ids: networks.map(n => n.id), label: 'wg' }, login.token);
+    const node = await api('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'wg-edge', public_key: 'hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=' });
+    await api('POST', '/control/v2/report', { public_addrs: ['udp://198.51.100.7:11010'], wg_port: 51821 }, node.device_token);
+
+    await page.locator('[data-nav=p-terminals]').click();
+    await page.locator('[data-testid=terminal-add]').click();
+    const dialog = page.getByRole('dialog');
+    await dialog.locator('[data-testid=terminal-name]').fill('my-phone');
+    await dialog.locator('input[type=password]').fill('correct-horse-battery');
+    await dialog.locator('[data-testid=terminal-create]').click();
+
+    const text = page.locator('[data-testid=terminal-config-text]');
+    await text.waitFor({ timeout: 8000 });
+    const config = await text.innerText();
+    assert.match(config, /^\[Interface\]\nPrivateKey = [A-Za-z0-9+/]{43}=\nAddress = 10\.\d+\.\d+\.\d+\/32/);
+    assert.match(config, /PublicKey = hSDwCYkwp1R0i33ctD73Wg2\/Og0mOBr066SpjqqbTmo=/);
+    assert.match(config, /Endpoint = 198\.51\.100\.7:51821/);
+    const qr = page.locator('[data-testid=terminal-qr]');
+    await qr.waitFor();
+    assert.ok(await qr.evaluate(img => img.complete && img.naturalWidth > 100), 'the QR code is rendered');
+    const [download] = await Promise.all([page.waitForEvent('download'), page.locator('[data-testid=terminal-download]').click()]);
+    assert.equal(download.suggestedFilename(), 'my-phone.conf');
+    await shot('terminal-config');
+
+    await page.getByRole('dialog').getByRole('button', { name: /close/i }).click();
+    await page.locator('tbody').getByText('my-phone').waitFor();
+    await page.locator('tbody').getByText('wg-edge').waitFor();
+});
+
 test('collapsing the sidebar keeps two-character labels', async () => {
     await page.goto(`${base}/#/p`);
     await page.locator('[data-nav=collapse]').click();

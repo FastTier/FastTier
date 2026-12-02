@@ -133,6 +133,8 @@ export const api = {
     terminals: (org: string) => get<{ terminals: TerminalInfo[] }>(`${o(org)}/terminals`),
     updateTerminal: (org: string, id: string, b: Record<string, unknown>) => patch<TerminalInfo>(`${o(org)}/terminals/${id}`, b),
     deleteTerminal: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/terminals/${id}`),
+    enrollTerminal: (b: { org_id: string; identifier: string; password: string; name: string }) =>
+        post<{ device_id: string; status: string; device_token: string; wg_private_key: string; wg_config: string | null }>('/control/v2/enroll', { kind: 'terminal', method: 'user_login', generate_key: true, ...b }),
 
     limits: (org: string) => get<{ policies: LimitPolicy[] }>(`${o(org)}/limits`),
     saveLimit: (org: string, b: { scope_kind: string; scope_id?: string; traffic_bytes?: number | null; bandwidth_up_bps?: number | null; bandwidth_down_bps?: number | null; cycle: ResetCycle; on_exceed: OnExceed }) => put<LimitPolicy>(`${o(org)}/limits`, b),
