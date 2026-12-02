@@ -160,6 +160,8 @@ enum SubCommand {
     Logger(LoggerArgs),
     #[command(about = "manage temporary credentials")]
     Credential(CredentialArgs),
+    #[command(about = "show how this node is linked to a FastTier platform")]
+    Platform(PlatformArgs),
     #[command(about = t!("core_clap.generate_completions").to_string())]
     GenAutocomplete { shell: ShellType },
 }
@@ -343,6 +345,100 @@ fn parse_dns_file(contents: &str) -> Result<easytier_proto::core_config::DnsConf
     let file: DnsFile = toml::from_str(contents)
         .context("expected a DNS-only TOML file containing [dns] and/or [[dns.zone]]")?;
     Ok(file.dns)
+}
+
+#[derive(Args, Debug)]
+struct PlatformArgs {
+    #[command(subcommand)]
+    sub_command: Option<PlatformSubCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+enum PlatformSubCommand {
+    #[command(about = "show the platform, device, limit verdict and networks assigned to this node")]
+    Status {
+        #[arg(
+            long,
+            default_value = ".",
+            help = "directory holding fasttier-platform.json (the --state-dir given to easytier-core)"
+        )]
+        state_dir: PathBuf,
+    },
+}
+
+async fn handle_platform_status(
+    state_dir: &std::path::Path,
+    format: &OutputFormat,
+) -> Result<(), Error> {
+    use fasttier_platform_client::{ControlClient, State, types::Verdict};
+    let path = state_dir.join("fasttier-platform.json");
+    let state = State::load(&path)?.with_context(|| {
+        format!(
+            "{} not found; start easytier-core with --control-url and --join-key first",
+            path.display()
+        )
+    })?;
+    let client = ControlClient::new(&state.control_url, Some(state.device_token.clone()))?;
+    let map = client.map(None, 0).await.with_context(|| {
+        format!("asking {} for this node's network map", state.control_url)
+    })?;
+    let verdict = match &map.limit {
+        None => "none".to_string(),
+        Some(Verdict::Allow { .. }) => "allow".to_string(),
+        Some(Verdict::Throttle { reasons, .. }) => format!("throttle ({})", reasons.join(", ")),
+        Some(Verdict::Block { reasons }) => format!("block ({})", reasons.join(", ")),
+    };
+    let status = if map.is_pending() { "pending" } else { "active" };
+    if matches!(format, OutputFormat::Json) {
+        let networks: Vec<_> = map
+            .networks
+            .iter()
+            .map(|n| {
+                serde_json::json!({
+                    "id": n.id, "name": n.name, "cidr": n.cidr, "ip": n.ip,
+                    "peers": n.peers.iter().map(|p| serde_json::json!({
+                        "id": p.id, "name": p.name, "ip": p.ip, "endpoints": p.endpoints,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "control_url": state.control_url,
+                "device_id": state.device_id,
+                "org_id": state.org_id,
+                "device_name": map.device.name,
+                "status": status,
+                "revision": map.revision,
+                "limit": verdict,
+                "networks": networks,
+            }))?
+        );
+        return Ok(());
+    }
+    println!("platform : {}", state.control_url);
+    println!("device   : {} ({})", map.device.name, state.device_id);
+    println!("org      : {}", state.org_id);
+    println!("status   : {status}");
+    println!("revision : {}", map.revision);
+    println!("limit    : {verdict}");
+    if map.networks.is_empty() {
+        println!("networks : none");
+    }
+    for network in &map.networks {
+        println!(
+            "network  : {} {} ip={} peers={}",
+            network.name,
+            network.cidr,
+            network.ip,
+            network.peers.len()
+        );
+        for peer in &network.peers {
+            println!("  peer   : {} {}", peer.name, peer.ip);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Args, Debug)]
@@ -4051,6 +4147,14 @@ async fn main() -> Result<(), Error> {
             }
             Some(VpnPortalSubCommand::ClearClients) => {
                 handler.handle_vpn_portal_clear_clients().await?;
+            }
+        },
+        SubCommand::Platform(args) => match args.sub_command {
+            Some(PlatformSubCommand::Status { state_dir }) => {
+                handle_platform_status(&state_dir, handler.output_format).await?;
+            }
+            None => {
+                handle_platform_status(std::path::Path::new("."), handler.output_format).await?;
             }
         },
         SubCommand::Node(sub_cmd) => {
