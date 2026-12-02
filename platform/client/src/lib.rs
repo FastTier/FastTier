@@ -12,5 +12,5 @@ pub mod state;
 pub mod types;
 
 pub use client::{ControlClient, ControlError};
-pub use runner::{Applier, Options, Plan, Runner, Transport};
+pub use runner::{Applier, Counters, Options, Plan, Runner, Transport};
 pub use state::State;

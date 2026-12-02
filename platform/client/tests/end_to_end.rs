@@ -2,22 +2,27 @@
 
 use anyhow::Result;
 use fasttier_platform_client::{
-    Applier, ControlClient, Options, Plan, Runner, Transport,
+    Applier, ControlClient, Counters, Options, Plan, Runner, Transport,
     compile::tag_endpoint,
     enroll::enroll_node,
     types::{EnrollMethod, EnrollRequest, Report},
 };
 use fasttier_platform_server::{App, open, router};
 use serde_json::{Value, json};
-use std::{sync::{Arc, Mutex}, time::Duration};
+use std::{collections::BTreeMap, sync::{Arc, Mutex}, time::Duration};
+use uuid::Uuid;
 
 #[derive(Clone, Default)]
-struct Recorder(Arc<Mutex<Vec<Plan>>>);
+struct Recorder(Arc<Mutex<Vec<Plan>>>, Arc<Mutex<BTreeMap<Uuid, Counters>>>);
 
 impl Applier for Recorder {
     async fn apply(&mut self, plan: &Plan) -> Result<()> {
         self.0.lock().unwrap().push(plan.clone());
         Ok(())
+    }
+
+    fn counters(&self) -> BTreeMap<Uuid, Counters> {
+        self.1.lock().unwrap().clone()
     }
 }
 
@@ -25,6 +30,9 @@ struct Fixture {
     url: String,
     join_key: String,
     network: String,
+    api: String,
+    token: String,
+    org: String,
 }
 
 async fn post(http: &reqwest::Client, url: &str, token: Option<&str>, body: Value) -> Value {
@@ -64,7 +72,7 @@ async fn fixture() -> Fixture {
     let network = post(&http, &format!("{api}/orgs/{org_id}/networks"), Some(&token), json!({ "name": "office", "cidr": "10.144.0.0/24" })).await;
     let network_id = network["id"].as_str().unwrap().to_string();
     let key = post(&http, &format!("{api}/orgs/{org_id}/join-keys"), Some(&token), json!({ "label": "test", "network_ids": [network_id], "max_uses": 5 })).await;
-    Fixture { url, join_key: key["key"].as_str().unwrap().to_string(), network: network_id }
+    Fixture { url, join_key: key["key"].as_str().unwrap().to_string(), network: network_id, api, token, org: org_id.to_string() }
 }
 
 async fn wait_for(plans: &Arc<Mutex<Vec<Plan>>>, what: &str, ready: impl Fn(&[Plan]) -> bool) {
@@ -162,5 +170,64 @@ async fn rejected_token_stops_instances_and_errors() {
     let error = runner.run(std::future::pending()).await.unwrap_err();
     assert!(error.to_string().contains("enrol again"), "{error:#}");
     assert!(recorder.0.lock().unwrap().is_empty(), "nothing was running, so nothing is stopped");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+async fn network_usage(fx: &Fixture, http: &reqwest::Client, network: &str) -> (u64, u64) {
+    let usage: Value = http.get(format!("{}/orgs/{}/usage", fx.api, fx.org)).bearer_auth(&fx.token).send().await.unwrap().json().await.unwrap();
+    usage["totals"].as_array().unwrap().iter().find(|t| t["scope_kind"] == "network" && t["scope_id"] == network).map_or((0, 0), |t| (t["up_bytes"].as_u64().unwrap(), t["down_bytes"].as_u64().unwrap()))
+}
+
+async fn wait_usage(fx: &Fixture, http: &reqwest::Client, expected: (u64, u64)) {
+    let mut seen = (0, 0);
+    for _ in 0..200 {
+        seen = network_usage(fx, http, &fx.network).await;
+        if seen == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("expected usage {expected:?}, platform has {seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn traffic_is_metered_and_a_quota_stops_the_instances() {
+    let fx = fixture().await;
+    let dir = std::env::temp_dir().join(format!("ft-e2e-{}", uuid::Uuid::new_v4()));
+    let state_path = dir.join("state.json");
+    let state = enroll_node(&fx.url, "node-a", EnrollMethod::JoinKey { join_key: fx.join_key.clone() }, &state_path).await.unwrap();
+
+    let recorder = Recorder::default();
+    let mut options = Options::new(state_path.clone());
+    options.poll_every = Duration::from_millis(100);
+    options.wait_secs = 2;
+    options.base_port = 28110;
+    options.report_every = Duration::from_millis(150);
+    let mut runner = Runner::new(state.clone(), options, recorder.clone()).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move { runner.run(async { let _ = stopped.await; }).await.unwrap() });
+
+    wait_for(&recorder.0, "the instance to start", |p| p.iter().any(|p| p.start.len() == 1)).await;
+    let instance = recorder.0.lock().unwrap()[0].start[0].instance_id;
+    let http = reqwest::Client::new();
+    let counters = |up, down| {
+        recorder.1.lock().unwrap().insert(instance, Counters { up, down });
+    };
+
+    counters(1000, 4000);
+    wait_usage(&fx, &http, (1000, 4000)).await;
+    counters(1500, 4200);
+    wait_usage(&fx, &http, (1500, 4200)).await;
+    counters(10, 20);
+    wait_usage(&fx, &http, (1510, 4220)).await;
+
+    let policy = json!({ "scope_kind": "network", "scope_id": fx.network, "traffic_bytes": 2000, "on_exceed": { "kind": "block" } });
+    let response = http.put(format!("{}/orgs/{}/limits", fx.api, fx.org)).bearer_auth(&fx.token).json(&policy).send().await.unwrap();
+    assert!(response.status().is_success(), "{}", response.text().await.unwrap());
+    counters(5000, 400);
+    wait_for(&recorder.0, "the quota to stop the instance", |p| p.iter().any(|p| p.stop.contains(&instance))).await;
+
+    stop.send(()).unwrap();
+    handle.await.unwrap();
     std::fs::remove_dir_all(dir).ok();
 }

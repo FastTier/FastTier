@@ -7,8 +7,9 @@
 use crate::client::{ControlClient, ControlError, Watch};
 use crate::compile::{Compiled, compile, tag_endpoint};
 use crate::state::State;
-use crate::types::{MapResponse, Report};
+use crate::types::{MapResponse, Report, Verdict};
 use anyhow::{Context, Result};
+use serde_json::json;
 use std::{collections::BTreeMap, future::Future, path::PathBuf, time::Duration};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -42,9 +43,38 @@ impl Plan {
     }
 }
 
+/// Data-plane bytes an instance has sent (`up`) and received (`down`) since it started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counters {
+    pub up: u64,
+    pub down: u64,
+}
+
+impl Counters {
+    /// Traffic since `before`. A smaller value means the instance restarted, so the whole value is new.
+    pub fn since(self, before: Counters) -> Counters {
+        let field = |now: u64, then: u64| if now >= then { now - then } else { now };
+        Counters { up: field(self.up, before.up), down: field(self.down, before.down) }
+    }
+
+    fn add(&mut self, other: Counters) {
+        self.up = self.up.saturating_add(other.up);
+        self.down = self.down.saturating_add(other.down);
+    }
+
+    fn is_zero(self) -> bool {
+        self.up == 0 && self.down == 0
+    }
+}
+
 /// Starts, replaces and stops instances. The easytier-core binding implements this.
 pub trait Applier {
     fn apply(&mut self, plan: &Plan) -> impl Future<Output = Result<()>> + Send;
+
+    /// Cumulative traffic of every running instance, keyed by instance id.
+    fn counters(&self) -> BTreeMap<Uuid, Counters> {
+        BTreeMap::new()
+    }
 }
 
 /// `running` maps instance id to the TOML it was started with.
@@ -86,6 +116,11 @@ pub struct Runner<A: Applier> {
     options: Options,
     applier: A,
     running: BTreeMap<Uuid, String>,
+    instance_network: BTreeMap<Uuid, String>,
+    baselines: BTreeMap<Uuid, Counters>,
+    /// Traffic per network that the platform has not acknowledged yet.
+    pending: BTreeMap<String, Counters>,
+    blocked: bool,
     networks: Vec<(String, u16)>,
     revision: Option<u64>,
     transport: Transport,
@@ -103,7 +138,7 @@ impl<A: Applier> Runner<A> {
     pub fn new(state: State, options: Options, applier: A) -> Result<Self> {
         let client = ControlClient::new(&state.control_url, Some(state.device_token.clone()))?;
         let transport = options.transport;
-        Ok(Self { client, state, options, applier, running: BTreeMap::new(), networks: Vec::new(), revision: None, transport, upgrade_at: None, last_report: None, failures: 0, idle: false })
+        Ok(Self { client, state, options, applier, running: BTreeMap::new(), instance_network: BTreeMap::new(), baselines: BTreeMap::new(), pending: BTreeMap::new(), blocked: false, networks: Vec::new(), revision: None, transport, upgrade_at: None, last_report: None, failures: 0, idle: false })
     }
 
     pub fn transport(&self) -> Transport {
@@ -118,9 +153,21 @@ impl<A: Applier> Runner<A> {
     pub async fn run(&mut self, stop: impl Future<Output = ()>) -> Result<()> {
         tokio::pin!(stop);
         loop {
+            let report_in = self.report_in();
             let fetched = tokio::select! {
-                result = self.fetch() => result,
+                result = self.fetch() => Some(result),
                 () = &mut stop => break,
+                () = async {
+                    match report_in {
+                        Some(wait) => tokio::time::sleep(wait).await,
+                        None => std::future::pending().await,
+                    }
+                } => None,
+            };
+            // A report that falls due while waiting for the map interrupts the wait; the next wait starts afresh.
+            let Some(fetched) = fetched else {
+                self.maybe_report().await?;
+                continue;
             };
             match fetched {
                 Ok(Some(map)) => {
@@ -231,16 +278,53 @@ impl<A: Applier> Runner<A> {
     async fn reconcile_to(&mut self, desired: Vec<Compiled>) -> Result<()> {
         let plan = diff(&self.running, &desired);
         if !plan.is_empty() {
+            // Bank what the outgoing instances moved before their counters disappear.
+            self.collect_usage();
             self.applier.apply(&plan).await?;
+            for id in plan.stop.iter().chain(plan.replace.iter().map(|c| &c.instance_id)) {
+                self.baselines.remove(id);
+                self.instance_network.remove(id);
+            }
             for id in &plan.stop {
                 self.running.remove(id);
             }
             for c in plan.start.iter().chain(&plan.replace) {
                 self.running.insert(c.instance_id, c.toml.clone());
+                self.instance_network.insert(c.instance_id, c.network_id.clone());
             }
         }
         self.networks = desired.iter().map(|c| (c.network_id.clone(), c.listen_port)).collect();
         Ok(())
+    }
+
+    /// Moves the traffic seen since the last call into `pending`.
+    fn collect_usage(&mut self) {
+        let current = self.applier.counters();
+        for (id, now) in &current {
+            let Some(network) = self.instance_network.get(id) else { continue };
+            let before = self.baselines.insert(*id, *now).unwrap_or_default();
+            let delta = now.since(before);
+            if !delta.is_zero() {
+                self.pending.entry(network.clone()).or_default().add(delta);
+            }
+        }
+        self.baselines.retain(|id, _| current.contains_key(id));
+    }
+
+    fn usage_payload(&self) -> Option<serde_json::Value> {
+        let mut total = Counters::default();
+        let mut networks = serde_json::Map::new();
+        for (network, counters) in &self.pending {
+            total.add(*counters);
+            networks.insert(network.clone(), json!({ "up": counters.up, "down": counters.down }));
+        }
+        (!total.is_zero()).then(|| json!({ "up": total.up, "down": total.down, "networks": networks }))
+    }
+
+    /// Time until the next report is due, or `None` while there is no map to report on.
+    fn report_in(&self) -> Option<Duration> {
+        self.revision?;
+        Some(self.last_report.map_or(Duration::ZERO, |at| self.options.report_every.saturating_sub(at.elapsed())))
     }
 
     async fn maybe_report(&mut self) -> Result<(), ControlError> {
@@ -248,15 +332,25 @@ impl<A: Applier> Runner<A> {
             return Ok(());
         }
         self.last_report = Some(Instant::now());
+        self.collect_usage();
         let public_addrs = self.options.public_host.as_ref().map(|host| self.networks.iter().map(|(id, port)| tag_endpoint(&format!("tcp://{host}:{port}"), id)).collect());
-        let report = Report { public_addrs, version: Some(env!("CARGO_PKG_VERSION").into()), os: Some(std::env::consts::OS.into()), ..Report::default() };
+        let report = Report { public_addrs, version: Some(env!("CARGO_PKG_VERSION").into()), os: Some(std::env::consts::OS.into()), usage: self.usage_payload(), ..Report::default() };
         match self.client.report(&report).await {
             Err(ControlError::Unauthorized) => Err(ControlError::Unauthorized),
             Err(error) => {
-                tracing::warn!(%error, "report failed");
+                tracing::warn!(%error, "report failed; the traffic is sent with the next report");
                 Ok(())
             }
-            Ok(_) => Ok(()),
+            Ok(answer) => {
+                self.pending.clear();
+                // A verdict that flips between block and allow changes what should run, not the map revision.
+                let blocked = answer.get("limit").and_then(|v| serde_json::from_value::<Verdict>(v.clone()).ok()).is_some_and(|v| v.is_blocked());
+                if blocked != self.blocked {
+                    self.blocked = blocked;
+                    self.revision = None;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -277,6 +371,13 @@ mod tests {
         assert_eq!(plan.replace, vec![c(2, "b2")]);
         assert_eq!(plan.stop, vec![Uuid::from_u128(3)]);
         assert!(diff(&running, &[c(1, "a"), c(2, "b"), c(3, "c")]).is_empty());
+    }
+
+    #[test]
+    fn counters_since_handles_restarts() {
+        let before = Counters { up: 100, down: 50 };
+        assert_eq!(Counters { up: 160, down: 50 }.since(before), Counters { up: 60, down: 0 });
+        assert_eq!(Counters { up: 7, down: 9 }.since(before), Counters { up: 7, down: 9 });
     }
 
     #[test]

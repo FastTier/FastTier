@@ -7,12 +7,14 @@ use crate::{
     proto::common::FlagsPatch,
 };
 use anyhow::{Context, Result};
+use easytier_core::foundation::stats::MetricName;
 use fasttier_platform_client::{
-    Applier, Options, Plan, Runner, State,
+    Applier, Counters, Options, Plan, Runner, State,
     enroll::enroll_node,
     types::EnrollMethod,
 };
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -61,6 +63,24 @@ impl Applier for ManagerApplier {
                 .with_context(|| format!("starting network {}", compiled.network_id))?;
         }
         Ok(())
+    }
+
+    /// Data-plane bytes this node sent and received, per network instance.
+    fn counters(&self) -> BTreeMap<uuid::Uuid, Counters> {
+        let mut out = BTreeMap::new();
+        for id in self.manager.instance_ids() {
+            let Some(instance) = self.manager.instance(id) else { continue };
+            let mut counters = Counters::default();
+            for metric in instance.metric_snapshots() {
+                match metric.name {
+                    MetricName::TrafficBytesTx => counters.up += metric.value,
+                    MetricName::TrafficBytesRx => counters.down += metric.value,
+                    _ => {}
+                }
+            }
+            out.insert(id, counters);
+        }
+        out
     }
 }
 
