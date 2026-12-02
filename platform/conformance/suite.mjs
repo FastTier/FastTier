@@ -382,6 +382,15 @@ describe("wireguard terminals", () => {
     const again = await ok("POST", "/control/v2/wg-config", { token: state.wg.device_token, body: { private_key: state.wg.wg_private_key } });
     assert.equal(keyLine(again.config, "Endpoint"), "203.0.113.5:52000");
   });
+
+  it("lets an administrator set the WireGuard port and rejects bad ports", async () => {
+    await fails("PATCH", `/orgs/${state.org}/nodes/${state.nodeA.device_id}`, { token: state.admin, body: { wg_port: 0 } }, 400);
+    await fails("PATCH", `/orgs/${state.org}/nodes/${state.nodeA.device_id}`, { token: state.admin, body: { wg_port: 70000 } }, 400);
+    const node = await ok("PATCH", `/orgs/${state.org}/nodes/${state.nodeA.device_id}`, { token: state.admin, body: { wg_port: 52100 } });
+    assert.equal(node.wg_port, 52100);
+    const again = await ok("POST", "/control/v2/wg-config", { token: state.wg.device_token, body: { private_key: state.wg.wg_private_key } });
+    assert.equal(keyLine(again.config, "Endpoint"), "203.0.113.5:52100");
+  });
 });
 
 describe("pending approval and device replacement", () => {

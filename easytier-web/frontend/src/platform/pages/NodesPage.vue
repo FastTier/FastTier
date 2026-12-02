@@ -15,6 +15,8 @@ const nodes = ref<NodeInfo[]>([]);
 const keys = ref<JoinKey[]>([]);
 const dialog = ref(false);
 const created = ref('');
+const editing = ref<NodeInfo | null>(null);
+const wgPort = ref<number | null>(51820);
 const form = ref<{ label: string; max_uses: number | null; days: number | null }>({ label: '', max_uses: null, days: null });
 
 async function load() {
@@ -38,6 +40,21 @@ async function approve(node: NodeInfo) {
 async function toggle(node: NodeInfo) {
     try {
         await api.updateNode(currentOrg.value!.id, node.id, { status: node.status === 'disabled' ? 'active' : 'disabled' });
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+function openEdit(node: NodeInfo) {
+    editing.value = node;
+    wgPort.value = node.wg_port;
+}
+
+async function saveEdit() {
+    if (!editing.value || !wgPort.value) return;
+    try {
+        await api.updateNode(currentOrg.value!.id, editing.value.id, { wg_port: wgPort.value });
+        editing.value = null;
+        notify.ok(tr('common.saved'));
         await load();
     } catch (error) { notify.fail(error); }
 }
@@ -100,6 +117,7 @@ async function copyKey() {
                         <template v-if="can.network()">
                             <Button v-if="node.status === 'pending'" size="small" :label="tr('nodes.approve')" text @click="approve(node)" />
                             <Button v-else size="small" :label="node.status === 'disabled' ? tr('nodes.enable') : tr('nodes.disable')" text severity="secondary" @click="toggle(node)" />
+                            <Button icon="pi pi-pencil" text rounded severity="secondary" :aria-label="tr('nodes.edit')" data-testid="edit-node" @click="openEdit(node)" />
                             <Button icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="remove(node)" />
                         </template>
                     </td>
@@ -121,6 +139,16 @@ async function copyKey() {
             </table></div>
         </section>
     </template>
+
+    <Dialog :visible="!!editing" modal :header="tr('nodes.edit')" style="width: 380px" @update:visible="editing = null">
+        <form class="ft-form" @submit.prevent="saveEdit">
+            <div class="ft-field"><label>{{ tr('nodes.wg_port') }}</label><InputNumber v-model="wgPort" :min="1" :max="65535" :use-grouping="false" input-id="wg-port" fluid /></div>
+            <div class="ft-row" style="justify-content: flex-end">
+                <Button type="button" :label="tr('common.cancel')" severity="secondary" text @click="editing = null" />
+                <Button type="submit" :label="tr('common.save')" data-testid="save-node" />
+            </div>
+        </form>
+    </Dialog>
 
     <Dialog v-model:visible="dialog" modal :header="tr('nodes.key_new')" style="width: 440px">
         <div v-if="created" class="ft-form">

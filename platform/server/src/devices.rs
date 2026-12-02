@@ -123,6 +123,11 @@ pub async fn patch_node(State(app): State<App>, headers: HeaderMap, Path((org, i
         }
         sets.push("max_terminals = ?");
     }
+    if b.get("wg_port").is_some() {
+        let port = b["wg_port"].as_i64().filter(|n| (1..=65535).contains(n)).ok_or_else(|| bad("invalid_request").msg("wg_port"))?;
+        sets.push("wg_port = ?");
+        values.push(P::I(port));
+    }
     if let Some(tags) = b["tags"].as_array() {
         let tags: Vec<String> = tags.iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).collect();
         sets.push("tags = ?");

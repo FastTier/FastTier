@@ -214,6 +214,15 @@ test('a user adds a WireGuard terminal and receives a scannable config', async (
     await page.getByRole('dialog').getByRole('button', { name: /close/i }).click();
     await page.locator('tbody').getByText('my-phone').waitFor();
     await page.locator('tbody').getByText('wg-edge').waitFor();
+
+    await page.locator('[data-nav=p-nodes]').click();
+    await page.locator('tr', { hasText: 'wg-edge' }).locator('[data-testid=edit-node]').click();
+    const edit = page.getByRole('dialog');
+    await edit.locator('#wg-port input, input#wg-port').first().fill('51900');
+    await edit.locator('[data-testid=save-node]').click();
+    await edit.waitFor({ state: 'hidden' });
+    const updated = await api('GET', `/orgs/${org.id}/nodes`, undefined, login.token);
+    assert.equal(updated.nodes.find(n => n.name === 'wg-edge').wg_port, 51900);
 });
 
 test('collapsing the sidebar keeps two-character labels', async () => {

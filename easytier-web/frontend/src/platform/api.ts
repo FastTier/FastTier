@@ -54,7 +54,7 @@ export interface User { id: string; email: string | null; username: string | nul
 export interface Org { id: string; slug: string; name: string; hidden: boolean; self_enroll: boolean; allow_pending: boolean; max_terminals_per_user: number; revision: number; role?: string }
 export interface Network { id: string; org_id: string; name: string; cidr: string; topology: string; discovery: boolean; created_at: number; members?: NetworkMember[] }
 export interface NetworkMember { id: string; name: string; kind: 'node' | 'terminal'; ip: string }
-export interface NodeInfo { id: string; name: string; status: string; online: boolean; last_seen: number | null; os: string; version: string; public_addrs: string[]; tags: string[]; allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; load: number; owner_user_id: string | null }
+export interface NodeInfo { id: string; name: string; status: string; online: boolean; last_seen: number | null; os: string; version: string; public_addrs: string[]; tags: string[]; allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; load: number; wg_port: number; owner_user_id: string | null }
 export interface TerminalInfo { id: string; user_id: string; name: string; protocol: string; node_id: string | null; status: string; last_seen: number | null }
 export interface Member { id: string; email: string | null; username: string | null; display_name: string; role: string; created_at: number }
 export interface Invitation { id: string; code: string; kind: string; target: string | null; role: string; max_uses: number; used_count: number; expires_at: number | null; created_at: number }

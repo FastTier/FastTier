@@ -765,6 +765,11 @@ export function createApp(deps: Deps) {
       sets.push("max_terminals = ?");
       values.push(body.max_terminals);
     }
+    if (body.wg_port !== undefined) {
+      if (!Number.isInteger(body.wg_port) || body.wg_port < 1 || body.wg_port > 65535) throw bad("invalid_request", "wg_port");
+      sets.push("wg_port = ?");
+      values.push(body.wg_port);
+    }
     if (Array.isArray(body.tags)) (sets.push("tags = ?"), values.push(JSON.stringify(body.tags.map(String))));
     if (sets.length) {
       await exec(db, `UPDATE nodes SET ${sets.join(", ")} WHERE id = ?`, ...values, node.id);
