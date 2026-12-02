@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use crate::{App, access::*, p, util::*};
 
 const BILLING: &[&str] = &["owner", "admin", "billing_admin"];
-const SETTINGS: &[&str] = &["registration", "billing_enforce", "billing_default_entitlements"];
+const SETTINGS: &[&str] = &["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key"];
+const SECRET_SETTINGS: &[&str] = &["epay_key"];
+const MASK: &str = "********";
 const MAX_MONEY: i64 = 1_000_000_000_000;
 
 fn cents(v: &Value, key: &str, min: i64) -> Res<i64> {
@@ -242,7 +244,8 @@ pub async fn get_settings(State(app): State<App>, headers: HeaderMap) -> Out {
     let rows = all(&app.pool, "SELECT key, value FROM settings", p![]).await?;
     let mut map = serde_json::Map::new();
     for row in rows.iter().filter(|r| SETTINGS.contains(&s(r, "key"))) {
-        map.insert(s(row, "key").to_string(), row["value"].clone());
+        let masked = SECRET_SETTINGS.contains(&s(row, "key")) && !s(row, "value").is_empty();
+        map.insert(s(row, "key").to_string(), if masked { json!(MASK) } else { row["value"].clone() });
     }
     ok(json!({ "settings": map }))
 }
@@ -263,11 +266,18 @@ pub async fn put_setting(State(app): State<App>, headers: HeaderMap, bytes: Byte
             let parsed: Value = serde_json::from_str(&value).unwrap_or(Value::Null);
             call_domain("pricing.entitlements", json!({ "plans": [parsed] }))?;
         }
+        "public_url" | "epay_url" if !is_http_url(&value) => return Err(bad("invalid_request").msg("value must be an http(s) URL")),
         _ => {}
     }
+    let secret = SECRET_SETTINGS.contains(&key.as_str());
     run(&app.pool, "INSERT INTO settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", p![&key, &value]).await?;
-    audit(&app, None, Some(&user_id), "setting.update", "setting", &key, json!({ "value": value })).await?;
-    ok(json!({ "key": key, "value": value }))
+    audit(&app, None, Some(&user_id), "setting.update", "setting", &key, if secret { json!({}) } else { json!({ "value": value }) }).await?;
+    ok(json!({ "key": key, "value": if secret { MASK.to_string() } else { value } }))
+}
+
+fn is_http_url(value: &str) -> bool {
+    let rest = value.strip_prefix("https://").or_else(|| value.strip_prefix("http://"));
+    rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/') && !value.contains(char::is_whitespace))
 }
 
 // ------------------------------------------------------------- wallet admin
@@ -469,4 +479,133 @@ pub async fn redeem(State(app): State<App>, headers: HeaderMap, Path(org): Path<
     let balance = move_money(&app, &org_id, value, "redeem", &code_id, s(&code, "note")).await?;
     audit(&app, Some(&org_id), Some(&user_id), "billing.redeem", "redeem_code", &code_id, json!({ "cents": value })).await?;
     ok(json!({ "credited_cents": value, "balance_cents": balance }))
+}
+
+// ------------------------------------------------------- payment gateways
+
+const CHANNELS: &[&str] = &["alipay", "wxpay", "qqpay"];
+
+fn money_text(amount_cents: i64) -> String {
+    format!("{}.{:02}", amount_cents / 100, amount_cents % 100)
+}
+
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+struct Epay {
+    url: String,
+    pid: String,
+    key: String,
+    public_url: String,
+}
+
+async fn epay_config(app: &App) -> Res<Option<Epay>> {
+    let (url, pid, key, public_url) = (setting(app, "epay_url").await?, setting(app, "epay_pid").await?, setting(app, "epay_key").await?, setting(app, "public_url").await?);
+    Ok(match (url, pid, key, public_url) {
+        (Some(url), Some(pid), Some(key), Some(public_url)) if ![&url, &pid, &key, &public_url].iter().any(|v| v.is_empty()) => {
+            Some(Epay { url: url.trim_end_matches('/').to_string(), pid, key, public_url: public_url.trim_end_matches('/').to_string() })
+        }
+        _ => None,
+    })
+}
+
+pub async fn providers(State(app): State<App>, headers: HeaderMap) -> Out {
+    ctx(&app, &headers).await?.user()?;
+    let list = if epay_config(&app).await?.is_some() { vec![json!({ "id": "epay", "channels": CHANNELS })] } else { vec![] };
+    ok(json!({ "providers": list }))
+}
+
+pub async fn topup(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>, bytes: Bytes) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(BILLING)).await?;
+    let org_id = s(&a.org, "id").to_string();
+    let user_id = s(&a.user, "id").to_string();
+    let b = body(&bytes);
+    if str_req(&b, "provider", 32)? != "epay" {
+        return Err(bad("invalid_provider"));
+    }
+    let channel = str_opt(&b, "channel", 16)?.unwrap_or_else(|| "alipay".into());
+    if !CHANNELS.contains(&channel.as_str()) {
+        return Err(bad("invalid_channel"));
+    }
+    let amount = cents(&b["cents"], "cents", 1)?;
+    let config = epay_config(&app).await?.ok_or_else(|| bad("provider_unavailable"))?;
+    let id = uuid().replace('-', "");
+    run(
+        &app.pool,
+        "INSERT INTO payments (id, org_id, user_id, provider, channel, amount_cents, status, created_at) VALUES (?,?,?,?,?,?,?,?)",
+        p![&id, &org_id, &user_id, "epay", &channel, amount, "pending", now()],
+    )
+    .await?;
+    let params = json!({
+        "pid": config.pid, "type": channel, "out_trade_no": id,
+        "notify_url": format!("{}/api/platform/v1/payments/epay/notify", config.public_url),
+        "return_url": format!("{}/#/p/billing", config.public_url),
+        "name": "FastTier top-up", "money": money_text(amount),
+    });
+    let sign = call_domain("payments.epay_sign", json!({ "params": params, "key": config.key }))?;
+    let mut fields: Vec<(String, String)> = params.as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect();
+    fields.push(("sign".into(), s(&sign, "sign").to_string()));
+    fields.push(("sign_type".into(), "MD5".into()));
+    let query = fields.iter().map(|(k, v)| format!("{k}={}", percent_encode(v))).collect::<Vec<_>>().join("&");
+    audit(&app, Some(&org_id), Some(&user_id), "billing.topup", "payment", &id, json!({ "cents": amount, "channel": channel })).await?;
+    created(json!({ "payment_id": id, "pay_url": format!("{}/submit.php?{query}", config.url) }))
+}
+
+pub async fn payments(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(BILLING)).await?;
+    let rows = all(
+        &app.pool,
+        "SELECT id, provider, channel, amount_cents, status, created_at, paid_at FROM payments WHERE org_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 100",
+        p![s(&a.org, "id")],
+    )
+    .await?;
+    ok(json!({ "payments": rows }))
+}
+
+fn parse_money(text: &str) -> Option<i64> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    if !digits(whole) || fraction.len() > 2 || (!fraction.is_empty() && !digits(fraction)) {
+        return None;
+    }
+    let whole: i64 = whole.parse().ok()?;
+    let fraction: i64 = format!("{fraction:0<2}").parse().ok()?;
+    whole.checked_mul(100)?.checked_add(fraction)
+}
+
+/// The gateway calls this with a signed GET (or form POST); the body must be exactly `success` once handled.
+pub async fn epay_notify(State(app): State<App>, axum::extract::Form(params): axum::extract::Form<HashMap<String, String>>) -> Res<(StatusCode, &'static str)> {
+    const FAIL: (StatusCode, &str) = (StatusCode::BAD_REQUEST, "fail");
+    let Some(config) = epay_config(&app).await? else { return Ok(FAIL) };
+    let get = |k: &str| params.get(k).map(String::as_str).unwrap_or("");
+    if get("pid") != config.pid {
+        return Ok(FAIL);
+    }
+    let received: std::collections::BTreeMap<_, _> = params.iter().collect();
+    if !call_domain("payments.epay_verify", json!({ "params": received, "key": config.key }))?["valid"].as_bool().unwrap_or(false) {
+        return Ok(FAIL);
+    }
+    let Some(payment) = first(&app.pool, "SELECT * FROM payments WHERE id = ? AND provider = 'epay'", p![get("out_trade_no")]).await? else { return Ok(FAIL) };
+    if get("trade_status") != "TRADE_SUCCESS" {
+        return Ok((StatusCode::OK, "success"));
+    }
+    if parse_money(get("money")) != Some(i(&payment, "amount_cents")) {
+        return Ok(FAIL);
+    }
+    let reference: String = get("trade_no").chars().take(100).collect();
+    let claimed = run(&app.pool, "UPDATE payments SET status = 'paid', paid_at = ?, provider_ref = ? WHERE id = ? AND status = 'pending'", p![now(), &reference, s(&payment, "id")]).await?;
+    if claimed == 1 {
+        let credited = move_money(&app, s(&payment, "org_id"), i(&payment, "amount_cents"), "topup", s(&payment, "id"), &format!("epay {}", s(&payment, "channel"))).await;
+        if let Err(error) = credited {
+            run(&app.pool, "UPDATE payments SET status = 'pending', paid_at = NULL WHERE id = ?", p![s(&payment, "id")]).await?;
+            return Err(error);
+        }
+        audit(&app, Some(s(&payment, "org_id")), Some(s(&payment, "user_id")), "billing.paid", "payment", s(&payment, "id"), json!({ "cents": i(&payment, "amount_cents") })).await?;
+    }
+    Ok((StatusCode::OK, "success"))
 }

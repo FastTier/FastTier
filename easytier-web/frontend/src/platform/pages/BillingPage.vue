@@ -5,7 +5,8 @@ import Dialog from 'primevue/dialog';
 import InputNumber from 'primevue/inputnumber';
 import InputText from 'primevue/inputtext';
 import ProgressBar from 'primevue/progressbar';
-import { api, type BillingSummary, type LedgerEntry, type Order, type Product, type Quota } from '../api';
+import Select from 'primevue/select';
+import { api, type BillingSummary, type LedgerEntry, type Order, type Payment, type Product, type Quota } from '../api';
 import { can, currentOrg } from '../session';
 import { tr, type MessageKey } from '../i18n';
 import { formatBytes, formatRate, formatTime, money, useNotify } from '../use';
@@ -20,16 +21,32 @@ const buying = ref<Product | null>(null);
 const buy = ref({ qty: 1, periods: 1 });
 const adjusting = ref(false);
 const adjust = ref({ amount: null as number | null, note: '' });
+const providers = ref<{ id: string; channels: string[] }[]>([]);
+const payments = ref<Payment[]>([]);
+const topupDialog = ref(false);
+const topup = ref({ amount: 10 as number | null, channel: 'alipay' });
 
 async function load() {
     const org = currentOrg.value;
     if (!org || !can.billing()) return;
     try {
-        const [s, p, l, o] = await Promise.all([api.billing(org.id), api.products(), api.ledger(org.id), api.orders(org.id)]);
-        summary.value = s; products.value = p.products; ledger.value = l.entries; orders.value = o.orders;
+        const [s, p, l, o, v, y] = await Promise.all([api.billing(org.id), api.products(), api.ledger(org.id), api.orders(org.id), api.providers(), api.payments(org.id)]);
+        summary.value = s; products.value = p.products; ledger.value = l.entries; orders.value = o.orders; providers.value = v.providers; payments.value = y.payments;
     } catch (error) { notify.fail(error); }
 }
 watch(() => currentOrg.value?.id, load, { immediate: true });
+
+const channels = computed(() => providers.value.find(p => p.id === 'epay')?.channels ?? []);
+
+async function startTopup() {
+    if (!currentOrg.value || !topup.value.amount) return;
+    try {
+        const result = await api.topup(currentOrg.value.id, { provider: 'epay', channel: topup.value.channel, cents: Math.round(topup.value.amount * 100) });
+        topupDialog.value = false;
+        window.open(result.pay_url, '_blank', 'noopener');
+        await load();
+    } catch (error) { notify.fail(error); }
+}
 
 const quotaRows = computed(() => {
     const s = summary.value;
@@ -110,6 +127,7 @@ async function saveAdjust() {
                     <InputText v-model="code" :placeholder="tr('billing.redeem_placeholder')" data-testid="redeem-input" style="flex: 1; min-width: 0" />
                     <Button type="submit" :label="tr('billing.redeem')" :disabled="!code.trim()" data-testid="redeem-submit" />
                 </form>
+                <Button v-if="channels.length" :label="tr('billing.topup')" icon="pi pi-credit-card" severity="secondary" size="small" style="margin-top: 10px" data-testid="topup" @click="topupDialog = true" />
             </div>
             <div class="ft-card" style="grid-column: span 2">
                 <h2>{{ tr('billing.entitlements') }}</h2>
@@ -189,7 +207,36 @@ async function saveAdjust() {
                 </table></div>
             </section>
         </div>
+
+        <section v-if="payments.length" class="ft-card" data-testid="payments">
+            <h2>{{ tr('billing.payments') }}</h2>
+            <div class="ft-table-wrap"><table class="ft-table">
+                <thead><tr><th>{{ tr('billing.time') }}</th><th>{{ tr('billing.channel') }}</th><th>{{ tr('billing.amount') }}</th><th /></tr></thead>
+                <tbody><tr v-for="payment in payments" :key="payment.id">
+                    <td class="ft-muted">{{ formatTime(payment.created_at) }}</td>
+                    <td>{{ tr(`billing.channel_${payment.channel}` as MessageKey) }}</td>
+                    <td class="ft-mono">{{ money(payment.amount_cents) }}</td>
+                    <td><span class="ft-tag" :class="payment.status === 'paid' ? 'ok' : 'warn'">{{ tr(`billing.status_${payment.status}` as MessageKey) }}</span></td>
+                </tr></tbody>
+            </table></div>
+        </section>
     </template>
+
+    <Dialog v-model:visible="topupDialog" modal :header="tr('billing.topup')" style="width: 380px">
+        <form class="ft-form" @submit.prevent="startTopup">
+            <div class="ft-field"><label>{{ tr('billing.topup_amount') }}</label><InputNumber v-model="topup.amount" :min="0.01" :max-fraction-digits="2" fluid data-testid="topup-amount" /></div>
+            <div class="ft-field"><label>{{ tr('billing.channel') }}</label>
+                <Select v-model="topup.channel" :options="channels" fluid>
+                    <template #value="{ value }">{{ tr(`billing.channel_${value}` as MessageKey) }}</template>
+                    <template #option="{ option }">{{ tr(`billing.channel_${option}` as MessageKey) }}</template>
+                </Select>
+            </div>
+            <div class="ft-row" style="justify-content: flex-end">
+                <Button type="button" :label="tr('common.cancel')" severity="secondary" text @click="topupDialog = false" />
+                <Button type="submit" :label="tr('billing.topup_go')" :disabled="!topup.amount" data-testid="topup-go" />
+            </div>
+        </form>
+    </Dialog>
 
     <Dialog :visible="!!buying" modal :header="buying?.name" style="width: 400px" @update:visible="v => { if (!v) buying = null; }">
         <form v-if="buying" class="ft-form" @submit.prevent="confirmBuy">

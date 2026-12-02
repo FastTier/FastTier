@@ -75,6 +75,7 @@ export interface Subscription { id: string; product_id: string; product_name: st
 export interface BillingSummary { balance_cents: number; enforce: boolean; entitlements: Entitlements; usage: { networks: number; nodes: number; terminals: number }; subscriptions: Subscription[] }
 export interface LedgerEntry { id: string; delta_cents: number; balance_after: number; kind: string; ref: string; note: string; created_at: number }
 export interface Order { id: string; product_id: string; product_name: string; qty: number; periods: number; subtotal_cents: number; discount_cents: number; total_cents: number; status: string; created_at: number }
+export interface Payment { id: string; provider: string; channel: string; amount_cents: number; status: 'pending' | 'paid'; created_at: number; paid_at: number | null }
 export interface RedeemCode { id: string; cents: number; max_uses: number; used_count: number; expires_at: number | null; note: string; created_at: number }
 export interface Acl { default_action: 'allow' | 'deny'; rules: unknown[] }
 export interface DiscoveredOrg { id: string; slug: string; name: string; self_enroll: boolean; allow_pending: boolean }
@@ -145,6 +146,9 @@ export const api = {
         post<{ order_id: string; total_cents: number; balance_cents: number }>(`${o(org)}/billing/purchase`, b),
     redeem: (org: string, code: string) => post<{ credited_cents: number; balance_cents: number }>(`${o(org)}/billing/redeem`, { code }),
     products: () => get<{ products: Product[] }>('/billing/products'),
+    providers: () => get<{ providers: { id: string; channels: string[] }[] }>('/billing/providers'),
+    topup: (org: string, b: { provider: string; channel: string; cents: number }) => post<{ payment_id: string; pay_url: string }>(`${o(org)}/billing/topup`, b),
+    payments: (org: string) => get<{ payments: Payment[] }>(`${o(org)}/billing/payments`),
 
     adminProducts: () => get<{ products: Product[] }>('/admin/products'),
     createProduct: (b: { code: string; kind: string; name: string; description?: string; price_cents: number; months: number; payload: unknown; active?: boolean; sort?: number }) =>

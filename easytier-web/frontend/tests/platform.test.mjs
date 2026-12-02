@@ -9,6 +9,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { mkdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { chromium } from 'playwright';
 
 const base = process.env.WEB_TEST_URL;
@@ -137,6 +138,39 @@ test('the super admin sells a plan and an organisation buys it with a redeem cod
     await page.getByRole('dialog').waitFor({ state: 'hidden' });
     if (screenshotDir) await page.waitForTimeout(3000);
     await shot('billing');
+});
+
+test('an online payment is started from the billing page and credited by the gateway notification', async () => {
+    await page.locator('[data-nav=p-admin]').click();
+    await page.locator('[data-testid=gw-public]').fill('https://fasttier.example.com');
+    await page.locator('[data-testid=gw-url]').fill('https://pay.example.com');
+    await page.locator('[data-testid=gw-pid]').fill('1001');
+    await page.locator('[data-testid=gw-key]').fill('gateway-secret');
+    await page.locator('[data-testid=gw-save]').click();
+    await page.waitForFunction(() => document.querySelector('[data-testid=gw-key]')?.value === '********', undefined, { timeout: 5000 });
+
+    await page.context().route('https://pay.example.com/**', route => route.fulfill({ body: 'gateway' }));
+    await page.locator('[data-nav=p-billing]').click();
+    await page.locator('[data-testid=topup]').click();
+    await page.locator('[data-testid=topup-amount]').locator('input').fill('8');
+    const [popup] = await Promise.all([page.context().waitForEvent('page'), page.locator('[data-testid=topup-go]').click()]);
+    await popup.waitForLoadState().catch(() => undefined);
+    const sent = Object.fromEntries(new URL(popup.url()).searchParams);
+    await popup.close();
+    assert.equal(sent.money, '8.00');
+    await page.locator('[data-testid=payments]').getByText('Waiting for payment').waitFor();
+
+    const fields = { pid: '1001', trade_no: 'GW1', out_trade_no: sent.out_trade_no, type: 'alipay', name: 'FastTier top-up', money: '8.00', trade_status: 'TRADE_SUCCESS' };
+    const signature = createHash('md5').update(Object.keys(fields).sort().map(k => `${k}=${fields[k]}`).join('&') + 'gateway-secret').digest('hex');
+    const reply = await fetch(`${base}/api/platform/v1/payments/epay/notify?${new URLSearchParams({ ...fields, sign: signature, sign_type: 'MD5' })}`);
+    assert.equal(await reply.text(), 'success');
+
+    await page.locator('[data-testid=redeem-input]').waitFor();
+    await page.locator('[data-nav=p-admin]').click();
+    await page.locator('[data-nav=p-billing]').click();
+    await page.locator('[data-testid=balance]').getByText('23.00').waitFor();
+    await page.locator('[data-testid=payments]').getByText('Paid').waitFor();
+    await page.locator('[data-testid=ledger]').getByText('Online payment').waitFor();
 });
 
 test('collapsing the sidebar keeps two-character labels', async () => {

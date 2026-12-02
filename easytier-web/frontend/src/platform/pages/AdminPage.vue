@@ -20,6 +20,9 @@ const codes = ref<RedeemCode[]>([]);
 const enforce = ref(false);
 const registration = ref('open');
 const defaults = ref('{}');
+const gateway = ref({ public_url: '', epay_url: '', epay_pid: '', epay_key: '' });
+const ready = ref(false);
+const MASK = '********';
 const productDialog = ref(false);
 const codeDialog = ref(false);
 
@@ -52,9 +55,20 @@ async function load() {
         enforce.value = s.settings.billing_enforce === '1';
         registration.value = s.settings.registration ?? 'open';
         defaults.value = s.settings.billing_default_entitlements ?? '{}';
-    } catch (error) { notify.fail(error); }
+        gateway.value = { public_url: s.settings.public_url ?? '', epay_url: s.settings.epay_url ?? '', epay_pid: s.settings.epay_pid ?? '', epay_key: s.settings.epay_key ?? '' };
+    } catch (error) { notify.fail(error); } finally { ready.value = true; }
 }
 onMounted(load);
+
+async function saveGateway() {
+    try {
+        for (const [key, value] of Object.entries(gateway.value)) {
+            if (value && !(key === 'epay_key' && value === MASK)) await api.saveSetting(key, value.trim());
+        }
+        notify.ok(tr('common.saved'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
 
 async function setSetting(key: string, value: string) {
     try { await api.saveSetting(key, value); notify.ok(tr('common.saved')); } catch (error) { notify.fail(error); await load(); }
@@ -139,6 +153,20 @@ function removeCode(code: RedeemCode) {
                     <div class="ft-row" style="justify-content: flex-end"><Button :label="tr('common.save')" size="small" @click="setSetting('billing_default_entitlements', defaults)" /></div>
                 </div>
             </div>
+        </section>
+
+        <section class="ft-card">
+            <h2>{{ tr('platform.gateway') }}</h2>
+            <form class="ft-form" style="max-width: 560px" @submit.prevent="saveGateway">
+                <div class="ft-field"><label>{{ tr('platform.public_url') }}</label><InputText v-model="gateway.public_url" :disabled="!ready" placeholder="https://fasttier.example.com" data-testid="gw-public" /></div>
+                <div class="ft-field"><label>{{ tr('platform.epay_url') }}</label><InputText v-model="gateway.epay_url" :disabled="!ready" placeholder="https://pay.example.com" data-testid="gw-url" /></div>
+                <div class="ft-row">
+                    <div class="ft-field" style="flex: 1"><label>{{ tr('platform.epay_pid') }}</label><InputText v-model="gateway.epay_pid" :disabled="!ready" data-testid="gw-pid" /></div>
+                    <div class="ft-field" style="flex: 2"><label>{{ tr('platform.epay_key') }}</label><InputText v-model="gateway.epay_key" :disabled="!ready" type="password" autocomplete="new-password" data-testid="gw-key" /></div>
+                </div>
+                <small class="ft-muted">{{ tr('platform.key_kept') }}</small>
+                <div class="ft-row" style="justify-content: flex-end"><Button type="submit" :label="tr('common.save')" data-testid="gw-save" /></div>
+            </form>
         </section>
 
         <section class="ft-card">

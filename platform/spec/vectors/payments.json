@@ -1,0 +1,138 @@
+[
+  {
+    "name": "epay request signature",
+    "op": "payments.epay_sign",
+    "input": {
+      "params": {
+        "pid": "1001",
+        "type": "alipay",
+        "out_trade_no": "a1b2c3",
+        "notify_url": "https://pay.example.com/api/platform/v1/payments/epay/notify",
+        "return_url": "https://pay.example.com/#/p/billing",
+        "name": "Top up",
+        "money": "10.00",
+        "sitename": ""
+      },
+      "key": "secretkey"
+    },
+    "expect": {
+      "ok": {
+        "sign": "f0968d032602a6cf70cdaed599f6517b"
+      }
+    }
+  },
+  {
+    "name": "epay accepts its own notification",
+    "op": "payments.epay_verify",
+    "input": {
+      "params": {
+        "pid": "1001",
+        "trade_no": "2026120300001",
+        "out_trade_no": "a1b2c3",
+        "type": "alipay",
+        "name": "Top up",
+        "money": "10.00",
+        "trade_status": "TRADE_SUCCESS",
+        "sign_type": "MD5",
+        "sign": "c9b62aae91c16e955ce5c8f340a28bc7"
+      },
+      "key": "secretkey"
+    },
+    "expect": {
+      "ok": {
+        "valid": true
+      }
+    }
+  },
+  {
+    "name": "epay accepts an upper-case signature",
+    "op": "payments.epay_verify",
+    "input": {
+      "params": {
+        "pid": "1001",
+        "trade_no": "2026120300001",
+        "out_trade_no": "a1b2c3",
+        "type": "alipay",
+        "name": "Top up",
+        "money": "10.00",
+        "trade_status": "TRADE_SUCCESS",
+        "sign_type": "MD5",
+        "sign": "C9B62AAE91C16E955CE5C8F340A28BC7"
+      },
+      "key": "secretkey"
+    },
+    "expect": {
+      "ok": {
+        "valid": true
+      }
+    }
+  },
+  {
+    "name": "epay rejects a tampered amount",
+    "op": "payments.epay_verify",
+    "input": {
+      "params": {
+        "pid": "1001",
+        "trade_no": "2026120300001",
+        "out_trade_no": "a1b2c3",
+        "type": "alipay",
+        "name": "Top up",
+        "money": "0.01",
+        "trade_status": "TRADE_SUCCESS",
+        "sign_type": "MD5",
+        "sign": "c9b62aae91c16e955ce5c8f340a28bc7"
+      },
+      "key": "secretkey"
+    },
+    "expect": {
+      "ok": {
+        "valid": false
+      }
+    }
+  },
+  {
+    "name": "epay rejects the wrong key",
+    "op": "payments.epay_verify",
+    "input": {
+      "params": {
+        "pid": "1001",
+        "trade_no": "2026120300001",
+        "out_trade_no": "a1b2c3",
+        "type": "alipay",
+        "name": "Top up",
+        "money": "10.00",
+        "trade_status": "TRADE_SUCCESS",
+        "sign_type": "MD5",
+        "sign": "c9b62aae91c16e955ce5c8f340a28bc7"
+      },
+      "key": "other"
+    },
+    "expect": {
+      "ok": {
+        "valid": false
+      }
+    }
+  },
+  {
+    "name": "epay rejects a missing signature",
+    "op": "payments.epay_verify",
+    "input": {
+      "params": {
+        "pid": "1001",
+        "trade_no": "2026120300001",
+        "out_trade_no": "a1b2c3",
+        "type": "alipay",
+        "name": "Top up",
+        "money": "10.00",
+        "trade_status": "TRADE_SUCCESS",
+        "sign_type": "MD5"
+      },
+      "key": "secretkey"
+    },
+    "expect": {
+      "ok": {
+        "valid": false
+      }
+    }
+  }
+]

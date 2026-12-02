@@ -28,6 +28,8 @@ pub fn dispatch(op: &str, input: &str) -> String {
         "acl.evaluate" => run(input, |r| Ok(crate::acl::evaluate(&r))),
         "pricing.entitlements" => run(input, |r| Ok(crate::pricing::combine(&r))),
         "pricing.quote" => run(input, |r| Ok(crate::pricing::quote(&r))),
+        "payments.epay_sign" => run(input, |r| Ok(serde_json::json!({ "sign": crate::payments::epay_sign(&r) }))),
+        "payments.epay_verify" => run(input, |r| Ok(serde_json::json!({ "valid": crate::payments::epay_verify(&r) }))),
         other => Err(format!("unknown operation: {other}")),
     };
     match result {

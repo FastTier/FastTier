@@ -8,6 +8,7 @@ pub mod acl;
 pub mod dispatch;
 pub mod ipam;
 pub mod limits;
+pub mod payments;
 pub mod pricing;
 pub mod scheduler;
 

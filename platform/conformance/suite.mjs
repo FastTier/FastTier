@@ -5,6 +5,7 @@
 // It expects a freshly created, empty database: the first registered user
 // becomes the super admin.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { before, describe, it } from "node:test";
 
 const BASE = (process.env.BASE_URL ?? "http://127.0.0.1:8787").replace(/\/$/, "");
@@ -572,6 +573,94 @@ describe("billing", () => {
     await net("unlimited-again", "10.54.0.0/24");
     const uncapped = await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: {} });
     assert.deepEqual(uncapped.limit, { action: "allow", up_bps: null, down_bps: null });
+  });
+});
+
+describe("payment gateway (epay)", () => {
+  const KEY = "gateway-secret";
+  const sign = (params) =>
+    createHash("md5")
+      .update(Object.keys(params).sort().filter((k) => params[k] !== "" && k !== "sign" && k !== "sign_type").map((k) => `${k}=${params[k]}`).join("&") + KEY)
+      .digest("hex");
+  const setting = (key, value, token = state.admin) => call("PUT", "/admin/settings", { token, body: { key, value } });
+  const balance = async () => (await ok("GET", `/orgs/${state.org}/billing`, { token: state.admin })).balance_cents;
+  const notification = (payment, extra = {}) => {
+    const fields = { pid: "1001", trade_no: `T${payment.payment_id.slice(0, 8)}`, out_trade_no: payment.payment_id, type: "alipay", name: "FastTier top-up", money: "12.34", trade_status: "TRADE_SUCCESS", ...extra };
+    return { ...fields, sign: sign(fields), sign_type: "MD5" };
+  };
+  const notify = (fields, method = "GET") => {
+    const query = new URLSearchParams(Object.entries(fields).filter(([, v]) => v !== undefined)).toString();
+    return method === "GET"
+      ? fetch(`${P}/payments/epay/notify?${query}`).then(async (r) => ({ status: r.status, text: await r.text() }))
+      : fetch(`${P}/payments/epay/notify`, { method, headers: { "content-type": "application/x-www-form-urlencoded" }, body: query }).then(async (r) => ({ status: r.status, text: await r.text() }));
+  };
+
+  it("offers no provider until the super admin configures one", async () => {
+    assert.deepEqual((await ok("GET", "/billing/providers", { token: state.admin })).providers, []);
+    await fails("POST", `/orgs/${state.org}/billing/topup`, { token: state.admin, body: { provider: "epay", cents: 500 } }, 400, "provider_unavailable");
+    assert.equal((await setting("epay_url", "https://pay.example.com/", state.bob)).status, 403);
+    assert.equal((await setting("epay_url", "pay.example.com")).status, 400);
+    for (const [key, value] of [["public_url", "https://fasttier.example.com"], ["epay_url", "https://pay.example.com/"], ["epay_pid", "1001"], ["epay_key", KEY]]) {
+      assert.equal((await setting(key, value)).status, 200, key);
+    }
+    const shown = await ok("GET", "/admin/settings", { token: state.admin });
+    assert.equal(shown.settings.epay_key, "********", "the gateway key is never returned");
+    assert.equal(shown.settings.epay_pid, "1001");
+    assert.deepEqual((await ok("GET", "/billing/providers", { token: state.admin })).providers, [{ id: "epay", channels: ["alipay", "wxpay", "qqpay"] }]);
+  });
+
+  it("validates top-up requests and signs the redirect URL", async () => {
+    const topup = (body, token = state.admin) => call("POST", `/orgs/${state.org}/billing/topup`, { token, body });
+    assert.equal((await topup({ provider: "epay", cents: 500 }, state.bob)).status, 403);
+    assert.equal((await topup({ provider: "stripe", cents: 500 })).status, 400);
+    assert.equal((await topup({ provider: "epay", cents: 500, channel: "cash" })).status, 400);
+    assert.equal((await topup({ provider: "epay", cents: 0 })).status, 400);
+    assert.equal((await topup({ provider: "epay", cents: 12.5 })).status, 400);
+
+    const created = await ok("POST", `/orgs/${state.org}/billing/topup`, { token: state.admin, body: { provider: "epay", channel: "alipay", cents: 1234 } }, 201);
+    state.payment = created;
+    const url = new URL(created.pay_url);
+    assert.equal(`${url.origin}${url.pathname}`, "https://pay.example.com/submit.php");
+    const sent = Object.fromEntries(url.searchParams);
+    assert.equal(sent.money, "12.34");
+    assert.equal(sent.out_trade_no, created.payment_id);
+    assert.equal(sent.notify_url, `https://fasttier.example.com/api/platform/v1/payments/epay/notify`);
+    assert.equal(sent.sign, sign(sent), "the signature matches an independent MD5");
+    const listed = await ok("GET", `/orgs/${state.org}/billing/payments`, { token: state.admin });
+    assert.deepEqual(listed.payments.map((p) => [p.id, p.status, p.amount_cents]), [[created.payment_id, "pending", 1234]]);
+  });
+
+  it("credits the wallet exactly once for a valid notification", async () => {
+    const before = await balance();
+    const good = notification(state.payment);
+
+    for (const bad of [
+      { ...good, sign: "0".repeat(32) },
+      { ...good, money: "0.01" },
+      { ...good, pid: "9999" },
+      { ...good, out_trade_no: "missing" },
+      { ...good, sign: undefined },
+    ]) {
+      const refused = await notify(bad);
+      assert.deepEqual([refused.status, refused.text], [400, "fail"], JSON.stringify(bad));
+    }
+    assert.equal(await balance(), before, "refused notifications do not credit anything");
+
+    const pending = notification(state.payment, { trade_status: "WAIT_BUYER_PAY" });
+    assert.deepEqual(await notify(pending), { status: 200, text: "success" });
+    assert.equal(await balance(), before, "an unfinished trade does not credit");
+
+    assert.deepEqual(await notify(good), { status: 200, text: "success" });
+    assert.equal(await balance(), before + 1234);
+    assert.deepEqual(await notify(good), { status: 200, text: "success" }, "a replay is acknowledged");
+    assert.deepEqual(await notify(good, "POST"), { status: 200, text: "success" }, "form POST is accepted too");
+    assert.equal(await balance(), before + 1234, "and never credited twice");
+
+    const [payment] = (await ok("GET", `/orgs/${state.org}/billing/payments`, { token: state.admin })).payments;
+    assert.equal(payment.status, "paid");
+    assert.ok(payment.paid_at);
+    const ledger = await ok("GET", `/orgs/${state.org}/billing/ledger?limit=1`, { token: state.admin });
+    assert.deepEqual([ledger.entries[0].kind, ledger.entries[0].delta_cents], ["topup", 1234]);
   });
 });
 

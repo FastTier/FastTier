@@ -895,7 +895,9 @@ export function createApp(deps: Deps) {
   });
 
   // ----------------------------------------------------------------- billing
-  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements"];
+  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key"];
+  const SECRET_SETTINGS = ["epay_key"];
+  const MASK = "********";
   const cents = (value: unknown, key: string, min = 0) => {
     if (!Number.isInteger(value) || (value as number) < min || (value as number) > 10 ** 12) throw bad("invalid_request", `${key} must be an integer >= ${min}`);
     return value as number;
@@ -1017,7 +1019,9 @@ export function createApp(deps: Deps) {
   api.get("/admin/settings", async (c) => {
     requireSuper(c);
     const rows = await many<{ key: string; value: string }>(db, "SELECT key, value FROM settings");
-    return c.json({ settings: Object.fromEntries(rows.filter((r) => SETTINGS.includes(r.key)).map((r) => [r.key, r.value])) });
+    return c.json({
+      settings: Object.fromEntries(rows.filter((r) => SETTINGS.includes(r.key)).map((r) => [r.key, SECRET_SETTINGS.includes(r.key) && r.value ? MASK : r.value])),
+    });
   });
 
   api.put("/admin/settings", async (c) => {
@@ -1029,9 +1033,11 @@ export function createApp(deps: Deps) {
     if (key === "registration" && !["open", "closed", "invite_only"].includes(value)) throw bad("invalid_request", "value");
     if (key === "billing_enforce" && !["0", "1"].includes(value)) throw bad("invalid_request", "value");
     if (key === "billing_default_entitlements") call("pricing.entitlements", { plans: [json(value, null)] });
+    if ((key === "public_url" || key === "epay_url") && !/^https?:\/\/[^\s/]+[^\s]*$/.test(value)) throw bad("invalid_request", "value must be an http(s) URL");
+    const secret = SECRET_SETTINGS.includes(key);
     await exec(db, "INSERT INTO settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value);
-    await audit(null, user.id, "setting.update", "setting", key, { value });
-    return c.json({ key, value });
+    await audit(null, user.id, "setting.update", "setting", key, secret ? {} : { value });
+    return c.json({ key, value: secret ? MASK : value });
   });
 
   api.post("/admin/orgs/:org/wallet", async (c) => {
@@ -1153,6 +1159,87 @@ export function createApp(deps: Deps) {
     await audit(org.id, user.id, "billing.redeem", "redeem_code", code.id, { cents: code.cents });
     return c.json({ credited_cents: code.cents, balance_cents: balance });
   });
+
+  // ------------------------------------------------------ payment gateways
+  const CHANNELS = ["alipay", "wxpay", "qqpay"];
+  const money = (amountCents: number) => `${Math.floor(amountCents / 100)}.${String(amountCents % 100).padStart(2, "0")}`;
+
+  async function epayConfig() {
+    const [url, pid, key, publicUrl] = await Promise.all(["epay_url", "epay_pid", "epay_key", "public_url"].map(setting));
+    if (!url || !pid || !key || !publicUrl) return null;
+    return { url: url.replace(/\/+$/, ""), pid, key, publicUrl: publicUrl.replace(/\/+$/, "") };
+  }
+
+  api.get("/billing/providers", async (c) => {
+    requireUser(c);
+    return c.json({ providers: (await epayConfig()) ? [{ id: "epay", channels: CHANNELS }] : [] });
+  });
+
+  api.post("/orgs/:org/billing/topup", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), BILLING);
+    const body = await c.req.json().catch(() => ({}));
+    if (str(body, "provider", { required: true }) !== "epay") throw bad("invalid_provider");
+    const channel = str(body, "channel", { max: 16 }) ?? "alipay";
+    if (!CHANNELS.includes(channel)) throw bad("invalid_channel");
+    const amount = cents(body.cents, "cents", 1);
+    const config = await epayConfig();
+    if (!config) throw bad("provider_unavailable");
+    const id = uuid().replaceAll("-", "");
+    await exec(
+      db,
+      "INSERT INTO payments (id, org_id, user_id, provider, channel, amount_cents, status, created_at) VALUES (?,?,?,?,?,?,?,?)",
+      id, org.id, user.id, "epay", channel, amount, "pending", now(),
+    );
+    const params: Record<string, string> = {
+      pid: config.pid, type: channel, out_trade_no: id,
+      notify_url: `${config.publicUrl}/api/platform/v1/payments/epay/notify`,
+      return_url: `${config.publicUrl}/#/p/billing`,
+      name: "FastTier top-up", money: money(amount),
+    };
+    const { sign } = call<{ sign: string }>("payments.epay_sign", { params, key: config.key });
+    const query = Object.entries({ ...params, sign, sign_type: "MD5" }).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+    await audit(org.id, user.id, "billing.topup", "payment", id, { cents: amount, channel });
+    return c.json({ payment_id: id, pay_url: `${config.url}/submit.php?${query}` }, 201);
+  });
+
+  api.get("/orgs/:org/billing/payments", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"), BILLING);
+    return c.json({
+      payments: await many(db, "SELECT id, provider, channel, amount_cents, status, created_at, paid_at FROM payments WHERE org_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 100", org.id),
+    });
+  });
+
+  /** The gateway calls this with a signed GET (or form POST); the body must be exactly `success` once handled. */
+  async function epayNotify(c: Context<{ Variables: Vars }>) {
+    const fail = () => c.text("fail", 400);
+    const params: Record<string, string> = Object.fromEntries(new URL(c.req.url).searchParams);
+    if (c.req.method === "POST") {
+      const form = await c.req.parseBody().catch(() => ({}) as Record<string, unknown>);
+      for (const [k, v] of Object.entries(form)) if (typeof v === "string") params[k] = v;
+    }
+    const config = await epayConfig();
+    if (!config || params.pid !== config.pid) return fail();
+    if (!call<{ valid: boolean }>("payments.epay_verify", { params, key: config.key }).valid) return fail();
+    const payment = await one<any>(db, "SELECT * FROM payments WHERE id = ? AND provider = 'epay'", params.out_trade_no ?? "");
+    if (!payment) return fail();
+    if (params.trade_status !== "TRADE_SUCCESS") return c.text("success");
+    if (!/^\d+(\.\d{1,2})?$/.test(params.money ?? "")) return fail();
+    const [whole, fraction = ""] = params.money.split(".");
+    if (Number(whole) * 100 + Number(fraction.padEnd(2, "0")) !== payment.amount_cents) return fail();
+    const claimed = await exec(db, "UPDATE payments SET status = 'paid', paid_at = ?, provider_ref = ? WHERE id = ? AND status = 'pending'", now(), (params.trade_no ?? "").slice(0, 100), payment.id);
+    if (claimed.meta.changes === 1) {
+      try {
+        await moveMoney(payment.org_id, payment.amount_cents, "topup", payment.id, `epay ${payment.channel}`);
+      } catch (error) {
+        await exec(db, "UPDATE payments SET status = 'pending', paid_at = NULL WHERE id = ?", payment.id);
+        throw error;
+      }
+      await audit(payment.org_id, payment.user_id, "billing.paid", "payment", payment.id, { cents: payment.amount_cents });
+    }
+    return c.text("success");
+  }
+  api.get("/payments/epay/notify", epayNotify);
+  api.post("/payments/epay/notify", epayNotify);
 
   // ----------------------------------------------------------------- limits
   const SCOPE_KINDS = ["org", "network", "node", "terminal", "user"];
