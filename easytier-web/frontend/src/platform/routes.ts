@@ -1,0 +1,63 @@
+import type { RouteRecordRaw, Router } from 'vue-router';
+import PlatformShell from './components/PlatformShell.vue';
+import AuthPage from './pages/AuthPage.vue';
+import OverviewPage from './pages/OverviewPage.vue';
+import NetworksPage from './pages/NetworksPage.vue';
+import NetworkDetailPage from './pages/NetworkDetailPage.vue';
+import NodesPage from './pages/NodesPage.vue';
+import TerminalsPage from './pages/TerminalsPage.vue';
+import MembersPage from './pages/MembersPage.vue';
+import AuditPage from './pages/AuditPage.vue';
+import OrgSettingsPage from './pages/OrgSettingsPage.vue';
+import OrgsPage from './pages/OrgsPage.vue';
+import { applyAppearance, clearAppearance } from './theme';
+import { refreshSession, session } from './session';
+import { setUnauthorizedHandler } from './api';
+import { applyThemeMode, storedThemeMode } from '../modules/theme';
+
+export const platformRoutes: RouteRecordRaw[] = [
+    { path: '/p/login', name: 'p-login', component: AuthPage, props: { registering: false }, meta: { platform: true } },
+    { path: '/p/register', name: 'p-register', component: AuthPage, props: { registering: true }, meta: { platform: true } },
+    {
+        path: '/p', component: PlatformShell, meta: { platform: true, auth: true }, children: [
+            { path: '', name: 'p-overview', component: OverviewPage },
+            { path: 'networks', name: 'p-networks', component: NetworksPage },
+            { path: 'networks/:id', name: 'p-network', component: NetworkDetailPage },
+            { path: 'nodes', name: 'p-nodes', component: NodesPage },
+            { path: 'terminals', name: 'p-terminals', component: TerminalsPage },
+            { path: 'members', name: 'p-members', component: MembersPage },
+            { path: 'audit', name: 'p-audit', component: AuditPage },
+            { path: 'organization', name: 'p-org', component: OrgSettingsPage },
+            { path: 'organizations', name: 'p-orgs', component: OrgsPage },
+        ],
+    },
+];
+
+export function installPlatformGuard(router: Router) {
+    setUnauthorizedHandler(() => {
+        session.user = null;
+        router.push({ name: 'p-login' });
+    });
+
+    let wasPlatform = false;
+    router.beforeEach(async to => {
+        const platform = to.matched.some(record => record.meta.platform);
+        if (!platform) return true;
+        if (!session.loaded) await refreshSession();
+        if (to.matched.some(record => record.meta.auth) && !session.user) {
+            return { name: 'p-login', query: { redirect: to.fullPath } };
+        }
+        if ((to.name === 'p-login' || to.name === 'p-register') && session.user) return { name: 'p-overview' };
+        return true;
+    });
+    router.afterEach(to => {
+        const platform = to.matched.some(record => record.meta.platform);
+        if (platform) {
+            applyAppearance();
+        } else if (wasPlatform) {
+            clearAppearance();
+            applyThemeMode(storedThemeMode());
+        }
+        wasPlatform = platform;
+    });
+}

@@ -2,6 +2,7 @@ import { createApp } from 'vue'
 import 'easytier-frontend-lib/style.css'
 import './style.css'
 import './console.css'
+import './platform/shell.css'
 import App from './App.vue'
 import EasytierFrontendLib from 'easytier-frontend-lib'
 import PrimeVue from 'primevue/config'
@@ -20,8 +21,11 @@ import NetworkList from './components/NetworkList.vue'
 import NetworkDetail from './components/NetworkDetail.vue'
 import DialogService from 'primevue/dialogservice';
 import ToastService from 'primevue/toastservice';
+import { platformRoutes, installPlatformGuard } from './platform/routes';
+import { initAppearance } from './platform/theme';
 
 const routes = [
+    ...platformRoutes,
     {
         path: '/auth', children: [
             {
@@ -81,6 +85,8 @@ const router = createRouter({
     routes,
 })
 
+installPlatformGuard(router)
+
 const app = createApp(App)
 
 // Use i18n
@@ -107,4 +113,5 @@ app.use(PrimeVue,
 app.use(EasytierFrontendLib, { skipPrimeVue: true })
 
 initThemeMode()
+initAppearance()
 app.mount('#app')

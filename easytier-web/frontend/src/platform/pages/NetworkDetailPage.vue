@@ -1,0 +1,212 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import Button from 'primevue/button';
+import InputText from 'primevue/inputtext';
+import InputNumber from 'primevue/inputnumber';
+import Select from 'primevue/select';
+import Tab from 'primevue/tab';
+import TabList from 'primevue/tablist';
+import TabPanel from 'primevue/tabpanel';
+import TabPanels from 'primevue/tabpanels';
+import Tabs from 'primevue/tabs';
+import Textarea from 'primevue/textarea';
+import { api, type DnsRecord, type Network, type NodeInfo, type Route } from '../api';
+import { can, currentOrg } from '../session';
+import { tr, type MessageKey } from '../i18n';
+import { useConfirmDelete, useNotify } from '../use';
+
+const route = useRoute();
+const router = useRouter();
+const notify = useNotify();
+const confirmDelete = useConfirmDelete();
+
+const orgId = computed(() => currentOrg.value?.id ?? '');
+const id = computed(() => String(route.params.id));
+const network = ref<Network | null>(null);
+const nodes = ref<NodeInfo[]>([]);
+const routes = ref<Route[]>([]);
+const records = ref<DnsRecord[]>([]);
+const tab = ref('members');
+
+const aclDefault = ref<'allow' | 'deny'>('allow');
+const aclRules = ref('[]');
+const aclError = ref('');
+const aclProbe = ref('{\n  "subject": { "ip": "10.144.0.2" },\n  "target": { "ip": "10.144.0.3", "port": 22, "protocol": "tcp" }\n}');
+const aclResult = ref('');
+
+const routeForm = ref({ kind: 'subnet', cidr: '', via_node_id: '', backup_node_id: '' });
+const routeKinds = ['subnet', 'exit', 'static'];
+const dnsForm = ref({ name: '', type: 'A', value: '', ttl: 300 });
+const dnsTypes = ['A', 'AAAA', 'CNAME', 'TXT', 'SRV', 'MX'];
+
+async function load() {
+    if (!orgId.value) return;
+    try {
+        network.value = await api.network(orgId.value, id.value);
+        nodes.value = (await api.nodes(orgId.value)).nodes;
+        records.value = (await api.dns(orgId.value, id.value)).records;
+        routes.value = (await api.routes(orgId.value, id.value)).routes;
+        if (can.network()) {
+            const acl = await api.acl(orgId.value, id.value);
+            aclDefault.value = acl.default_action;
+            aclRules.value = JSON.stringify(acl.rules, null, 2);
+        }
+    } catch (error) { notify.fail(error); }
+}
+watch([orgId, id], load, { immediate: true });
+
+const nodeName = (nodeId: string | null) => nodes.value.find(node => node.id === nodeId)?.name ?? nodeId ?? tr('common.none');
+
+async function saveAcl() {
+    let rules: unknown[];
+    try {
+        rules = JSON.parse(aclRules.value);
+        if (!Array.isArray(rules)) throw new Error('not array');
+    } catch { aclError.value = tr('acl.invalid'); return; }
+    aclError.value = '';
+    try {
+        await api.saveAcl(orgId.value, id.value, { default_action: aclDefault.value, rules });
+        notify.ok(tr('common.saved'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+async function testAcl() {
+    try {
+        const result = await api.testAcl(orgId.value, id.value, JSON.parse(aclProbe.value));
+        aclResult.value = tr('acl.test_result', { action: `${result.action}${result.rule_id ? ` (${result.rule_id})` : ''}` });
+    } catch (error) { notify.fail(error instanceof SyntaxError ? { code: 'invalid_request' } : error); }
+}
+
+async function addRoute() {
+    const f = routeForm.value;
+    try {
+        await api.createRoute(orgId.value, id.value, {
+            kind: f.kind, cidr: f.kind === 'exit' ? undefined : f.cidr.trim(),
+            via_node_id: f.via_node_id, backup_node_id: f.backup_node_id || undefined, approved: true,
+        });
+        routeForm.value = { kind: 'subnet', cidr: '', via_node_id: '', backup_node_id: '' };
+        notify.ok(tr('common.created'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+async function approveRoute(route: Route) {
+    try { await api.approveRoute(orgId.value, id.value, route.id); await load(); } catch (error) { notify.fail(error); }
+}
+
+function removeRoute(route: Route) {
+    confirmDelete(route.cidr, async () => {
+        try { await api.deleteRoute(orgId.value, id.value, route.id); await load(); } catch (error) { notify.fail(error); }
+    });
+}
+
+async function addDns() {
+    const f = dnsForm.value;
+    try {
+        await api.createDns(orgId.value, id.value, { name: f.name.trim(), type: f.type, value: f.value.trim(), ttl: f.ttl });
+        dnsForm.value = { ...dnsForm.value, name: '', value: '' };
+        notify.ok(tr('common.created'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+function removeDns(record: DnsRecord) {
+    confirmDelete(record.name, async () => {
+        try { await api.deleteDns(orgId.value, id.value, record.id); await load(); } catch (error) { notify.fail(error); }
+    });
+}
+</script>
+
+<template>
+    <div class="ft-page-head">
+        <Button icon="pi pi-arrow-left" text rounded :aria-label="tr('common.back')" @click="router.push({ name: 'p-networks' })" />
+        <h1>{{ network?.name }} <span class="ft-muted ft-mono" style="font-size: 14px; font-weight: 400">{{ network?.cidr }}</span></h1>
+        <span v-if="network" class="ft-tag">{{ tr(`networks.${network.topology}` as MessageKey) }}</span>
+    </div>
+    <section v-if="network" class="ft-card">
+        <Tabs v-model:value="tab">
+            <TabList>
+                <Tab value="members">{{ tr('networks.tab_members') }}</Tab>
+                <Tab v-if="can.network()" value="acl">{{ tr('networks.tab_acl') }}</Tab>
+                <Tab value="routes">{{ tr('networks.tab_routes') }}</Tab>
+                <Tab value="dns">{{ tr('networks.tab_dns') }}</Tab>
+            </TabList>
+            <TabPanels>
+                <TabPanel value="members">
+                    <div v-if="!network.members?.length" class="ft-empty">{{ tr('common.empty') }}</div>
+                    <div v-else class="ft-table-wrap"><table class="ft-table">
+                        <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('networks.kind') }}</th><th>{{ tr('networks.ip') }}</th></tr></thead>
+                        <tbody><tr v-for="member in network.members" :key="member.id">
+                            <td>{{ member.name }}</td>
+                            <td><span class="ft-tag">{{ tr(member.kind === 'node' ? 'networks.kind_node' : 'networks.kind_terminal') }}</span></td>
+                            <td class="ft-mono">{{ member.ip }}</td>
+                        </tr></tbody>
+                    </table></div>
+                </TabPanel>
+
+                <TabPanel v-if="can.network()" value="acl">
+                    <div class="ft-form" style="max-width: 720px">
+                        <div class="ft-field"><label>{{ tr('acl.default') }}</label>
+                            <Select v-model="aclDefault" :options="['allow', 'deny']" style="max-width: 200px">
+                                <template #value="{ value }">{{ tr(`acl.${value}` as MessageKey) }}</template>
+                                <template #option="{ option }">{{ tr(`acl.${option}` as MessageKey) }}</template>
+                            </Select>
+                        </div>
+                        <div class="ft-field"><label>{{ tr('acl.rules') }}</label><Textarea v-model="aclRules" rows="10" class="ft-mono" fluid /><small v-if="aclError" style="color: #dc2626">{{ aclError }}</small></div>
+                        <div><Button :label="tr('common.save')" @click="saveAcl" /></div>
+                        <div class="ft-field"><label>{{ tr('acl.test') }}</label><Textarea v-model="aclProbe" rows="5" class="ft-mono" fluid /></div>
+                        <div class="ft-row"><Button :label="tr('acl.test')" severity="secondary" @click="testAcl" /><span data-testid="acl-result">{{ aclResult }}</span></div>
+                    </div>
+                </TabPanel>
+
+                <TabPanel value="routes">
+                    <div v-if="can.network()" class="ft-row" style="margin-bottom: 14px">
+                        <Select v-model="routeForm.kind" :options="routeKinds">
+                            <template #value="{ value }">{{ tr(`routes.${value}` as MessageKey) }}</template>
+                            <template #option="{ option }">{{ tr(`routes.${option}` as MessageKey) }}</template>
+                        </Select>
+                        <InputText v-if="routeForm.kind !== 'exit'" v-model="routeForm.cidr" :placeholder="tr('routes.cidr')" class="ft-mono" />
+                        <Select v-model="routeForm.via_node_id" :options="nodes" option-label="name" option-value="id" :placeholder="tr('routes.via')" />
+                        <Select v-model="routeForm.backup_node_id" :options="nodes" option-label="name" option-value="id" :placeholder="tr('routes.backup')" show-clear />
+                        <Button icon="pi pi-plus" :label="tr('routes.new')" :disabled="!routeForm.via_node_id || (routeForm.kind !== 'exit' && !routeForm.cidr.trim())" @click="addRoute" />
+                    </div>
+                    <div v-if="!routes.length" class="ft-empty">{{ tr('common.empty') }}</div>
+                    <div v-else class="ft-table-wrap"><table class="ft-table">
+                        <thead><tr><th>{{ tr('routes.cidr') }}</th><th>{{ tr('routes.kind') }}</th><th>{{ tr('routes.via') }}</th><th>{{ tr('routes.backup') }}</th><th>{{ tr('common.status') }}</th><th /></tr></thead>
+                        <tbody><tr v-for="item in routes" :key="item.id">
+                            <td class="ft-mono">{{ item.cidr }}</td>
+                            <td>{{ tr(`routes.${item.kind}` as MessageKey) }}</td>
+                            <td>{{ nodeName(item.via_node_id) }}</td>
+                            <td>{{ nodeName(item.backup_node_id) }}</td>
+                            <td><span class="ft-tag" :class="item.approved ? 'ok' : 'warn'">{{ item.approved ? tr('routes.approved') : tr('common.pending') }}</span></td>
+                            <td>
+                                <Button v-if="can.network() && !item.approved" size="small" :label="tr('routes.approve')" text @click="approveRoute(item)" />
+                                <Button v-if="can.network()" icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removeRoute(item)" />
+                            </td>
+                        </tr></tbody>
+                    </table></div>
+                </TabPanel>
+
+                <TabPanel value="dns">
+                    <div v-if="can.network()" class="ft-row" style="margin-bottom: 14px">
+                        <InputText v-model="dnsForm.name" :placeholder="tr('dns.name')" />
+                        <Select v-model="dnsForm.type" :options="dnsTypes" />
+                        <InputText v-model="dnsForm.value" :placeholder="tr('dns.value')" />
+                        <InputNumber v-model="dnsForm.ttl" :min="1" :placeholder="tr('dns.ttl')" :input-style="{ width: '90px' }" />
+                        <Button icon="pi pi-plus" :label="tr('dns.new')" :disabled="!dnsForm.name.trim() || !dnsForm.value.trim()" @click="addDns" />
+                    </div>
+                    <div v-if="!records.length" class="ft-empty">{{ tr('common.empty') }}</div>
+                    <div v-else class="ft-table-wrap"><table class="ft-table">
+                        <thead><tr><th>{{ tr('dns.name') }}</th><th>{{ tr('dns.type') }}</th><th>{{ tr('dns.value') }}</th><th>{{ tr('dns.ttl') }}</th><th /></tr></thead>
+                        <tbody><tr v-for="record in records" :key="record.id">
+                            <td class="ft-mono">{{ record.name }}</td><td>{{ record.type }}</td><td class="ft-mono">{{ record.value }}</td><td>{{ record.ttl }}</td>
+                            <td><Button v-if="can.network()" icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removeDns(record)" /></td>
+                        </tr></tbody>
+                    </table></div>
+                </TabPanel>
+            </TabPanels>
+        </Tabs>
+    </section>
+</template>

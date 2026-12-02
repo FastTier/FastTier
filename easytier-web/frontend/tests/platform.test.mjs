@@ -1,0 +1,133 @@
+// Browser test for the multi-tenant platform UI. Needs a running platform backend
+// reachable through the same origin as the web app, e.g.
+//
+//   PORT=18787 tsx platform/worker/src/node-server.ts
+//   API_BASE_URL=http://127.0.0.1:18787 vite --port 15173
+//   WEB_TEST_URL=http://127.0.0.1:15173 PLAYWRIGHT_CHANNEL=msedge node --test tests/platform.test.mjs
+//
+// WEB_SCREENSHOT_DIR collects one screenshot per theme and colour mode.
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { mkdir } from 'node:fs/promises';
+import { chromium } from 'playwright';
+
+const base = process.env.WEB_TEST_URL;
+const screenshotDir = process.env.WEB_SCREENSHOT_DIR;
+const presets = ['minimal', 'executive', 'tech', 'gold', 'cute', 'glass'];
+const suffix = Date.now().toString(36);
+let browser;
+let page;
+const errors = [];
+
+before(async () => {
+    assert.ok(base, 'WEB_TEST_URL is required');
+    browser = await chromium.launch({ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL || undefined });
+    page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+    if (screenshotDir) await mkdir(screenshotDir, { recursive: true });
+    await page.addInitScript(() => { try { if (!localStorage.getItem('ft-locale')) localStorage.setItem('ft-locale', 'en'); } catch { /* opaque origin */ } });
+});
+
+after(async () => { await browser?.close(); });
+
+const shot = name => screenshotDir ? page.screenshot({ path: `${screenshotDir}/${name}.png` }) : Promise.resolve();
+
+test('redirects anonymous visitors to the platform login', async () => {
+    await page.goto(`${base}/#/p`);
+    await page.waitForURL(/#\/p\/login/);
+    await page.getByText('Sign in to FastTier').waitFor();
+});
+
+test('registers, creates an organisation and a network', async () => {
+    await page.goto(`${base}/#/p/register`);
+    await page.locator('input[type=email]').fill(`admin-${suffix}@example.com`);
+    await page.locator('input[type=password]').fill('correct-horse-battery');
+    await page.getByRole('button', { name: 'Create account' }).click();
+    await page.waitForURL(/#\/p$/);
+
+    await page.goto(`${base}/#/p/organizations`);
+    await page.locator('form').first().locator('input[type=text]').first().fill(`Acme ${suffix}`);
+    await page.getByRole('button', { name: 'Create organisation' }).click();
+    await page.waitForURL(/#\/p$/);
+    await page.locator('[data-testid=org-switch]').getByText(`Acme ${suffix}`).waitFor();
+
+    await page.locator('[data-nav=p-networks]').click();
+    await page.locator('[data-testid=new-network]').click();
+    const dialog = page.getByRole('dialog');
+    await dialog.locator('input').first().fill('Office');
+    await dialog.getByRole('button', { name: 'Create' }).click();
+    await page.getByRole('heading', { name: /Office/ }).waitFor();
+});
+
+test('adds a DNS record and evaluates an access rule', async () => {
+    await page.getByRole('tab', { name: 'DNS' }).click();
+    await page.getByPlaceholder('Name').fill('printer');
+    await page.getByPlaceholder('Value').fill('10.144.0.20');
+    await page.getByRole('button', { name: 'Add record' }).click();
+    await page.getByText('10.144.0.20').first().waitFor();
+
+    await page.getByRole('tab', { name: 'Access rules' }).click();
+    await page.getByRole('button', { name: 'Test a packet' }).click();
+    await page.locator('[data-testid=acl-result]').getByText(/Result: allow/).waitFor();
+});
+
+test('creates a join key and an invitation', async () => {
+    await page.locator('[data-nav=p-nodes]').click();
+    await page.locator('[data-testid=new-key]').click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Create' }).click();
+    const key = await page.locator('[data-testid=join-key-value]').inputValue();
+    assert.ok(key.length >= 16, 'join key is shown once');
+    await page.keyboard.press('Escape');
+
+    await page.locator('[data-nav=p-members]').click();
+    await page.locator('[data-testid=new-invite]').click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Create' }).click();
+    const code = await page.locator('[data-testid=invite-code]').inputValue();
+    assert.ok(code.length >= 8);
+});
+
+test('collapsing the sidebar keeps two-character labels', async () => {
+    await page.goto(`${base}/#/p`);
+    await page.locator('[data-nav=collapse]').click();
+    const sidebarWidth = () => page.locator('.ft-sidebar').evaluate(el => el.getBoundingClientRect().width);
+    await page.waitForFunction(() => document.querySelector('.ft-sidebar').getBoundingClientRect().width < 100);
+    await page.locator('.ft-nav-short').first().waitFor({ state: 'visible' });
+    await shot('sidebar-collapsed');
+    await page.locator('[data-nav=collapse]').click();
+    await page.waitForFunction(() => document.querySelector('.ft-sidebar').getBoundingClientRect().width > 200);
+    assert.ok(await sidebarWidth() > 200);
+});
+
+for (const dark of [false, true]) {
+    for (const preset of presets) {
+        test(`renders the ${preset} theme in ${dark ? 'dark' : 'light'} mode`, async () => {
+            await page.goto(`${base}/#/p`);
+            await page.evaluate(([name, mode]) => localStorage.setItem('ft-appearance', JSON.stringify({ preset: name, mode, rounded: true, transparent: false })), [preset, dark ? 'dark' : 'light']);
+            await page.reload();
+            await page.locator('.ft-app').waitFor();
+            const state = await page.evaluate(() => ({
+                theme: document.documentElement.dataset.ftTheme,
+                dark: document.documentElement.classList.contains('app-dark'),
+                primary: getComputedStyle(document.documentElement).getPropertyValue('--ft-primary').trim(),
+            }));
+            assert.equal(state.theme, preset);
+            assert.equal(state.dark, dark);
+            assert.match(state.primary, /^#[0-9a-f]{6}$/i);
+            await shot(`${preset}-${dark ? 'dark' : 'light'}`);
+        });
+    }
+}
+
+test('Chinese UI and the legacy console both still load', async () => {
+    await page.evaluate(() => localStorage.setItem('ft-locale', 'zh'));
+    await page.goto(`${base}/#/p/networks`);
+    await page.reload();
+    await page.getByText('新建网络').waitFor();
+    await page.goto(`${base}/#/auth`);
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.ftTheme ?? null), null);
+});
+
+test('no browser errors were raised', () => {
+    assert.deepEqual(errors.filter(text => !/favicon|Failed to load resource.*(401|404)|Response Error: 404/.test(text)), []);
+});

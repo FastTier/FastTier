@@ -1,0 +1,149 @@
+<script setup lang="ts">
+import { ref, watch } from 'vue';
+import Button from 'primevue/button';
+import Dialog from 'primevue/dialog';
+import InputNumber from 'primevue/inputnumber';
+import InputText from 'primevue/inputtext';
+import Select from 'primevue/select';
+import { api, type Invitation, type Member } from '../api';
+import { can, currentOrg, session } from '../session';
+import { tr, type MessageKey } from '../i18n';
+import { copyText, formatTime, useConfirmDelete, useNotify } from '../use';
+
+const notify = useNotify();
+const confirmDelete = useConfirmDelete();
+const members = ref<Member[]>([]);
+const invitations = ref<Invitation[]>([]);
+const dialog = ref(false);
+const createdCode = ref('');
+const form = ref({ kind: 'code', target: '', role: 'member', max_uses: 1, days: 7 });
+const roles = ['admin', 'network_admin', 'billing_admin', 'auditor', 'member'];
+const allRoles = ['owner', ...roles];
+const kinds = ['code', 'link', 'email', 'phone'];
+
+async function load() {
+    const org = currentOrg.value;
+    if (!org) return;
+    try {
+        members.value = (await api.members(org.id)).members;
+        invitations.value = can.manage() ? (await api.invitations(org.id)).invitations : [];
+    } catch (error) { notify.fail(error); }
+}
+watch(() => currentOrg.value?.id, load, { immediate: true });
+
+const label = (member: Member) => member.display_name || member.email || member.username || member.id;
+
+async function setRole(member: Member, role: string) {
+    try { await api.setRole(currentOrg.value!.id, member.id, role); notify.ok(tr('common.saved')); } catch (error) { notify.fail(error); }
+    await load();
+}
+
+function remove(member: Member) {
+    confirmDelete(label(member), async () => {
+        try { await api.removeMember(currentOrg.value!.id, member.id); await load(); } catch (error) { notify.fail(error); }
+    });
+}
+
+function openInvite() {
+    createdCode.value = '';
+    form.value = { kind: 'code', target: '', role: 'member', max_uses: 1, days: 7 };
+    dialog.value = true;
+}
+
+async function invite() {
+    const f = form.value;
+    try {
+        const result = await api.createInvitation(currentOrg.value!.id, {
+            kind: f.kind, role: f.role, max_uses: f.max_uses, expires_in: f.days * 86400,
+            target: f.kind === 'email' || f.kind === 'phone' ? f.target.trim() : undefined,
+        });
+        createdCode.value = result.code;
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+function removeInvite(item: Invitation) {
+    confirmDelete(item.code, async () => {
+        try { await api.deleteInvitation(currentOrg.value!.id, item.id); await load(); } catch (error) { notify.fail(error); }
+    });
+}
+
+async function copyCode(code: string) {
+    if (await copyText(code)) notify.ok(tr('common.copied'));
+}
+</script>
+
+<template>
+    <div class="ft-page-head">
+        <h1>{{ tr('members.title') }}</h1>
+        <Button icon="pi pi-refresh" text rounded :aria-label="tr('common.refresh')" @click="load" />
+        <Button v-if="can.manage() && currentOrg" icon="pi pi-user-plus" :label="tr('members.new_invite')" data-testid="new-invite" @click="openInvite" />
+    </div>
+    <section v-if="!currentOrg" class="ft-card ft-empty">{{ tr('common.no_org') }}</section>
+    <template v-else>
+        <section class="ft-card">
+            <div class="ft-table-wrap"><table class="ft-table">
+                <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('members.email') }}</th><th>{{ tr('common.role') }}</th><th /></tr></thead>
+                <tbody><tr v-for="member in members" :key="member.id">
+                    <td><strong>{{ member.display_name }}</strong></td>
+                    <td class="ft-muted">{{ member.email || member.username }}</td>
+                    <td>
+                        <Select v-if="can.manage() && member.id !== session.user?.id" :model-value="member.role" :options="allRoles" size="small" @update:model-value="setRole(member, $event)">
+                            <template #value="{ value }">{{ tr(`role.${value}` as MessageKey) }}</template>
+                            <template #option="{ option }">{{ tr(`role.${option}` as MessageKey) }}</template>
+                        </Select>
+                        <span v-else class="ft-tag">{{ tr(`role.${member.role}` as MessageKey) }}</span>
+                    </td>
+                    <td><Button v-if="can.manage() && member.id !== session.user?.id" icon="pi pi-user-minus" severity="danger" text rounded :aria-label="tr('members.remove')" @click="remove(member)" /></td>
+                </tr></tbody>
+            </table></div>
+        </section>
+
+        <section v-if="can.manage()" class="ft-card">
+            <h2>{{ tr('members.invites') }}</h2>
+            <div v-if="!invitations.length" class="ft-empty">{{ tr('common.empty') }}</div>
+            <div v-else class="ft-table-wrap"><table class="ft-table">
+                <thead><tr><th>{{ tr('members.code') }}</th><th>{{ tr('members.kind') }}</th><th>{{ tr('common.role') }}</th><th>{{ tr('members.uses') }}</th><th>{{ tr('members.expires') }}</th><th /></tr></thead>
+                <tbody><tr v-for="item in invitations" :key="item.id">
+                    <td class="ft-mono">{{ item.code }}</td>
+                    <td>{{ tr(`members.kind_${item.kind}` as MessageKey) }}<span v-if="item.target" class="ft-muted"> · {{ item.target }}</span></td>
+                    <td><span class="ft-tag">{{ tr(`role.${item.role}` as MessageKey) }}</span></td>
+                    <td>{{ item.used_count }} / {{ item.max_uses }}</td>
+                    <td class="ft-muted">{{ item.expires_at ? formatTime(item.expires_at) : tr('common.none') }}</td>
+                    <td style="white-space: nowrap">
+                        <Button icon="pi pi-copy" text rounded :aria-label="tr('common.copy')" @click="copyCode(item.code)" />
+                        <Button icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removeInvite(item)" />
+                    </td>
+                </tr></tbody>
+            </table></div>
+        </section>
+    </template>
+
+    <Dialog v-model:visible="dialog" modal :header="tr('members.new_invite')" style="width: 440px">
+        <div v-if="createdCode" class="ft-form">
+            <InputText :model-value="createdCode" readonly class="ft-mono" data-testid="invite-code" fluid />
+            <Button icon="pi pi-copy" :label="tr('common.copy')" @click="copyCode(createdCode)" />
+        </div>
+        <form v-else class="ft-form" @submit.prevent="invite">
+            <div class="ft-field"><label>{{ tr('members.kind') }}</label>
+                <Select v-model="form.kind" :options="kinds" fluid>
+                    <template #value="{ value }">{{ tr(`members.kind_${value}` as MessageKey) }}</template>
+                    <template #option="{ option }">{{ tr(`members.kind_${option}` as MessageKey) }}</template>
+                </Select>
+            </div>
+            <div v-if="form.kind === 'email' || form.kind === 'phone'" class="ft-field"><label>{{ tr('members.target') }}</label><InputText v-model="form.target" fluid /></div>
+            <div class="ft-field"><label>{{ tr('common.role') }}</label>
+                <Select v-model="form.role" :options="roles" fluid>
+                    <template #value="{ value }">{{ tr(`role.${value}` as MessageKey) }}</template>
+                    <template #option="{ option }">{{ tr(`role.${option}` as MessageKey) }}</template>
+                </Select>
+            </div>
+            <div class="ft-field"><label>{{ tr('members.max_uses') }}</label><InputNumber v-model="form.max_uses" :min="1" :max="100000" fluid /></div>
+            <div class="ft-field"><label>{{ tr('members.expires_days') }}</label><InputNumber v-model="form.days" :min="1" fluid /></div>
+            <div class="ft-row" style="justify-content: flex-end">
+                <Button type="button" :label="tr('common.cancel')" severity="secondary" text @click="dialog = false" />
+                <Button type="submit" :label="tr('common.create')" />
+            </div>
+        </form>
+    </Dialog>
+</template>
