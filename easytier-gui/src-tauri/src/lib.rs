@@ -648,6 +648,10 @@ async fn is_web_client_connected() -> Result<bool, String> {
 struct PlatformLink {
     control_url: String,
     handle: easytier::platform_link::Handle,
+    /// Android only: announces the instances this link starts, because a link
+    /// talks to the instance manager directly and never emits the GUI's
+    /// instance events itself.
+    watcher: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// One platform link per profile, so several organisations can stay connected at once.
@@ -680,6 +684,48 @@ fn profile_state_id(profile_id: &str) -> Option<&str> {
     let id = profile_id.trim();
     (!id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
         .then_some(id)
+}
+
+/// New instances a link started and whether any instance disappeared. A lost
+/// member only needs a reconcile; a new one also needs the VPN permission check
+/// the frontend performs for `post_run_network_instance`.
+fn link_instance_changes(
+    previous: &std::collections::BTreeSet<Uuid>,
+    current: &std::collections::BTreeSet<Uuid>,
+) -> (Vec<Uuid>, bool) {
+    (
+        current.difference(previous).copied().collect(),
+        previous.difference(current).next().is_some(),
+    )
+}
+
+#[cfg(target_os = "android")]
+fn spawn_link_instance_watcher(
+    app: AppHandle,
+    instances: Arc<Mutex<std::collections::BTreeSet<Uuid>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut previous = std::collections::BTreeSet::new();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let current = instances.lock().await.clone();
+            let (added, removed) = link_instance_changes(&previous, &current);
+            if added.is_empty() && !removed {
+                continue;
+            }
+            for id in added {
+                if let Err(error) = app.emit("post_run_network_instance", id.to_string()) {
+                    tracing::warn!(%error, %id, "announcing a platform link instance failed");
+                }
+            }
+            if removed
+                && let Err(error) = app.emit("vpn_service_config_changed", ())
+            {
+                tracing::warn!(%error, "asking the frontend to reconcile the shared TUN failed");
+            }
+            previous = current;
+        }
+    })
 }
 
 async fn platform_link_status_now(app: &AppHandle) -> Result<PlatformLinkStatus, String> {
@@ -760,9 +806,26 @@ async fn start_platform_link(
     let previous = PLATFORM_LINKS.write().await.remove(&profile_id);
     if let Some(previous) = previous {
         previous.handle.stop().await;
+        if let Some(watcher) = previous.watcher {
+            watcher.abort();
+        }
+        // A replaced link may leave no members behind, so reconcile even if the
+        // next map is empty.
+        #[cfg(target_os = "android")]
+        if let Err(error) = app.emit("vpn_service_config_changed", ()) {
+            tracing::warn!(%error, "asking the frontend to reconcile the shared TUN failed");
+        }
     }
-    let handle = easytier::platform_link::spawn_managed(options, manager);
-    PLATFORM_LINKS.write().await.insert(profile_id, PlatformLink { control_url, handle });
+    let (handle, started) = easytier::platform_link::spawn_managed_tracked(options, manager);
+    #[cfg(target_os = "android")]
+    let watcher = Some(spawn_link_instance_watcher(app.clone(), started));
+    #[cfg(not(target_os = "android"))]
+    let watcher = {
+        // Desktop hosts own their TUN inside the core, so nothing has to announce members.
+        let _ = started;
+        None
+    };
+    PLATFORM_LINKS.write().await.insert(profile_id, PlatformLink { control_url, handle, watcher });
     platform_link_status_now(&app).await
 }
 
@@ -772,6 +835,14 @@ async fn stop_platform_link(app: AppHandle, profile_id: String) -> Result<Platfo
     let link = PLATFORM_LINKS.write().await.remove(profile_id);
     if let Some(link) = link {
         link.handle.stop().await;
+        if let Some(watcher) = link.watcher {
+            watcher.abort();
+        }
+        // The link removed its instances; ask the frontend to rebuild the shared TUN.
+        #[cfg(target_os = "android")]
+        if let Err(error) = app.emit("vpn_service_config_changed", ()) {
+            tracing::warn!(%error, "asking the frontend to reconcile the shared TUN failed");
+        }
     }
     platform_link_status_now(&app).await
 }
@@ -1260,5 +1331,26 @@ mod profile_id_tests {
         for rejected in ["", "  ", "..", "../x", "a/b", "a\\b", "a.b", "профиль", &"a".repeat(65)] {
             assert_eq!(profile_state_id(rejected), None, "{rejected:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod link_instance_tests {
+    use super::link_instance_changes;
+    use std::collections::BTreeSet;
+    use uuid::Uuid;
+
+    fn set(ids: &[u128]) -> BTreeSet<Uuid> {
+        ids.iter().copied().map(Uuid::from_u128).collect()
+    }
+
+    #[test]
+    fn announces_added_members_and_reconciles_after_a_loss() {
+        let (first, second) = (1, 2);
+        assert_eq!(link_instance_changes(&set(&[]), &set(&[first])), (vec![Uuid::from_u128(1)], false));
+        assert_eq!(link_instance_changes(&set(&[first]), &set(&[first, second])), (vec![Uuid::from_u128(2)], false));
+        assert_eq!(link_instance_changes(&set(&[first, second]), &set(&[second])), (vec![], true));
+        assert_eq!(link_instance_changes(&set(&[first]), &set(&[first])), (vec![], false));
+        assert_eq!(link_instance_changes(&set(&[first]), &set(&[])), (vec![], true));
     }
 }

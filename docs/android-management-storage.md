@@ -104,7 +104,12 @@ TUN from all running members:
 - `ManagementHost::shared_tun()` is `true` on Android, so each instance created
   by the instance manager waits for an externally attached descriptor instead of
   opening its own device. This includes instances started by the per-profile
-  platform links (`spawn_managed`), because they use the same manager.
+  platform links (`spawn_managed_tracked`), because they use the same manager.
+- A link creates its instances directly on the manager, so it emits none of the
+  GUI's instance events. A one-second watcher in the Tauri layer diffs the
+  instances the link reports as started and emits `post_run_network_instance`
+  for new members and `vpn_service_config_changed` after a removal, which drives
+  the same reconciliation as a network started from the UI.
 - `get_mobile_tun_config` collects the claims of every running TUN member and
   merges addresses, proxy routes and Magic DNS into one `MobileTunConfig`. A
   member whose address or route is already owned by another member is rejected
