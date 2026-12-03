@@ -65,6 +65,8 @@ struct PeerUri {
 #[derive(Serialize)]
 struct Proxy {
     cidr: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mapped_cidr: Option<String>,
 }
 
 /// Stable instance id for a device in a network, so restarts keep the identity.
@@ -126,8 +128,13 @@ pub fn compile(device_id: &str, net: &NetworkMap, listen_port: u16) -> Result<Co
         let Some(via) = route.via_node_id.as_deref() else { continue };
         match route.kind.as_str() {
             "subnet" if via == device_id => {
-                prefix_length(&route.cidr)?;
-                proxy_network.push(Proxy { cidr: route.cidr.clone() });
+                let prefix = prefix_length(&route.cidr)?;
+                if let Some(mapped) = &route.mapped_cidr
+                    && prefix_length(mapped)? != prefix
+                {
+                    bail!("mapped range {mapped} does not have the prefix length of {}", route.cidr);
+                }
+                proxy_network.push(Proxy { cidr: route.cidr.clone(), mapped_cidr: route.mapped_cidr.clone() });
             }
             "exit" if via == device_id => is_exit = true,
             "exit" => {
@@ -246,18 +253,19 @@ mod tests {
     fn routes_become_proxy_and_exit_settings() {
         let mut n = net();
         n.routes = vec![
-            Route { cidr: "192.168.1.0/24".into(), kind: "subnet".into(), via_node_id: Some("dev".into()), backup_node_id: None },
-            Route { cidr: "192.168.9.0/24".into(), kind: "subnet".into(), via_node_id: Some("p1".into()), backup_node_id: None },
-            Route { cidr: "0.0.0.0/0".into(), kind: "exit".into(), via_node_id: Some("p1".into()), backup_node_id: None },
+            Route { cidr: "192.168.1.0/24".into(), mapped_cidr: Some("10.200.1.0/24".into()), kind: "subnet".into(), via_node_id: Some("dev".into()), backup_node_id: None },
+            Route { cidr: "192.168.9.0/24".into(), mapped_cidr: None, kind: "subnet".into(), via_node_id: Some("p1".into()), backup_node_id: None },
+            Route { cidr: "0.0.0.0/0".into(), mapped_cidr: None, kind: "exit".into(), via_node_id: Some("p1".into()), backup_node_id: None },
         ];
         let t = parsed(&compile("dev", &n, 11020).unwrap());
         let proxies = t["proxy_network"].as_array().unwrap();
         assert_eq!(proxies.len(), 1);
         assert_eq!(proxies[0]["cidr"].as_str(), Some("192.168.1.0/24"));
+        assert_eq!(proxies[0]["mapped_cidr"].as_str(), Some("10.200.1.0/24"));
         assert_eq!(t["exit_nodes"][0].as_str(), Some("10.126.0.2"));
         assert!(t.get("flags").is_none());
 
-        n.routes = vec![Route { cidr: "0.0.0.0/0".into(), kind: "exit".into(), via_node_id: Some("dev".into()), backup_node_id: None }];
+        n.routes = vec![Route { cidr: "0.0.0.0/0".into(), mapped_cidr: None, kind: "exit".into(), via_node_id: Some("dev".into()), backup_node_id: None }];
         let t = parsed(&compile("dev", &n, 11020).unwrap());
         assert_eq!(t["flags"]["enable_exit_node"].as_bool(), Some(true));
         assert!(t.get("exit_nodes").is_none());

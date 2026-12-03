@@ -182,6 +182,33 @@ pub async fn list_routes(State(app): State<App>, headers: HeaderMap, Path((org, 
     ok(json!({ "routes": routes }))
 }
 
+/// Validates a 1:1 remap for a subnet route and returns its canonical range.
+///
+/// The core translates the real range onto the mapped one, so both must have
+/// the same prefix length and the mapped range must not collide with the
+/// virtual network, the real range or any other route's ranges.
+async fn mapped_range(app: &App, network: &Value, network_id: &str, cidr: &str, mapped: &str) -> Res<String> {
+    let real = call_domain("ipam.normalise", json!({ "cidr": cidr }))?;
+    let translated = call_domain("ipam.normalise", json!({ "cidr": mapped }))
+        .map_err(|_| bad("invalid_mapped_cidr").msg("the mapped range is not a valid CIDR"))?;
+    if real["prefix"] != translated["prefix"] {
+        return Err(bad("invalid_mapped_cidr").msg("the mapped range must have the same prefix length as the route"));
+    }
+    let canonical = translated["cidr"].as_str().unwrap_or(mapped).to_string();
+    let mut used = vec![s(network, "cidr").to_string(), real["cidr"].as_str().unwrap_or(cidr).to_string()];
+    for r in all(&app.pool, "SELECT cidr, mapped_cidr FROM routes WHERE network_id = ? AND enabled = 1", p![network_id]).await? {
+        used.push(s(&r, "cidr").to_string());
+        if let Some(existing) = r["mapped_cidr"].as_str() {
+            used.push(existing.to_string());
+        }
+    }
+    let clash = call_domain("ipam.overlaps", json!({ "cidr": canonical, "others": used }))?;
+    if clash.as_array().is_some_and(|a| !a.is_empty()) {
+        return Err(bad("mapped_cidr_overlaps").msg("the mapped range overlaps the network or another route"));
+    }
+    Ok(canonical)
+}
+
 pub async fn create_route(State(app): State<App>, headers: HeaderMap, Path((org, id)): Path<(String, String)>, bytes: Bytes) -> Out {
     let c = ctx(&app, &headers).await?;
     let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
@@ -193,6 +220,10 @@ pub async fn create_route(State(app): State<App>, headers: HeaderMap, Path((org,
         return Err(bad("invalid_kind"));
     }
     let cidr = if kind == "exit" { "0.0.0.0/0".to_string() } else { str_req(&b, "cidr", 256)? };
+    let mapped = str_opt(&b, "mapped_cidr", 256)?.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    if mapped.is_some() && kind != "subnet" {
+        return Err(bad("invalid_mapped_cidr").msg("only subnet routes can be remapped"));
+    }
     let via = str_req(&b, "via_node_id", 64)?;
     let backup = str_opt(&b, "backup_node_id", 64)?;
     for node_id in std::iter::once(&via).chain(backup.iter()) {
@@ -206,16 +237,20 @@ pub async fn create_route(State(app): State<App>, headers: HeaderMap, Path((org,
             return Err(bad("route_overlaps_network").msg("route overlaps the virtual network range"));
         }
     }
+    let mapped = match &mapped {
+        Some(mapped) => Some(mapped_range(&app, &network, &id, &cidr, mapped).await?),
+        None => None,
+    };
     let route_id = uuid();
     run(
         &app.pool,
-        "INSERT INTO routes (id, network_id, cidr, kind, via_node_id, backup_node_id, approved, created_at) VALUES (?,?,?,?,?,?,?,?)",
-        p![&route_id, &id, &cidr, &kind, &via, backup, flag(&b, "approved")?.unwrap_or(0), now()],
+        "INSERT INTO routes (id, network_id, cidr, mapped_cidr, kind, via_node_id, backup_node_id, approved, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        p![&route_id, &id, &cidr, mapped.as_ref(), &kind, &via, backup, flag(&b, "approved")?.unwrap_or(0), now()],
     )
     .await?;
     bump(&app, &org_id).await?;
-    audit(&app, Some(&org_id), Some(s(&a.user, "id")), "route.create", "route", &route_id, json!({ "cidr": cidr, "kind": kind })).await?;
-    created(json!({ "id": route_id }))
+    audit(&app, Some(&org_id), Some(s(&a.user, "id")), "route.create", "route", &route_id, json!({ "cidr": cidr, "mapped_cidr": &mapped, "kind": kind })).await?;
+    created(json!({ "id": route_id, "mapped_cidr": &mapped }))
 }
 
 pub async fn approve_route(State(app): State<App>, headers: HeaderMap, Path((org, id, rid)): Path<(String, String, String)>) -> Out {
@@ -240,8 +275,11 @@ fn port_field(b: &Value, key: &str) -> Res<i64> {
 /// The target must be reachable through the virtual network: inside its range or an approved route.
 pub async fn ensure_reachable(app: &App, network: &Value, network_id: &str, target_ip: &str) -> Res<()> {
     let mut reachable = vec![s(network, "cidr").to_string()];
-    for r in all(&app.pool, "SELECT cidr FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1 AND kind != 'exit'", p![network_id]).await? {
+    for r in all(&app.pool, "SELECT cidr, mapped_cidr FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1 AND kind != 'exit'", p![network_id]).await? {
         reachable.push(s(&r, "cidr").to_string());
+        if let Some(mapped) = r["mapped_cidr"].as_str() {
+            reachable.push(mapped.to_string());
+        }
     }
     let hits = call_domain("ipam.overlaps", json!({ "cidr": format!("{target_ip}/32"), "others": reachable }))?;
     if hits.as_array().is_none_or(|a| a.is_empty()) {

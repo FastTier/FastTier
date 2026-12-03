@@ -36,7 +36,7 @@ const aclError = ref('');
 const aclProbe = ref('{\n  "subject": { "ip": "10.144.0.2" },\n  "target": { "ip": "10.144.0.3", "port": 22, "protocol": "tcp" }\n}');
 const aclResult = ref('');
 
-const routeForm = ref({ kind: 'subnet', cidr: '', via_node_id: '', backup_node_id: '' });
+const routeForm = ref({ kind: 'subnet', cidr: '', mapped_cidr: '', via_node_id: '', backup_node_id: '' });
 const routeKinds = ['subnet', 'exit', 'static'];
 const forwards = ref<Forward[]>([]);
 const forwardForm = ref({ node_id: '', proto: 'tcp', public_port: null as number | null, target_ip: '', target_port: null as number | null, label: '' });
@@ -120,9 +120,10 @@ async function addRoute() {
     try {
         await api.createRoute(orgId.value, id.value, {
             kind: f.kind, cidr: f.kind === 'exit' ? undefined : f.cidr.trim(),
+            mapped_cidr: f.kind === 'subnet' && f.mapped_cidr.trim() ? f.mapped_cidr.trim() : undefined,
             via_node_id: f.via_node_id, backup_node_id: f.backup_node_id || undefined, approved: true,
         });
-        routeForm.value = { kind: 'subnet', cidr: '', via_node_id: '', backup_node_id: '' };
+        routeForm.value = { kind: 'subnet', cidr: '', mapped_cidr: '', via_node_id: '', backup_node_id: '' };
         notify.ok(tr('common.created'));
         await load();
     } catch (error) { notify.fail(error); }
@@ -306,7 +307,8 @@ function removeDns(record: DnsRecord) {
                             <template #option="{ option }">{{ tr(`routes.${option}` as MessageKey) }}</template>
                         </Select>
                         <InputText v-if="routeForm.kind !== 'exit'" v-model="routeForm.cidr" :placeholder="tr('routes.cidr')" class="ft-mono" />
-                        <Select v-model="routeForm.via_node_id" :options="nodes" option-label="name" option-value="id" :placeholder="tr('routes.via')" />
+                        <InputText v-if="routeForm.kind === 'subnet'" v-model="routeForm.mapped_cidr" :placeholder="tr('routes.mapped')" class="ft-mono" data-testid="route-mapped" />
+                        <Select v-model="routeForm.via_node_id" :options="nodes" option-label="name" option-value="id" :placeholder="tr('routes.via')" data-testid="route-via" />
                         <Select v-model="routeForm.backup_node_id" :options="nodes" option-label="name" option-value="id" :placeholder="tr('routes.backup')" show-clear />
                         <Button icon="pi pi-plus" :label="tr('routes.new')" :disabled="!routeForm.via_node_id || (routeForm.kind !== 'exit' && !routeForm.cidr.trim())" @click="addRoute" />
                     </div>
@@ -314,7 +316,7 @@ function removeDns(record: DnsRecord) {
                     <div v-else class="ft-table-wrap"><table class="ft-table">
                         <thead><tr><th>{{ tr('routes.cidr') }}</th><th>{{ tr('routes.kind') }}</th><th>{{ tr('routes.via') }}</th><th>{{ tr('routes.backup') }}</th><th>{{ tr('common.status') }}</th><th /></tr></thead>
                         <tbody><tr v-for="item in routes" :key="item.id">
-                            <td class="ft-mono">{{ item.cidr }}</td>
+                            <td class="ft-mono"><span data-testid="route-cidr">{{ item.cidr }}</span><span v-if="item.mapped_cidr" class="ft-muted"> → {{ item.mapped_cidr }}</span></td>
                             <td>{{ tr(`routes.${item.kind}` as MessageKey) }}</td>
                             <td>{{ nodeName(item.via_node_id) }}</td>
                             <td>{{ nodeName(item.backup_node_id) }}</td>

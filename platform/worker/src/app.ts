@@ -1199,6 +1199,8 @@ export function createApp(deps: Deps) {
     const kind = str(body, "kind") ?? "subnet";
     if (!["subnet", "exit", "static"].includes(kind)) throw bad("invalid_kind");
     const cidr = kind === "exit" ? "0.0.0.0/0" : str(body, "cidr", { required: true })!;
+    const mapped = str(body, "mapped_cidr", { max: 256 })?.trim() || null;
+    if (mapped && kind !== "subnet") throw bad("invalid_mapped_cidr", "only subnet routes can be remapped");
     const via = str(body, "via_node_id", { required: true })!;
     const backup = str(body, "backup_node_id");
     for (const nodeId of [via, backup].filter(Boolean) as string[]) {
@@ -1208,15 +1210,32 @@ export function createApp(deps: Deps) {
       const clash = call<string[]>("ipam.overlaps", { cidr, others: [network.cidr] });
       if (clash.length) throw bad("route_overlaps_network", "route overlaps the virtual network range");
     }
+    let mappedCidr: string | null = null;
+    if (mapped) {
+      const real = call<{ cidr: string; prefix: number }>("ipam.normalise", { cidr });
+      let translated: { cidr: string; prefix: number };
+      try {
+        translated = call<{ cidr: string; prefix: number }>("ipam.normalise", { cidr: mapped });
+      } catch {
+        throw bad("invalid_mapped_cidr", "the mapped range is not a valid CIDR");
+      }
+      if (real.prefix !== translated.prefix) throw bad("invalid_mapped_cidr", "the mapped range must have the same prefix length as the route");
+      mappedCidr = translated.cidr;
+      const existing = await many<any>(db, "SELECT cidr, mapped_cidr FROM routes WHERE network_id = ? AND enabled = 1", network.id);
+      const used = [network.cidr, real.cidr, ...existing.flatMap((r) => [r.cidr, r.mapped_cidr].filter(Boolean))];
+      if (call<string[]>("ipam.overlaps", { cidr: mappedCidr, others: used }).length) {
+        throw bad("mapped_cidr_overlaps", "the mapped range overlaps the network or another route");
+      }
+    }
     const id = uuid();
     await exec(
       db,
-      "INSERT INTO routes (id, network_id, cidr, kind, via_node_id, backup_node_id, approved, created_at) VALUES (?,?,?,?,?,?,?,?)",
-      id, network.id, cidr, kind, via, backup ?? null, flag(body, "approved") ?? 0, now(),
+      "INSERT INTO routes (id, network_id, cidr, mapped_cidr, kind, via_node_id, backup_node_id, approved, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+      id, network.id, cidr, mappedCidr, kind, via, backup ?? null, flag(body, "approved") ?? 0, now(),
     );
     await bump(org.id);
-    await audit(org.id, user.id, "route.create", "route", id, { cidr, kind });
-    return c.json({ id }, 201);
+    await audit(org.id, user.id, "route.create", "route", id, { cidr, mapped_cidr: mappedCidr, kind });
+    return c.json({ id, mapped_cidr: mappedCidr }, 201);
   });
 
   api.post("/orgs/:org/networks/:id/routes/:rid/approve", async (c) => {
@@ -1266,8 +1285,8 @@ export function createApp(deps: Deps) {
     if (!(await one(db, "SELECT 1 FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.node_id = ? AND x.network_id = ? AND n.org_id = ?", nodeId, network.id, org.id))) {
       throw bad("node_not_in_network");
     }
-    const routes = await many<any>(db, "SELECT cidr FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1 AND kind != 'exit'", network.id);
-    const hits = call<string[]>("ipam.overlaps", { cidr: `${targetIp}/32`, others: [network.cidr, ...routes.map((r) => r.cidr)] });
+    const routes = await many<any>(db, "SELECT cidr, mapped_cidr FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1 AND kind != 'exit'", network.id);
+    const hits = call<string[]>("ipam.overlaps", { cidr: `${targetIp}/32`, others: [network.cidr, ...routes.flatMap((r) => [r.cidr, r.mapped_cidr].filter(Boolean))] });
     if (!hits.length) throw bad("target_unreachable", "target is outside the virtual network and its approved routes");
     if (await one(db, "SELECT 1 FROM port_forwards WHERE node_id = ? AND proto = ? AND public_port = ?", nodeId, proto, publicPort)) throw new HttpError(409, "port_in_use");
     const id = uuid();
@@ -1361,8 +1380,8 @@ export function createApp(deps: Deps) {
     if (!(await one(db, "SELECT 1 FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.node_id = ? AND x.network_id = ? AND n.org_id = ?", nodeId, network.id, org.id))) {
       throw bad("node_not_in_network");
     }
-    const routes = await many<any>(db, "SELECT cidr FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1 AND kind != 'exit'", network.id);
-    const hits = call<string[]>("ipam.overlaps", { cidr: `${targetIp}/32`, others: [network.cidr, ...routes.map((r) => r.cidr)] });
+    const routes = await many<any>(db, "SELECT cidr, mapped_cidr FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1 AND kind != 'exit'", network.id);
+    const hits = call<string[]>("ipam.overlaps", { cidr: `${targetIp}/32`, others: [network.cidr, ...routes.flatMap((r) => [r.cidr, r.mapped_cidr].filter(Boolean))] });
     if (!hits.length) throw bad("target_unreachable", "target is outside the virtual network and its approved routes");
     if (await one(db, "SELECT 1 FROM gateway_apps WHERE host = ?", host)) throw new HttpError(409, "host_in_use");
     const id = uuid();
@@ -3649,7 +3668,7 @@ export function createApp(deps: Deps) {
     const networks = [];
     for (const network of joined) {
       const acl = (await one<any>(db, "SELECT * FROM acl_policies WHERE network_id = ?", network.id))!;
-      const routes = await many<any>(db, "SELECT cidr, kind, via_node_id, backup_node_id FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1", network.id);
+      const routes = await many<any>(db, "SELECT cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1", network.id);
       const dns = await many(db, "SELECT name, type, value, ttl FROM dns_records WHERE network_id = ?", network.id);
       const entry: any = {
         id: network.id,

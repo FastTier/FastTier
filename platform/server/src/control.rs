@@ -443,7 +443,7 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
     for network in all(&app.pool, joined_sql, p![s(d, "id")]).await? {
         let nid = s(&network, "id").to_string();
         let acl = first(&app.pool, "SELECT * FROM acl_policies WHERE network_id = ?", p![&nid]).await?.unwrap();
-        let routes = all(&app.pool, "SELECT cidr, kind, via_node_id, backup_node_id FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1", p![&nid]).await?;
+        let routes = all(&app.pool, "SELECT cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1", p![&nid]).await?;
         let dns = all(&app.pool, "SELECT name, type, value, ttl FROM dns_records WHERE network_id = ?", p![&nid]).await?;
         let mut entry = json!({
             "id": nid, "name": network["name"], "cidr": network["cidr"], "ip": network["ip"],

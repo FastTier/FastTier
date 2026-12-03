@@ -19,6 +19,7 @@ pub fn dispatch(op: &str, input: &str) -> String {
     let result = match op {
         "ipam.allocate" => run(input, |r| crate::ipam::allocate(&r)),
         "ipam.overlaps" => run(input, |r| crate::ipam::find_overlaps(&r)),
+        "ipam.normalise" => run(input, |r| crate::ipam::normalise(&r)),
         "limits.period" => run(
             input,
             |r: PeriodRequest| Ok(crate::limits::period(&r.cycle, r.now, r.tz_offset_min)),

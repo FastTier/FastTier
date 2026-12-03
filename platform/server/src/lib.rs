@@ -64,6 +64,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0020_traffic_hourly.sql", include_str!("../../migrations/0020_traffic_hourly.sql")),
     ("0021_legacy_bridge.sql", include_str!("../../migrations/0021_legacy_bridge.sql")),
     ("0022_node_templates.sql", include_str!("../../migrations/0022_node_templates.sql")),
+    ("0023_route_mapped_cidr.sql", include_str!("../../migrations/0023_route_mapped_cidr.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,

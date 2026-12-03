@@ -169,6 +169,31 @@ pub fn find_overlaps(req: &OverlapRequest) -> Result<Vec<String>, String> {
     Ok(hits)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct NormaliseRequest {
+    pub cidr: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct NormalisedCidr {
+    /// The range with host bits cleared, as the core would print it.
+    pub cidr: String,
+    pub prefix: u8,
+    pub first: String,
+    pub last: String,
+}
+
+/// Parses a CIDR and reports its canonical form, prefix length and bounds.
+pub fn normalise(req: &NormaliseRequest) -> Result<NormalisedCidr, String> {
+    let cidr = Cidr4::parse(&req.cidr)?;
+    Ok(NormalisedCidr {
+        cidr: cidr.to_text(),
+        prefix: cidr.prefix,
+        first: format_ip(cidr.network()),
+        last: format_ip(cidr.broadcast()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +238,13 @@ mod tests {
         assert!(a.overlaps(&Cidr4::parse("10.0.5.0/24").unwrap()));
         assert!(!a.overlaps(&Cidr4::parse("10.1.0.0/16").unwrap()));
         assert!(Cidr4::parse("0.0.0.0/0").unwrap().overlaps(&a));
+    }
+
+    #[test]
+    fn normalise_clears_host_bits_and_reports_the_prefix() {
+        let got = normalise(&NormaliseRequest { cidr: "192.168.5.77/24".into() }).unwrap();
+        assert_eq!(got, NormalisedCidr { cidr: "192.168.5.0/24".into(), prefix: 24, first: "192.168.5.0".into(), last: "192.168.5.255".into() });
+        assert_eq!(normalise(&NormaliseRequest { cidr: "10.0.0.0/33".into() }).unwrap_err(), "invalid CIDR prefix: 10.0.0.0/33");
+        assert!(normalise(&NormaliseRequest { cidr: "10.0.0".into() }).is_err());
     }
 }

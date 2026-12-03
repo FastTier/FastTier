@@ -36,7 +36,7 @@ trait Tap: Sized {
 impl Tap for NetworkMap {}
 
 fn route(kind: &str, cidr: &str, via: &str) -> Route {
-    Route { cidr: cidr.into(), kind: kind.into(), via_node_id: Some(via.into()), backup_node_id: None }
+    Route { cidr: cidr.into(), mapped_cidr: None, kind: kind.into(), via_node_id: Some(via.into()), backup_node_id: None }
 }
 
 #[test]
@@ -60,6 +60,24 @@ fn core_loads_subnet_proxy_and_exit_configs() {
     let client = compile("dev-2", &map("dev-2", vec![route("exit", "0.0.0.0/0", "exit-1")]), 11020).unwrap();
     let cfg = TomlConfigLoader::new_from_str(&client.toml).unwrap_or_else(|e| panic!("{e:#}\n{}", client.toml));
     assert_eq!(cfg.get_exit_nodes().iter().map(|ip| ip.to_string()).collect::<Vec<_>>(), ["10.126.0.2"]);
+}
+
+#[test]
+fn core_loads_a_mapped_subnet_proxy() {
+    let mapped = Route {
+        cidr: "192.168.50.0/24".into(),
+        mapped_cidr: Some("10.200.50.0/24".into()),
+        kind: "subnet".into(),
+        via_node_id: Some("dev-1".into()),
+        backup_node_id: None,
+    };
+    let compiled = compile("dev-1", &map("dev-1", vec![mapped]), 11020).unwrap();
+    let cfg = TomlConfigLoader::new_from_str(&compiled.toml).unwrap_or_else(|e| panic!("{e:#}\n{}", compiled.toml));
+    let proxies = cfg.get_proxy_cidrs();
+    assert_eq!(proxies.len(), 1);
+    assert_eq!(proxies[0].cidr.to_string(), "192.168.50.0/24");
+    let translated = proxies[0].mapped_cidr.as_ref().expect("the mapped range survived compilation");
+    assert_eq!(translated.to_string(), "10.200.50.0/24");
 }
 
 #[test]

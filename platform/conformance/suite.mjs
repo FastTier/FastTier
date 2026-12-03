@@ -820,6 +820,26 @@ describe("nodes: join keys, map, routes", () => {
     assert.deepEqual(after.networks[0].routes.map((r) => [r.cidr, r.via_node_id]), [["192.168.50.0/24", state.nodeA.device_id]]);
   });
 
+  it("remaps an overlapping subnet onto a translated range", async () => {
+    const base = `/orgs/${state.org}/networks/${state.net}/routes`;
+    await fails("POST", base, { token: state.bob, body: { cidr: "192.168.60.0/24", mapped_cidr: "10.201.60.0/25", via_node_id: state.nodeA.device_id } }, 400, "invalid_mapped_cidr");
+    await fails("POST", base, { token: state.bob, body: { cidr: "192.168.60.0/24", mapped_cidr: "10.144.0.0/24", via_node_id: state.nodeA.device_id } }, 400, "mapped_cidr_overlaps");
+    await fails("POST", base, { token: state.bob, body: { kind: "exit", mapped_cidr: "10.201.60.0/24", via_node_id: state.nodeA.device_id } }, 400, "invalid_mapped_cidr");
+
+    const route = await ok("POST", base, { token: state.bob, body: { cidr: "192.168.60.5/24", mapped_cidr: "10.201.60.5/24", via_node_id: state.nodeA.device_id } }, 201);
+    assert.equal(route.mapped_cidr, "10.201.60.0/24", "host bits in the mapped range are cleared");
+    await fails("POST", base, { token: state.bob, body: { cidr: "192.168.61.0/24", mapped_cidr: "10.201.60.0/24", via_node_id: state.nodeA.device_id } }, 400, "mapped_cidr_overlaps");
+
+    const listed = (await ok("GET", base, { token: state.bob })).routes.find((row) => row.id === route.id);
+    assert.deepEqual([listed.cidr, listed.mapped_cidr], ["192.168.60.5/24", "10.201.60.0/24"]);
+
+    const before = await ok("GET", "/control/v2/map", { token: state.nodeB.device_token });
+    assert.equal(before.networks[0].routes.some((row) => row.cidr === "192.168.60.5/24"), false, "a pending route stays out of the map");
+    await ok("POST", `${base}/${route.id}/approve`, { token: state.bob });
+    const after = await ok("GET", "/control/v2/map", { token: state.nodeB.device_token });
+    assert.equal(after.networks[0].routes.find((row) => row.cidr === "192.168.60.5/24")?.mapped_cidr, "10.201.60.0/24");
+  });
+
   it("accepts reports and marks the node online", async () => {
     await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: { load: 0.1, public_addrs: ["udp://203.0.113.5:11010"], version: "2.7.1" } });
     await ok("POST", "/control/v2/report", { token: state.nodeB.device_token, body: { load: 0.7, public_addrs: ["udp://203.0.113.6:11010"] } });

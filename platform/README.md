@@ -84,6 +84,23 @@ its sessions and tokens, while `{status: "active"}` restores it; the caller and
 the last active super administrator cannot be disabled. The console shows the
 three tables, each with a search box, on the platform admin page.
 
+## Subnet routes
+
+`GET|POST /orgs/{org}/networks/{id}/routes` manages advertised routes, and
+`POST …/{rid}/approve` plus `DELETE …/{rid}` decide and remove them. A route is
+`subnet`, `exit` or `static`, names the node that provides it and an optional
+backup. Subnets appear on the virtual network only after approval; the control
+map publishes approved routes and the client compiles subnet routes into the
+core's `proxy_network` and exit routes into `exit_nodes`/`enable_exit_node`.
+
+A subnet route may also carry `mapped_cidr` so an overlapping remote range is
+reached through a translated one (`192.168.1.0/24 → 10.201.1.0/24`). The two
+ranges must have the same prefix length; the mapped range is canonicalised, and
+it must not overlap the virtual network, the route's own range, or any other
+route's real or mapped range. The core receives `cidr->mapped_cidr` and performs
+the translation, and port forwards or published applications may target
+addresses inside the mapped range.
+
 ## Node templates
 
 A template stores the policy fields an administrator would otherwise set node by

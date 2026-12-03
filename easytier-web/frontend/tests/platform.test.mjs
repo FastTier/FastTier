@@ -337,6 +337,29 @@ test('an admin saves node settings as a template and applies it to every node', 
     assert.deepEqual([node.max_terminals, node.tags], [2, ['office', 'floor']]);
 });
 
+test('an admin remaps an overlapping subnet onto a translated range', async () => {
+    const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
+    const call = async (path) => (await fetch(`${base}/api/platform/v1${path}`, { headers: { authorization: `Bearer ${token}` } })).json();
+    const org = (await call('/me')).orgs[0].id;
+    const network = (await call(`/orgs/${org}/networks`)).networks[0];
+    const node = (await call(`/orgs/${org}/nodes`)).nodes.find((row) => row.name === 'floor-node');
+
+    await page.goto(`${base}/#/p/networks/${network.id}`);
+    await page.reload();
+    await page.getByRole('tab', { name: 'Routes' }).click();
+    await page.getByPlaceholder('Destination').fill('192.168.70.0/24');
+    await page.locator('[data-testid=route-mapped]').fill('10.210.70.0/24');
+    await page.locator('[data-testid=route-via]').click();
+    await page.getByRole('option', { name: node.name, exact: true }).click();
+    await page.getByRole('button', { name: 'Add route' }).click();
+    await page.getByText('192.168.70.0/24 → 10.210.70.0/24').waitFor();
+    await page.waitForTimeout(500);
+    await shot('network-mapped-route');
+
+    const route = (await call(`/orgs/${org}/networks/${network.id}/routes`)).routes.find((row) => row.cidr === '192.168.70.0/24');
+    assert.equal(route.mapped_cidr, '10.210.70.0/24');
+});
+
 test('the legacy config-server card is offered only by the rust backend', async () => {
     const health = await (await fetch(`${base}/api/platform/v1/health`)).json();
     await page.locator('[data-nav=p-admin]').click();

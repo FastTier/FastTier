@@ -56,6 +56,8 @@ pub struct DeviceInfo {
 pub struct Route {
     pub cidr: String,
     #[serde(default)]
+    pub mapped_cidr: Option<String>,
+    #[serde(default)]
     pub kind: String,
     #[serde(default)]
     pub via_node_id: Option<String>,
