@@ -442,6 +442,46 @@ its state file, streams the bytes through SHA-256, removes the `.part` file on
 any mismatch and reports the outcome; the staged file is only ever written
 whole. Nothing in the client replaces its own executable.
 
+## VLESS terminals
+
+A node can enter VLESS clients into its overlay. It reports `vless_port` in
+`POST /control/v2/report` (or a manager sets it with
+`PATCH /orgs/{org}/nodes/{id}`, `null` turns the portal off). Every network the
+node belongs to then gets its own portal: `GET /control/v2/map` carries
+`vless: {port, uuids}` on the network entry, where the port is the reported one
+plus the network's position sorted by name and `uuids` are the active terminals
+assigned to that node in that network.
+
+The node's compiled config gains
+`vless_portal = "vless://0.0.0.0:<port>?uuid=<uuid>[,<uuid>...]"`. The core
+(`easytier-core`'s VLESS gateway adapter) listens there, authenticates the
+request's UUID, dials the requested TCP destination through the data plane and
+relays both directions. Portals follow the runtime gateway config, so the two
+backends and the core read the same field.
+
+A terminal asks for its links with `POST /control/v2/vless-config` (terminal
+token, empty body) and receives `{uuid, links}`. Each link is one network the
+serving node also carries:
+
+```json
+{
+  "uuid": "475ee381-dfe4-5669-aa6d-46d8e2c3f825",
+  "links": [{
+    "network_id": "net-1", "network": "Office", "node_id": "node-1",
+    "host": "203.0.113.5", "port": 12100,
+    "uri": "vless://475ee381-dfe4-5669-aa6d-46d8e2c3f825@203.0.113.5:12100?encryption=none&type=tcp#Office"
+  }]
+}
+```
+
+The UUID is a UUID v5 of `fasttier:vless:<terminal_id>` in the OID namespace, so
+it is stable across restarts and needs no column; both backends derive the same
+value and the conformance suite checks it against an independent implementation.
+`vless-config` answers 409 `no_node_available` while no online node with a
+portal can serve the terminal. The portal is TCP-only; the terminal's traffic
+reaches overlay destinations the serving node can route, so schedule or disable
+nodes accordingly.
+
 ## Device idempotency
 
 Device writes — `POST /control/v2/report`, `POST /control/v2/jobs/{id}` and a

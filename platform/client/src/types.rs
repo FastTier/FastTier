@@ -85,6 +85,13 @@ pub struct Peer {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct VlessPortal {
+    pub port: u16,
+    #[serde(default)]
+    pub uuids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct NetworkMap {
     pub id: String,
     #[serde(default)]
@@ -101,6 +108,10 @@ pub struct NetworkMap {
     pub peers: Vec<Peer>,
     #[serde(default)]
     pub forwards: Vec<Forward>,
+    /// The VLESS portal this network's instance should serve, when the node
+    /// reports a port. Terminals connect with the matching link.
+    #[serde(default)]
+    pub vless: Option<VlessPortal>,
     /// Applications published by this node's access gateway. The client does
     /// not interpret them; `fasttier-platform-gateway` does.
     #[serde(default)]

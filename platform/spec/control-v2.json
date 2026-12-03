@@ -147,6 +147,21 @@
           "409": { "$ref": "#/components/responses/Error", "description": "No node is online to serve the terminal." }
         }
       }
+    },
+    "/control/v2/vless-config": {
+      "post": {
+        "summary": "List the VLESS links a terminal can use",
+        "operationId": "vlessConfig",
+        "requestBody": { "required": false, "content": { "application/json": { "schema": { "type": "object" } } } },
+        "responses": {
+          "200": {
+            "description": "One link per network the serving node carries",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VlessConfig" } } }
+          },
+          "403": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error", "description": "No node is online to serve the terminal." }
+        }
+      }
     }
   },
   "components": {
@@ -248,7 +263,16 @@
           "plugins": { "type": "array", "items": { "type": "object" } },
           "jobs": { "type": "array", "items": { "type": "object" } },
           "apps": { "type": "array", "items": { "type": "object" } },
-          "terminals": { "type": "array", "items": { "type": "object" } }
+          "terminals": { "type": "array", "items": { "type": "object" } },
+          "vless": {
+            "type": "object",
+            "description": "Nodes only: the VLESS portal this network's instance serves, when the node reports one.",
+            "properties": {
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "uuids": { "type": "array", "items": { "type": "string", "format": "uuid" } }
+            },
+            "required": ["port", "uuids"]
+          }
         },
         "required": ["id", "name", "cidr"],
         "additionalProperties": true
@@ -274,10 +298,33 @@
           "lon": { "type": "number" },
           "public_key": { "type": "string" },
           "wg_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+          "vless_port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Nodes only: the first port of the VLESS portal; each joined network adds one." },
           "health": { "$ref": "#/components/schemas/Health" },
           "usage": { "$ref": "#/components/schemas/Usage" },
           "upgrade": { "$ref": "#/components/schemas/UpgradeReport" }
         }
+      },
+      "VlessConfig": {
+        "type": "object",
+        "properties": {
+          "uuid": { "type": "string", "format": "uuid", "description": "The terminal's stable VLESS credential." },
+          "links": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "network_id": { "type": "string" },
+                "network": { "type": "string" },
+                "node_id": { "type": "string" },
+                "host": { "type": "string" },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "uri": { "type": "string", "description": "A vless:// link for that network." }
+              },
+              "required": ["network_id", "network", "node_id", "host", "port", "uri"]
+            }
+          }
+        },
+        "required": ["uuid", "links"]
       },
       "Upgrade": {
         "type": ["object", "null"],

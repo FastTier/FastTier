@@ -34,6 +34,8 @@ struct Doc {
     peer: Vec<PeerUri>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     proxy_network: Vec<Proxy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vless_portal: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     port_forward: Vec<Forward>,
 }
@@ -179,6 +181,25 @@ pub fn compile(device_id: &str, net: &NetworkMap, listen_port: u16) -> Result<Co
         });
     }
 
+    let vless_portal = match &net.vless {
+        Some(portal) if !portal.uuids.is_empty() => {
+            if portal.port == 0 {
+                bail!("network {} carries a VLESS portal without a port", net.name);
+            }
+            let uuids = portal
+                .uuids
+                .iter()
+                .map(|uuid| {
+                    Uuid::parse_str(uuid)
+                        .map(|uuid| uuid.to_string())
+                        .with_context(|| format!("network {} carries a bad VLESS UUID {uuid:?}", net.name))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Some(format!("vless://0.0.0.0:{}?uuid={}", portal.port, uuids.join(",")))
+        }
+        _ => None,
+    };
+
     let doc = Doc {
         instance_name: net.name.clone(),
         instance_id: instance_id(device_id, &net.id).to_string(),
@@ -189,6 +210,7 @@ pub fn compile(device_id: &str, net: &NetworkMap, listen_port: u16) -> Result<Co
         flags: is_exit.then_some(Flags { enable_exit_node: true }),
         peer,
         proxy_network,
+        vless_portal,
         port_forward,
     };
     Ok(Compiled {
@@ -217,6 +239,7 @@ mod tests {
             network_secret: "s3cret".into(),
             peers: vec![Peer { id: "p1".into(), name: "hq".into(), ip: "10.126.0.2".into(), endpoints: vec!["tcp://1.2.3.4:11010#net=net-1".into(), "tcp://1.2.3.4:11011#net=other".into(), "5.6.7.8:11010".into(), "garbage".into()] }],
             forwards: vec![],
+            vless: None,
             apps: vec![],
             plugins: vec![],
             jobs: vec![],
@@ -290,6 +313,27 @@ mod tests {
         n.forwards[0].proto = "tcp".into();
         n.forwards[0].target_ip = "nope".into();
         assert!(compile("dev", &n, 11020).is_err());
+    }
+
+    #[test]
+    fn a_vless_portal_becomes_a_listener_uri() {
+        let mut n = net();
+        n.vless = Some(crate::types::VlessPortal {
+            port: 12080,
+            uuids: vec!["0f8fad5b-d9cb-469f-a165-70867728950e".into(), "0f8fad5b-d9cb-469f-a165-70867728950f".into()],
+        });
+        let t = parsed(&compile("dev", &n, 11020).unwrap());
+        assert_eq!(
+            t["vless_portal"].as_str(),
+            Some("vless://0.0.0.0:12080?uuid=0f8fad5b-d9cb-469f-a165-70867728950e,0f8fad5b-d9cb-469f-a165-70867728950f")
+        );
+
+        n.vless.as_mut().unwrap().uuids = vec!["not-a-uuid".into()];
+        assert!(compile("dev", &n, 11020).is_err(), "a bad UUID must not reach the core config");
+
+        n.vless = Some(crate::types::VlessPortal { port: 12080, uuids: vec![] });
+        let t = parsed(&compile("dev", &n, 11020).unwrap());
+        assert!(t.get("vless_portal").is_none(), "no terminals means no listener");
     }
 
     #[test]

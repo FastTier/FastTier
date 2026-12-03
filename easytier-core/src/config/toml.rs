@@ -124,6 +124,11 @@ pub trait ConfigLoader: Send + Sync {
     fn get_socks5_portal(&self) -> Option<url::Url>;
     fn set_socks5_portal(&self, addr: Option<url::Url>);
 
+    /// A `vless://0.0.0.0:port?uuid=<uuid>[,<uuid>...]` portal that accepts
+    /// VLESS terminals and dials their destinations through the data plane.
+    fn get_vless_portal(&self) -> Option<url::Url>;
+    fn set_vless_portal(&self, addr: Option<url::Url>);
+
     fn get_port_forwards(&self) -> Vec<PortForwardConfig>;
     fn set_port_forwards(&self, forwards: Vec<PortForwardConfig>);
 
@@ -438,6 +443,8 @@ struct Config {
     routes: Option<Vec<cidr::Ipv4Cidr>>,
 
     socks5_proxy: Option<url::Url>,
+
+    vless_portal: Option<url::Url>,
 
     port_forward: Option<Vec<PortForwardConfig>>,
 
@@ -965,6 +972,14 @@ impl ConfigLoader for TomlConfig {
 
     fn set_socks5_portal(&self, addr: Option<url::Url>) {
         self.config.lock().unwrap().socks5_proxy = addr;
+    }
+
+    fn get_vless_portal(&self) -> Option<url::Url> {
+        self.config.lock().unwrap().vless_portal.clone()
+    }
+
+    fn set_vless_portal(&self, addr: Option<url::Url>) {
+        self.config.lock().unwrap().vless_portal = addr;
     }
 
     fn get_port_forwards(&self) -> Vec<PortForwardConfig> {

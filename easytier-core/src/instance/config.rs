@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use crate::{
     config::{
         EncryptionAlgorithm, IpPrefix, NodeConfig, ProxyNetworkConfig, RouteConfig,
-        gateway::{GatewayRuntimeConfig, ProxyRuntimeConfig},
+        gateway::{GatewayRuntimeConfig, ProxyRuntimeConfig, VlessPortalConfig},
         peers::{AclRuleConfig, HostRoutingPolicy, PublicIpv6ProviderConfig},
         runtime::CoreRuntimeConfig,
         toml::{ConfigLoader as _, Flags, TomlConfig},
@@ -316,6 +316,27 @@ impl CoreInstanceConfig {
                     .map_err(|error| anyhow::anyhow!("invalid SOCKS5 portal address: {error}"))
             })
             .transpose()?;
+        let vless = if host.ignore_unsupported_config && !host.gateway_enabled {
+            None
+        } else {
+            config
+                .get_vless_portal()
+                .map(|url| -> anyhow::Result<VlessPortalConfig> {
+                    let listen_host = url
+                        .host_str()
+                        .ok_or_else(|| anyhow::anyhow!("VLESS portal host is missing"))?;
+                    let port = url
+                        .port()
+                        .ok_or_else(|| anyhow::anyhow!("VLESS portal port is missing"))?;
+                    let bind_addr = format!("{listen_host}:{port}")
+                        .parse()
+                        .map_err(|error| anyhow::anyhow!("invalid VLESS portal address: {error}"))?;
+                    let uuids = crate::tunnel::vless::listener_uuids(&url)
+                        .map_err(|error| anyhow::anyhow!("invalid VLESS portal: {error}"))?;
+                    Ok(VlessPortalConfig { bind_addr, uuids })
+                })
+                .transpose()?
+        };
         let runtime = CoreRuntimeConfig {
             acl: AclRuleConfig {
                 acl,
@@ -329,6 +350,7 @@ impl CoreInstanceConfig {
             dhcp_ipv6_cidr: config.get_dhcpv6_config().cidr(),
             gateway: GatewayRuntimeConfig {
                 socks5_bind,
+                vless,
                 port_forwards: if host.ignore_unsupported_config && !host.gateway_enabled {
                     Vec::new()
                 } else {
@@ -485,6 +507,27 @@ mod tests {
                 assert_eq!(config.get_ipv6().unwrap(), "fd12::7/64".parse().unwrap());
             }
         }
+    }
+
+    #[test]
+    fn vless_portal_url_becomes_a_runtime_listener() {
+        let config = TomlConfig::new_from_str(
+            "vless_portal = 'vless://0.0.0.0:12080?uuid=0f8fad5b-d9cb-469f-a165-70867728950e,0f8fad5b-d9cb-469f-a165-70867728950f'",
+        )
+        .unwrap();
+        let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
+        let portal = normalized.connectivity.runtime.gateway.vless.unwrap();
+        assert_eq!(portal.bind_addr, "0.0.0.0:12080".parse().unwrap());
+        assert_eq!(portal.uuids.len(), 2);
+
+        let missing_uuids = TomlConfig::new_from_str("vless_portal = 'vless://0.0.0.0:12080'").unwrap();
+        assert!(CoreInstanceConfig::from_toml(&missing_uuids).is_err());
+
+        let missing_port = TomlConfig::new_from_str(
+            "vless_portal = 'vless://127.0.0.1?uuid=0f8fad5b-d9cb-469f-a165-70867728950e'",
+        )
+        .unwrap();
+        assert!(CoreInstanceConfig::from_toml(&missing_port).is_err());
     }
 
     #[test]

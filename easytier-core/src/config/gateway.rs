@@ -1,14 +1,23 @@
 use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use easytier_proto::common::{PortForwardConfigPb, SocketType};
 
-/// Runtime configuration for the core-owned SOCKS and port-forward gateway.
+/// Runtime configuration for the core-owned SOCKS, VLESS and port-forward gateway.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayRuntimeConfig {
     pub socks5_bind: Option<SocketAddr>,
+    pub vless: Option<VlessPortalConfig>,
     pub port_forwards: Vec<PortForwardConfig>,
+}
+
+/// A VLESS portal: one TCP listener plus the UUIDs allowed to use it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VlessPortalConfig {
+    pub bind_addr: SocketAddr,
+    pub uuids: Vec<Uuid>,
 }
 
 /// One TCP or UDP port-forward rule.

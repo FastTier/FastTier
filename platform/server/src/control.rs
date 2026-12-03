@@ -261,6 +261,40 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
     created(issued)
 }
 
+/// Stable VLESS credential for a terminal: the same id always yields the same
+/// UUID, so neither the terminal nor the node needs it stored.
+fn vless_uuid(terminal_id: &str) -> String {
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_OID,
+        format!("fasttier:vless:{terminal_id}").as_bytes(),
+    )
+    .to_string()
+}
+
+/// The host part of a reported public address (`tcp://203.0.113.5:11010`).
+fn host_of_public_addr(addr: &str) -> Option<String> {
+    let rest = addr.split_once("://").map_or(addr, |(_, rest)| rest);
+    let rest = rest.split('/').next()?;
+    let host = match rest.strip_prefix('[') {
+        Some(v6) => v6.split(']').next()?,
+        None => rest.rsplit_once(':').map_or(rest, |(host, _)| host),
+    };
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// Escape a VLESS link fragment the way both backends do, so links match.
+fn uri_fragment(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// A WireGuard client config for a terminal, or `None` while no suitable node can serve it.
 async fn render_wg_config(app: &App, terminal: &Value, private_key: &str) -> Res<Option<String>> {
     let Some(node_id) = schedule_terminal(app, terminal).await? else { return Ok(None) };
@@ -316,6 +350,63 @@ pub async fn wg_config(State(app): State<App>, headers: HeaderMap, bytes: Bytes)
         Some(config) => ok(json!({ "config": config })),
         None => Err(conflict("no_node_available")),
     }
+}
+
+/// VLESS links for a terminal: one per network the serving node also carries.
+/// The node orders its own networks by name, and the platform hands out the
+/// same order, so both sides agree on which port serves which network.
+pub async fn vless_config(State(app): State<App>, headers: HeaderMap) -> Out {
+    let device = device_auth(&app, &headers).await?;
+    if device.kind != "terminal" {
+        return Err(forbidden("terminals_only"));
+    }
+    if s(&device.row, "status") != "active" {
+        return Err(forbidden("device_not_active"));
+    }
+    let Some(node_id) = schedule_terminal(&app, &device.row).await? else {
+        return Err(conflict("no_node_available"));
+    };
+    let Some(node) = first(&app.pool, "SELECT id, name, public_addrs, vless_port FROM nodes WHERE id = ?", p![&node_id]).await? else {
+        return Err(conflict("no_node_available"));
+    };
+    let Some(base) = node["vless_port"].as_i64() else {
+        return Err(conflict("no_node_available"));
+    };
+    let Some(host) = string_list(&json_col(&node, "public_addrs")).iter().find_map(|addr| host_of_public_addr(addr)) else {
+        return Err(conflict("no_node_available"));
+    };
+    let serving = all(
+        &app.pool,
+        "SELECT n.id, n.name FROM node_networks x JOIN networks n ON n.id = x.network_id WHERE x.node_id = ? ORDER BY n.name",
+        p![&node_id],
+    )
+    .await?;
+    let joined = all(
+        &app.pool,
+        "SELECT n.id, n.name FROM terminal_networks x JOIN networks n ON n.id = x.network_id WHERE x.terminal_id = ? ORDER BY n.name",
+        p![s(&device.row, "id")],
+    )
+    .await?;
+    let uuid = vless_uuid(s(&device.row, "id"));
+    let mut links = vec![];
+    for network in &joined {
+        let Some(index) = serving.iter().position(|n| s(n, "id") == s(network, "id")) else {
+            continue;
+        };
+        let port = base + index as i64;
+        if !(1..=65535).contains(&port) {
+            continue;
+        }
+        links.push(json!({
+            "network_id": network["id"], "network": network["name"], "node_id": node["id"],
+            "host": host, "port": port,
+            "uri": format!("vless://{uuid}@{host}:{port}?encryption=none&type=tcp#{}", uri_fragment(s(network, "name"))),
+        }));
+    }
+    if links.is_empty() {
+        return Err(conflict("no_node_available"));
+    }
+    ok(json!({ "uuid": uuid, "links": links }))
 }
 
 /// A node adds itself to a network of its own organisation, for
@@ -466,7 +557,11 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
         "SELECT n.*, x.ip FROM terminal_networks x JOIN networks n ON n.id = x.network_id WHERE x.terminal_id = ? ORDER BY n.name"
     };
     let mut networks = vec![];
-    for network in all(&app.pool, joined_sql, p![s(d, "id")]).await? {
+    for (vless_index, network) in all(&app.pool, joined_sql, p![s(d, "id")])
+        .await?
+        .into_iter()
+        .enumerate()
+    {
         let nid = s(&network, "id").to_string();
         let acl = first(&app.pool, "SELECT * FROM acl_policies WHERE network_id = ?", p![&nid]).await?.unwrap();
         let routes = all(&app.pool, "SELECT cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1", p![&nid]).await?;
@@ -486,14 +581,24 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
             )
             .await?;
             entry["peers"] = json!(peers.iter().map(|p| json!({ "id": p["id"], "name": p["name"], "ip": p["ip"], "endpoints": json_col(p, "public_addrs") })).collect::<Vec<_>>());
-            entry["terminals"] = json!(
-                all(
-                    &app.pool,
-                    "SELECT t.id, t.name, t.public_key, x.ip FROM terminal_networks x JOIN terminals t ON t.id = x.terminal_id WHERE x.network_id = ? AND t.node_id = ? AND t.status = 'active' AND (t.expires_at IS NULL OR t.expires_at > ?)",
-                    p![&nid, s(d, "id"), now()],
-                )
-                .await?
-            );
+            let terminals = all(
+                &app.pool,
+                "SELECT t.id, t.name, t.public_key, x.ip FROM terminal_networks x JOIN terminals t ON t.id = x.terminal_id WHERE x.network_id = ? AND t.node_id = ? AND t.status = 'active' AND (t.expires_at IS NULL OR t.expires_at > ?)",
+                p![&nid, s(d, "id"), now()],
+            )
+            .await?;
+            entry["terminals"] = json!(terminals);
+            // One portal per joined network, so each instance binds its own port:
+            // the node's reported port plus the network's position by name.
+            if let Some(base) = d["vless_port"].as_i64() {
+                let port = base + vless_index as i64;
+                if (1..=65535).contains(&port) {
+                    entry["vless"] = json!({
+                        "port": port,
+                        "uuids": terminals.iter().map(|t| vless_uuid(s(t, "id"))).collect::<Vec<_>>(),
+                    });
+                }
+            }
             entry["forwards"] = json!(
                 all(
                     &app.pool,
@@ -619,6 +724,12 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
                 values.push(port.into());
                 wg_changed = true;
             }
+            let mut vless_changed = false;
+            if let Some(port) = b["vless_port"].as_i64().filter(|p| (1..=65535).contains(p) && d["vless_port"].as_i64() != Some(*p)) {
+                sets.push("vless_port = ?");
+                values.push(port.into());
+                vless_changed = true;
+            }
             if let Some(snapshot) = &health {
                 sets.push("health = ?");
                 sets.push("health_at = ?");
@@ -643,7 +754,7 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
             }
             values.push(s(d, "id").into());
             run(&app.pool, &format!("UPDATE nodes SET {} WHERE id = ?", sets.join(", ")), values).await?;
-            if addrs_changed || wg_changed || upgrade_changed {
+            if addrs_changed || wg_changed || vless_changed || upgrade_changed {
                 bump(&app, s(d, "org_id")).await?;
             }
         } else {
@@ -698,6 +809,21 @@ fn health_of(b: &Value) -> Res<Option<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vless_credentials_links_and_hosts_are_stable() {
+        assert_eq!(vless_uuid("t-1"), "475ee381-dfe4-5669-aa6d-46d8e2c3f825");
+        assert_eq!(vless_uuid("t-1"), vless_uuid("t-1"));
+        assert_ne!(vless_uuid("t-1"), vless_uuid("t-2"));
+
+        assert_eq!(host_of_public_addr("udp://203.0.113.5:11010").as_deref(), Some("203.0.113.5"));
+        assert_eq!(host_of_public_addr("edge.example.com:11010").as_deref(), Some("edge.example.com"));
+        assert_eq!(host_of_public_addr("tcp://[2001:db8::1]:11010").as_deref(), Some("2001:db8::1"));
+        assert_eq!(host_of_public_addr("tcp://"), None);
+
+        assert_eq!(uri_fragment("lab"), "lab");
+        assert_eq!(uri_fragment("R&D lab"), "R%26D%20lab");
+    }
 
     #[test]
     fn health_snapshots_keep_known_fields_and_drop_the_rest() {

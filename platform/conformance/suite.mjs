@@ -972,6 +972,67 @@ describe("wireguard terminals", () => {
   });
 });
 
+describe("vless terminals", () => {
+  // Independent reference implementation of the UUID v5 both backends must produce.
+  const uuidV5 = (name) => {
+    const namespace = Buffer.from("6ba7b8129dad11d180b400c04fd430c8", "hex");
+    const digest = createHash("sha1").update(Buffer.concat([namespace, Buffer.from(name)])).digest();
+    const bytes = Buffer.from(digest.subarray(0, 16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = bytes.toString("hex");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  };
+  const credential = () => uuidV5(`fasttier:vless:${state.wg.device_id}`);
+
+  it("publishes the portal and its credentials to the serving node", async () => {
+    await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: { vless_port: 12100 } });
+    const nodes = await ok("GET", `/orgs/${state.org}/nodes`, { token: state.bob });
+    assert.equal(nodes.nodes.find((n) => n.id === state.nodeA.device_id).vless_port, 12100);
+    const map = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    const office = map.networks.find((n) => n.name === "office");
+    assert.equal(office.vless.port, 12100);
+    assert.ok(office.vless.uuids.includes(credential()), "the node is told which terminals may use the portal");
+    assert.equal(new Set(office.vless.uuids).size, office.vless.uuids.length, "each terminal appears once");
+  });
+
+  it("hands the terminal a link matching the node's portal", async () => {
+    const config = await ok("POST", "/control/v2/vless-config", { token: state.wg.device_token });
+    assert.equal(config.uuid, credential());
+    const office = config.links.find((entry) => entry.network === "office");
+    assert.deepEqual([office.host, office.port], ["203.0.113.5", 12100]);
+    assert.equal(office.uri, `vless://${credential()}@203.0.113.5:12100?encryption=none&type=tcp#office`);
+    await fails("POST", "/control/v2/vless-config", { token: state.nodeA.device_token }, 403, "terminals_only");
+    await fails("POST", "/control/v2/vless-config", {}, 401);
+  });
+
+  it("orders portal ports by network name", async () => {
+    const extra = await ok("POST", `/orgs/${state.org}/networks`, { token: state.bob, body: { name: "zulu", cidr: "10.144.9.0/24" } }, 201);
+    try {
+      await ok("POST", `/control/v2/networks/${extra.id}/join`, { token: state.nodeA.device_token, body: {} }, 201);
+      const map = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+      const ports = Object.fromEntries(map.networks.map((n) => [n.name, n.vless?.port]));
+      assert.equal(ports.office, 12100);
+      assert.equal(ports.zulu, 12101);
+    } finally {
+      await ok("DELETE", `/control/v2/networks/${extra.id}/leave`, { token: state.nodeA.device_token });
+      await ok("DELETE", `/orgs/${state.org}/networks/${extra.id}`, { token: state.bob });
+    }
+  });
+
+  it("follows an administrator's port and shuts the portal down when cleared", async () => {
+    await fails("PATCH", `/orgs/${state.org}/nodes/${state.nodeA.device_id}`, { token: state.admin, body: { vless_port: 0 } }, 400);
+    await fails("PATCH", `/orgs/${state.org}/nodes/${state.nodeA.device_id}`, { token: state.admin, body: { vless_port: 70000 } }, 400);
+    const node = await ok("PATCH", `/orgs/${state.org}/nodes/${state.nodeA.device_id}`, { token: state.admin, body: { vless_port: 12200 } });
+    assert.equal(node.vless_port, 12200);
+    const moved = await ok("POST", "/control/v2/vless-config", { token: state.wg.device_token });
+    assert.equal(moved.links.find((entry) => entry.network === "office").port, 12200);
+    const cleared = await ok("PATCH", `/orgs/${state.org}/nodes/${state.nodeA.device_id}`, { token: state.admin, body: { vless_port: null } });
+    assert.equal(cleared.vless_port, null);
+    await fails("POST", "/control/v2/vless-config", { token: state.wg.device_token }, 409, "no_node_available");
+  });
+});
+
 describe("remote upgrade", () => {
   const base = () => `/orgs/${state.org}/nodes/${state.nodeA.device_id}/upgrade`;
   const binary = { version: "3.1.0", url: "https://downloads.example.com/easytier-3.1.0.exe", sha256: "a".repeat(64) };
@@ -1312,7 +1373,7 @@ describe("api specification", () => {
     assert.equal(spec.components.securitySchemes.deviceToken.scheme, "bearer");
     for (const path of [
       "/control/v2/enroll", "/control/v2/map", "/control/v2/events", "/control/v2/report",
-      "/control/v2/jobs/{id}", "/control/v2/networks/{id}/join", "/control/v2/networks/{id}/leave", "/control/v2/wg-config",
+      "/control/v2/jobs/{id}", "/control/v2/networks/{id}/join", "/control/v2/networks/{id}/leave", "/control/v2/wg-config", "/control/v2/vless-config",
     ]) {
       assert.ok(spec.paths[path], `the spec documents ${path}`);
     }

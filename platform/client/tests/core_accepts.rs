@@ -18,6 +18,7 @@ fn map(device: &str, routes: Vec<Route>) -> NetworkMap {
         network_secret: "s3cret \"quoted\"".into(),
         peers: vec![Peer { id: "exit-1".into(), name: "hq".into(), ip: "10.126.0.2".into(), endpoints: vec!["tcp://1.2.3.4:11010#net=net-1".into(), "udp://5.6.7.8:11010".into()] }],
         forwards: vec![],
+        vless: None,
         apps: vec![],
         plugins: vec![],
         jobs: vec![],
@@ -78,6 +79,21 @@ fn core_loads_a_mapped_subnet_proxy() {
     assert_eq!(proxies[0].cidr.to_string(), "192.168.50.0/24");
     let translated = proxies[0].mapped_cidr.as_ref().expect("the mapped range survived compilation");
     assert_eq!(translated.to_string(), "10.200.50.0/24");
+}
+
+#[test]
+fn core_loads_a_vless_portal_for_terminals() {
+    let mut m = map("dev-1", vec![]);
+    m.vless = Some(fasttier_platform_client::types::VlessPortal {
+        port: 12080,
+        uuids: vec!["0f8fad5b-d9cb-469f-a165-70867728950e".into(), "0f8fad5b-d9cb-469f-a165-70867728950f".into()],
+    });
+    let compiled = compile("dev-1", &m, 11020).unwrap();
+    let cfg = TomlConfigLoader::new_from_str(&compiled.toml).unwrap_or_else(|e| panic!("{e:#}\n{}", compiled.toml));
+    let portal = cfg.get_vless_portal().expect("the core reads the portal URL");
+    assert_eq!(portal.host_str(), Some("0.0.0.0"));
+    assert_eq!(portal.port(), Some(12080));
+    assert_eq!(easytier_core::tunnel::vless::listener_uuids(&portal).unwrap().len(), 2);
 }
 
 #[test]

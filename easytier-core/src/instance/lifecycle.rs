@@ -165,6 +165,7 @@ where
         #[cfg(feature = "proxy-smoltcp-stack")]
         if self.startup_plan.gateway {
             self.socks5_adapter.start().await?;
+            self.vless_adapter.start().await?;
             self.port_forward_adapter.start().await?;
         }
         Ok(())
@@ -194,6 +195,8 @@ where
         }
         #[cfg(feature = "proxy-smoltcp-stack")]
         self.port_forward_adapter.stop().await;
+        #[cfg(feature = "proxy-smoltcp-stack")]
+        self.vless_adapter.stop().await;
         #[cfg(feature = "proxy-smoltcp-stack")]
         self.socks5_adapter.stop().await;
         #[cfg(feature = "proxy-smoltcp-stack")]

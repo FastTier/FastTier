@@ -41,6 +41,7 @@ pub(crate) fn encode_tcp_connect_options(options: &TcpConnectOptions) -> io::Res
         TcpSocketPurpose::ProxyNat => 4,
         TcpSocketPurpose::StunProbe => 5,
         TcpSocketPurpose::Socks5 => 6,
+        TcpSocketPurpose::Vless => 9,
         TcpSocketPurpose::PortForward => 7,
         TcpSocketPurpose::DataPlane => 8,
     });
@@ -96,6 +97,7 @@ pub(crate) fn encode_tcp_listen_options(options: &TcpListenOptions) -> io::Resul
         TcpListenPurpose::ManualConnect => 2,
         TcpListenPurpose::ProxyNat => 3,
         TcpListenPurpose::Socks5 => 4,
+        TcpListenPurpose::Vless => 7,
         TcpListenPurpose::PortForward => 5,
         TcpListenPurpose::PortLease => 6,
     });

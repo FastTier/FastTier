@@ -32,7 +32,9 @@ fn validate_snapshot(
     require(DHCP_IPV6_AVAILABLE, runtime.dhcp_ipv6, "DHCP IPv6")?;
     require(
         SMOLTCP_GATEWAY_AVAILABLE,
-        runtime.gateway.socks5_bind.is_some() || !runtime.gateway.port_forwards.is_empty(),
+        runtime.gateway.socks5_bind.is_some()
+            || runtime.gateway.vless.is_some()
+            || !runtime.gateway.port_forwards.is_empty(),
         "the smoltcp gateway",
     )?;
     require(

@@ -126,7 +126,7 @@ pub fn node_view(n: &Value) -> Value {
         "alerted": !n["alert_at"].is_null(),
         "public_addrs": json_col(n, "public_addrs"), "tags": json_col(n, "tags"),
         "allow_relay": i(n, "allow_relay") != 0, "allow_terminal": i(n, "allow_terminal") != 0,
-        "max_terminals": n["max_terminals"], "load": n["load"], "wg_port": n["wg_port"],
+        "max_terminals": n["max_terminals"], "load": n["load"], "wg_port": n["wg_port"], "vless_port": n["vless_port"],
         "key_expires_at": n["key_expires_at"], "expires_at": n["expires_at"],
         "health": health, "health_at": n["health_at"], "warnings": health_warnings(&health),
         "upgrade": upgrade_view(n),
@@ -216,6 +216,15 @@ pub async fn patch_node(State(app): State<App>, headers: HeaderMap, Path((org, i
         let port = b["wg_port"].as_i64().filter(|n| (1..=65535).contains(n)).ok_or_else(|| bad("invalid_request").msg("wg_port"))?;
         sets.push("wg_port = ?");
         values.push(P::I(port));
+    }
+    if let Some(value) = b.get("vless_port") {
+        // null turns the VLESS portal off for this node.
+        let port = match value {
+            Value::Null => P::N,
+            v => P::I(v.as_i64().filter(|n| (1..=65535).contains(n)).ok_or_else(|| bad("invalid_request").msg("vless_port"))?),
+        };
+        sets.push("vless_port = ?");
+        values.push(port);
     }
     if let Some(tags) = b["tags"].as_array() {
         let tags: Vec<String> = tags.iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).collect();

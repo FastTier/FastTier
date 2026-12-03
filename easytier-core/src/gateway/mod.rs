@@ -13,6 +13,8 @@ pub mod proxy;
 mod smoltcp;
 #[cfg(feature = "proxy-smoltcp-stack")]
 mod socks5;
+#[cfg(feature = "proxy-smoltcp-stack")]
+mod vless;
 #[cfg(feature = "proxy-packet")]
 pub mod udp_broadcast;
 pub mod vpn_portal;
@@ -30,3 +32,5 @@ pub use dataplane::{
 pub(crate) use port_forward::{PortForwardAdapter, PreparedPortForwards};
 #[cfg(feature = "proxy-smoltcp-stack")]
 pub(crate) use socks5::Socks5GatewayAdapter;
+#[cfg(feature = "proxy-smoltcp-stack")]
+pub(crate) use vless::VlessGatewayAdapter;

@@ -109,6 +109,7 @@ use crate::gateway::vpn_portal::PortalModule;
 #[cfg(feature = "proxy-smoltcp-stack")]
 use crate::gateway::{
     DataPlaneRuntime, DataPlaneSession, PortForwardAdapter, Socks5GatewayAdapter,
+    VlessGatewayAdapter,
 };
 #[cfg(feature = "public-ipv6-provider")]
 use crate::peers::public_ipv6::provider::PublicIpv6ProviderRuntime;
@@ -428,6 +429,8 @@ where
     data_plane_session: Arc<DataPlaneSession<H>>,
     #[cfg(feature = "proxy-smoltcp-stack")]
     socks5_adapter: Arc<Socks5GatewayAdapter<H>>,
+    #[cfg(feature = "proxy-smoltcp-stack")]
+    vless_adapter: Arc<VlessGatewayAdapter<H>>,
     #[cfg(feature = "proxy-smoltcp-stack")]
     port_forward_adapter: Arc<PortForwardAdapter<H>>,
     proxy_cidr_table: Arc<ProxyCidrTable>,
@@ -782,6 +785,14 @@ where
             direct_options.tcp_bind.context.clone(),
         );
         #[cfg(feature = "proxy-smoltcp-stack")]
+        let vless_adapter = VlessGatewayAdapter::new(
+            runtime_config.clone(),
+            data_plane_runtime.clone(),
+            host.clone(),
+            dns.clone(),
+            direct_options.tcp_bind.context.clone(),
+        );
+        #[cfg(feature = "proxy-smoltcp-stack")]
         let port_forward_adapter = PortForwardAdapter::new(
             runtime_config.clone(),
             data_plane_runtime.clone(),
@@ -876,6 +887,8 @@ where
             data_plane_session,
             #[cfg(feature = "proxy-smoltcp-stack")]
             socks5_adapter,
+            #[cfg(feature = "proxy-smoltcp-stack")]
+            vless_adapter,
             #[cfg(feature = "proxy-smoltcp-stack")]
             port_forward_adapter,
             proxy_cidr_table,

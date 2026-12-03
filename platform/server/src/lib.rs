@@ -73,6 +73,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0026_temporary_devices.sql", include_str!("../../migrations/0026_temporary_devices.sql")),
     ("0027_webhook_payload.sql", include_str!("../../migrations/0027_webhook_payload.sql")),
     ("0028_node_upgrade.sql", include_str!("../../migrations/0028_node_upgrade.sql")),
+    ("0029_vless_portal.sql", include_str!("../../migrations/0029_vless_portal.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -238,6 +239,7 @@ pub fn router(app: App) -> Router {
         .route("/control/v2/networks/{id}/join", post(c::self_join))
         .route("/control/v2/networks/{id}/leave", delete(c::self_leave))
         .route("/control/v2/wg-config", post(c::wg_config))
+        .route("/control/v2/vless-config", post(c::vless_config))
         .route("/control/v2/report", post(c::report))
         .route("/legacy/validate-token", post(lg::validate))
         .route("/legacy/webhook/node-connected", post(lg::node_connected))

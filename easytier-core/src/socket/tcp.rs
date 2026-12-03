@@ -47,6 +47,7 @@ pub enum TcpSocketPurpose {
     ProxyNat,
     StunProbe,
     Socks5,
+    Vless,
     PortForward,
     DataPlane,
 }
@@ -191,6 +192,10 @@ impl TcpConnectOptions {
         Self::direct_connect(remote_addr).with_purpose(TcpSocketPurpose::Socks5)
     }
 
+    pub fn vless(remote_addr: SocketAddr) -> Self {
+        Self::direct_connect(remote_addr).with_purpose(TcpSocketPurpose::Vless)
+    }
+
     pub fn port_forward(remote_addr: SocketAddr) -> Self {
         Self::direct_connect(remote_addr).with_purpose(TcpSocketPurpose::PortForward)
     }
@@ -228,6 +233,7 @@ pub enum TcpListenPurpose {
     ManualConnect,
     ProxyNat,
     Socks5,
+    Vless,
     PortForward,
     PortLease,
 }
@@ -275,6 +281,15 @@ impl TcpListenOptions {
                 .with_need_protect(false)
                 .with_local_addr(Some(local_addr)),
             purpose: TcpListenPurpose::Socks5,
+        }
+    }
+
+    pub fn vless(local_addr: SocketAddr) -> Self {
+        Self {
+            bind: TcpBindOptions::default()
+                .with_need_protect(false)
+                .with_local_addr(Some(local_addr)),
+            purpose: TcpListenPurpose::Vless,
         }
     }
 
@@ -581,6 +596,10 @@ mod tests {
             TcpSocketPurpose::Socks5
         );
         assert_eq!(
+            TcpConnectOptions::vless(remote_addr).purpose,
+            TcpSocketPurpose::Vless
+        );
+        assert_eq!(
             TcpConnectOptions::port_forward(remote_addr).purpose,
             TcpSocketPurpose::PortForward
         );
@@ -597,6 +616,10 @@ mod tests {
         assert_eq!(
             TcpListenOptions::socks5(local_addr).purpose,
             TcpListenPurpose::Socks5
+        );
+        assert_eq!(
+            TcpListenOptions::vless(local_addr).purpose,
+            TcpListenPurpose::Vless
         );
         assert_eq!(
             TcpListenOptions::port_forward(local_addr).purpose,

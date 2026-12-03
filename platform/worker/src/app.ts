@@ -1981,6 +1981,7 @@ export function createApp(deps: Deps) {
     allow_terminal: !!n.allow_terminal,
     max_terminals: n.max_terminals,
     wg_port: n.wg_port,
+    vless_port: n.vless_port,
     load: n.load,
     key_expires_at: n.key_expires_at,
     expires_at: n.expires_at,
@@ -2030,6 +2031,12 @@ export function createApp(deps: Deps) {
       if (!Number.isInteger(body.wg_port) || body.wg_port < 1 || body.wg_port > 65535) throw bad("invalid_request", "wg_port");
       sets.push("wg_port = ?");
       values.push(body.wg_port);
+    }
+    if (body.vless_port !== undefined) {
+      // null turns the VLESS portal off for this node.
+      if (body.vless_port !== null && (!Number.isInteger(body.vless_port) || body.vless_port < 1 || body.vless_port > 65535)) throw bad("invalid_request", "vless_port");
+      sets.push("vless_port = ?");
+      values.push(body.vless_port);
     }
     if (Array.isArray(body.tags)) (sets.push("tags = ?"), values.push(JSON.stringify(body.tags.map(String))));
     if (body.expires_in !== undefined) {
@@ -3843,6 +3850,75 @@ export function createApp(deps: Deps) {
     });
   });
 
+  /** Stable VLESS credential for a terminal; matches the Rust server's UUID v5. */
+  async function vlessUuid(terminalId: string): Promise<string> {
+    // Uuid::NAMESPACE_OID as 16 bytes.
+    const namespace = "6ba7b8129dad11d180b400c04fd430c8";
+    const name = new TextEncoder().encode(`fasttier:vless:${terminalId}`);
+    const input = new Uint8Array(16 + name.length);
+    for (let i = 0; i < 16; i++) input[i] = parseInt(namespace.slice(i * 2, i * 2 + 2), 16);
+    input.set(name, 16);
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-1", input)).slice(0, 16);
+    digest[6] = (digest[6] & 0x0f) | 0x50;
+    digest[8] = (digest[8] & 0x3f) | 0x80;
+    const hex = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+
+  /** The host part of a reported public address (`tcp://203.0.113.5:11010`). */
+  function hostOfPublicAddr(addr: string): string | null {
+    const rest = addr.includes("://") ? addr.slice(addr.indexOf("://") + 3) : addr;
+    const authority = rest.split("/")[0];
+    if (authority.startsWith("[")) {
+      const end = authority.indexOf("]");
+      return end > 1 ? authority.slice(1, end) : null;
+    }
+    const host = authority.includes(":") ? authority.slice(0, authority.lastIndexOf(":")) : authority;
+    return host || null;
+  }
+
+  /** Escape a VLESS link fragment the way both backends do, so links match. */
+  function uriFragment(text: string): string {
+    let out = "";
+    for (const byte of new TextEncoder().encode(text)) {
+      const char = String.fromCharCode(byte);
+      out += /[A-Za-z0-9\-_.~]/.test(char) ? char : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+    }
+    return out;
+  }
+
+  api.post("/control/v2/vless-config", async (c) => {
+    const { kind, device } = await deviceAuth(c);
+    if (kind !== "terminal") throw forbidden("terminals_only");
+    if (device.status !== "active") throw forbidden("device_not_active");
+    const nodeId = await scheduleTerminal(device);
+    if (!nodeId) throw new HttpError(409, "no_node_available");
+    const node = await one<any>(db, "SELECT id, name, public_addrs, vless_port FROM nodes WHERE id = ?", nodeId);
+    if (!node || !Number.isInteger(node.vless_port)) throw new HttpError(409, "no_node_available");
+    const host = (json(node.public_addrs, []) as string[]).map(String).map(hostOfPublicAddr).find((value): value is string => !!value);
+    if (!host) throw new HttpError(409, "no_node_available");
+    const serving = await many<any>(db, "SELECT n.id, n.name FROM node_networks x JOIN networks n ON n.id = x.network_id WHERE x.node_id = ? ORDER BY n.name", nodeId);
+    const joined = await many<any>(db, "SELECT n.id, n.name FROM terminal_networks x JOIN networks n ON n.id = x.network_id WHERE x.terminal_id = ? ORDER BY n.name", device.id);
+    const uuid = await vlessUuid(device.id);
+    const links: any[] = [];
+    for (const network of joined) {
+      const index = serving.findIndex((candidate) => candidate.id === network.id);
+      if (index < 0) continue;
+      const port = node.vless_port + index;
+      if (port < 1 || port > 65535) continue;
+      links.push({
+        network_id: network.id,
+        network: network.name,
+        node_id: node.id,
+        host,
+        port,
+        uri: `vless://${uuid}@${host}:${port}?encryption=none&type=tcp#${uriFragment(network.name)}`,
+      });
+    }
+    if (!links.length) throw new HttpError(409, "no_node_available");
+    return c.json({ uuid, links });
+  });
+
   /** A WireGuard client config for a terminal, or null while no suitable node can serve it. */
   async function renderWgConfig(terminal: any, privateKey: string): Promise<string | null> {
     const nodeId = await scheduleTerminal(terminal);
@@ -3992,7 +4068,7 @@ export function createApp(deps: Deps) {
       device.id,
     );
     const networks = [];
-    for (const network of joined) {
+    for (const [vlessIndex, network] of joined.entries()) {
       const acl = (await one<any>(db, "SELECT * FROM acl_policies WHERE network_id = ?", network.id))!;
       const routes = await many<any>(db, "SELECT cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1", network.id);
       const dns = await many(db, "SELECT name, type, value, ttl FROM dns_records WHERE network_id = ?", network.id);
@@ -4021,6 +4097,16 @@ export function createApp(deps: Deps) {
           "SELECT t.id, t.name, t.public_key, x.ip FROM terminal_networks x JOIN terminals t ON t.id = x.terminal_id WHERE x.network_id = ? AND t.node_id = ? AND t.status = 'active' AND (t.expires_at IS NULL OR t.expires_at > ?)",
           network.id, device.id, now(),
         );
+        // One portal per joined network, so each instance binds its own port:
+        // the node's reported port plus the network's position by name.
+        if (Number.isInteger(device.vless_port)) {
+          const port = device.vless_port + vlessIndex;
+          if (port >= 1 && port <= 65535) {
+            const uuids = [];
+            for (const terminal of entry.terminals) uuids.push(await vlessUuid(terminal.id));
+            entry.vless = { port, uuids };
+          }
+        }
         entry.forwards = await many(
           db,
           "SELECT proto, public_port, target_ip, target_port FROM port_forwards WHERE network_id = ? AND node_id = ? AND enabled = 1 ORDER BY created_at",
@@ -4081,6 +4167,8 @@ export function createApp(deps: Deps) {
         let wgChanged = false;
         if (typeof body.public_key === "string" && body.public_key.length <= 256 && body.public_key !== device.public_key) (sets.push("public_key = ?"), values.push(body.public_key), (wgChanged = true));
         if (Number.isInteger(body.wg_port) && body.wg_port >= 1 && body.wg_port <= 65535 && body.wg_port !== device.wg_port) (sets.push("wg_port = ?"), values.push(body.wg_port), (wgChanged = true));
+        let vlessChanged = false;
+        if (Number.isInteger(body.vless_port) && body.vless_port >= 1 && body.vless_port <= 65535 && body.vless_port !== device.vless_port) (sets.push("vless_port = ?"), values.push(body.vless_port), (vlessChanged = true));
         if (health) (sets.push("health = ?"), sets.push("health_at = ?"), values.push(JSON.stringify(health), now()));
         let upgradeChanged = false;
         if (body.upgrade && typeof body.upgrade === "object") {
@@ -4096,7 +4184,7 @@ export function createApp(deps: Deps) {
         }
         const addrsChanged = Array.isArray(body.public_addrs) && JSON.stringify(body.public_addrs.map(String)) !== device.public_addrs;
         await exec(db, `UPDATE nodes SET ${sets.join(", ")} WHERE id = ?`, ...values, device.id);
-        if (addrsChanged || wgChanged || upgradeChanged) await bump(device.org_id);
+        if (addrsChanged || wgChanged || vlessChanged || upgradeChanged) await bump(device.org_id);
       } else {
         const sets = ["last_seen = ?"];
         const values: unknown[] = [now()];
