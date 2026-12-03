@@ -984,6 +984,33 @@ export function createApp(deps: Deps) {
     return (await one<{ n: number }>(db, "SELECT COUNT(*) AS n FROM org_members WHERE org_id = ? AND role = 'owner'", orgId))!.n;
   }
 
+  // Mirrors an external directory: adds an account by email, creating a
+  // password-less one when needed. Ownership is only granted by role changes.
+  api.post("/orgs/:org/members", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), MANAGE);
+    const body = await c.req.json().catch(() => ({}));
+    const email = str(body, "email", { required: true, max: 254 })!.trim().toLowerCase();
+    if (!validEmail(email)) throw bad("invalid_email");
+    const role = (str(body, "role") ?? "member") as Role;
+    if (!ROLES.includes(role) || role === "owner") throw bad("invalid_role");
+    const requestedName = str(body, "display_name", { max: 100 });
+    const displayName = requestedName ?? email.split("@")[0];
+    const existing = await one<{ id: string }>(db, "SELECT id FROM users WHERE lower(email) = ?", email);
+    let userId: string;
+    if (existing) {
+      userId = existing.id;
+      if (await one(db, "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?", org.id, userId)) throw new HttpError(409, "already_member");
+      if (requestedName !== undefined) await exec(db, "UPDATE users SET display_name = ? WHERE id = ?", displayName, userId);
+    } else {
+      userId = uuid();
+      await exec(db, "INSERT INTO users (id, email, display_name, status, created_at) VALUES (?,?,?,?,?)", userId, email, displayName, "active", now());
+    }
+    await exec(db, "INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?,?,?,?)", org.id, userId, role, now());
+    await audit(org.id, user.id, "member.add", "user", userId, { email, role });
+    background(c, emitWebhook(org.id, "member.joined", { user_id: userId, email, role }));
+    return c.json(await one(db, "SELECT u.id, u.email, u.username, u.display_name, m.role, m.created_at FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? AND m.user_id = ?", org.id, userId), 201);
+  });
+
   api.patch("/orgs/:org/members/:user", async (c) => {
     const { user, org } = await orgAccess(c, c.req.param("org"), MANAGE);
     const target = c.req.param("user");

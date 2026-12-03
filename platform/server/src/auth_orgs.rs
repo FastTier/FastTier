@@ -408,6 +408,55 @@ async fn owner_count(app: &App, org_id: &str) -> Res<i64> {
     Ok(i(&first(&app.pool, "SELECT COUNT(*) AS n FROM org_members WHERE org_id = ? AND role = 'owner'", p![org_id]).await?.unwrap(), "n"))
 }
 
+/// Adds an account by email, creating a password-less one when it does not
+/// exist yet. Directory sync mirrors an external directory through this; the
+/// account finishes onboarding with password recovery.
+pub async fn add_member(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>, bytes: Bytes) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(MANAGE)).await?;
+    let b = body(&bytes);
+    let email = str_req(&b, "email", 254)?.trim().to_lowercase();
+    if !crate::account::is_email(&email) {
+        return Err(bad("invalid_email"));
+    }
+    let role = str_opt(&b, "role", 64)?.unwrap_or_else(|| "member".into());
+    // Ownership is granted through role changes, never by adding an account.
+    if !ROLES.contains(&role.as_str()) || role == "owner" {
+        return Err(bad("invalid_role"));
+    }
+    let requested_name = str_opt(&b, "display_name", 100)?;
+    let display_name = requested_name.clone().unwrap_or_else(|| email.split('@').next().unwrap_or(&email).to_string());
+    let org_id = s(&a.org, "id").to_string();
+    let user_id = match first(&app.pool, "SELECT id FROM users WHERE lower(email) = ?", p![&email]).await? {
+        Some(user) => {
+            let id = s(&user, "id").to_string();
+            if exists(&app.pool, "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?", p![&org_id, &id]).await? {
+                return Err(conflict("already_member"));
+            }
+            if requested_name.is_some() {
+                run(&app.pool, "UPDATE users SET display_name = ? WHERE id = ?", p![&display_name, &id]).await?;
+            }
+            id
+        }
+        None => {
+            let id = uuid();
+            run(&app.pool, "INSERT INTO users (id, email, display_name, status, created_at) VALUES (?,?,?,?,?)", p![&id, &email, &display_name, "active", now()]).await?;
+            id
+        }
+    };
+    run(&app.pool, "INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?,?,?,?)", p![&org_id, &user_id, &role, now()]).await?;
+    audit(&app, Some(&org_id), Some(s(&a.user, "id")), "member.add", "user", &user_id, json!({ "email": email, "role": role })).await?;
+    crate::webhooks::emit(&app, &org_id, "member.joined", json!({ "user_id": user_id, "email": email, "role": role }));
+    let member = first(
+        &app.pool,
+        "SELECT u.id, u.email, u.username, u.display_name, m.role, m.created_at FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? AND m.user_id = ?",
+        p![&org_id, &user_id],
+    )
+    .await?
+    .unwrap();
+    created(member)
+}
+
 pub async fn patch_member(State(app): State<App>, headers: HeaderMap, Path((org, user)): Path<(String, String)>, bytes: Bytes) -> Out {
     let c = ctx(&app, &headers).await?;
     let a = org_access(&app, &c, &org, Some(MANAGE)).await?;

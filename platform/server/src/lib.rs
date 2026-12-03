@@ -152,7 +152,7 @@ pub fn router(app: App) -> Router {
         .route("/orgs/discover", get(a::discover))
         .route("/orgs", post(a::create_org))
         .route("/orgs/{org}", get(a::get_org).patch(a::patch_org))
-        .route("/orgs/{org}/members", get(a::list_members))
+        .route("/orgs/{org}/members", get(a::list_members).post(a::add_member))
         .route("/orgs/{org}/members/{user}", patch(a::patch_member).delete(a::delete_member))
         .route("/orgs/{org}/invitations", get(a::list_invitations).post(a::create_invitation))
         .route("/orgs/{org}/invitations/{id}", delete(a::delete_invitation))

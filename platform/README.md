@@ -54,6 +54,15 @@ the outbox and does not fail the request. Opening the link as a signed-in user
 accepts the invitation and lands on the overview, and an anonymous visitor is
 sent to sign in first and then returned to the same link.
 
+`POST /orgs/{org}/members` adds an account by email straight away, for directory
+sync and bulk onboarding: `{email, display_name?, role?}` (role defaults to
+`member`, `owner` is refused; 409 `already_member` when the account is already
+in the organisation). An unknown address creates a password-less account — the
+person finishes onboarding with password recovery — and an existing account is
+reused without touching its credentials. Managers and owners only; audited as
+`member.add` and announced as `member.joined`. The console offers the same form
+under Members → Add account.
+
 ## Passkeys
 
 An account may sign in with a WebAuthn passkey instead of a password. The super

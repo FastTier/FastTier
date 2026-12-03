@@ -173,6 +173,7 @@ export const api = {
     acceptInvitation: (code: string) => post<{ org: Org; role: string }>('/invitations/accept', { code }),
 
     members: (org: string) => get<{ members: Member[] }>(`${o(org)}/members`),
+    addMember: (org: string, b: { email: string; display_name?: string; role?: string }) => post<Member>(`${o(org)}/members`, b),
     setRole: (org: string, user: string, role: string) => patch<{ ok: boolean }>(`${o(org)}/members/${user}`, { role }),
     removeMember: (org: string, user: string) => del<{ ok: boolean }>(`${o(org)}/members/${user}`),
     invitations: (org: string) => get<{ invitations: Invitation[] }>(`${o(org)}/invitations`),

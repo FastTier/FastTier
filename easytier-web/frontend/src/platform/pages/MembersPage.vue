@@ -50,6 +50,29 @@ function openInvite() {
     dialog.value = true;
 }
 
+const addDialog = ref(false);
+const addForm = ref({ email: '', display_name: '', role: 'member' });
+
+function openAdd() {
+    addForm.value = { email: '', display_name: '', role: 'member' };
+    addDialog.value = true;
+}
+
+async function addAccount() {
+    const email = addForm.value.email.trim();
+    if (!email) { notify.fail({ code: 'invalid_email' }); return; }
+    try {
+        await api.addMember(currentOrg.value!.id, {
+            email,
+            display_name: addForm.value.display_name.trim() || undefined,
+            role: addForm.value.role,
+        });
+        addDialog.value = false;
+        notify.ok(tr('common.saved'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
 async function invite() {
     const f = form.value;
     try {
@@ -78,6 +101,7 @@ async function copyCode(code: string) {
         <h1>{{ tr('members.title') }}</h1>
         <Button icon="pi pi-refresh" text rounded :aria-label="tr('common.refresh')" @click="load" />
         <Button v-if="can.manage() && currentOrg" icon="pi pi-user-plus" :label="tr('members.new_invite')" data-testid="new-invite" @click="openInvite" />
+        <Button v-if="can.manage() && currentOrg" icon="pi pi-plus" severity="secondary" :label="tr('members.add')" data-testid="add-member" @click="openAdd" />
     </div>
     <section v-if="!currentOrg" class="ft-card ft-empty">{{ tr('common.no_org') }}</section>
     <template v-else>
@@ -118,6 +142,24 @@ async function copyCode(code: string) {
             </table></div>
         </section>
     </template>
+
+    <Dialog v-model:visible="addDialog" modal :header="tr('members.add')" style="width: 440px">
+        <form class="ft-form" @submit.prevent="addAccount">
+            <p class="ft-muted" style="margin: 0">{{ tr('members.add_hint') }}</p>
+            <div class="ft-field"><label>{{ tr('members.add_email') }}</label><InputText v-model="addForm.email" type="email" data-testid="member-email" fluid /></div>
+            <div class="ft-field"><label>{{ tr('members.display_name') }}</label><InputText v-model="addForm.display_name" maxlength="100" data-testid="member-name" fluid /></div>
+            <div class="ft-field"><label>{{ tr('common.role') }}</label>
+                <Select v-model="addForm.role" :options="roles" data-testid="member-role" fluid>
+                    <template #value="{ value }">{{ tr(`role.${value}` as MessageKey) }}</template>
+                    <template #option="{ option }">{{ tr(`role.${option}` as MessageKey) }}</template>
+                </Select>
+            </div>
+            <div class="ft-row" style="justify-content: flex-end">
+                <Button type="button" :label="tr('common.cancel')" severity="secondary" text @click="addDialog = false" />
+                <Button type="submit" :label="tr('common.save')" data-testid="member-save" />
+            </div>
+        </form>
+    </Dialog>
 
     <Dialog v-model:visible="dialog" modal :header="tr('members.new_invite')" style="width: 440px">
         <div v-if="createdCode" class="ft-form">

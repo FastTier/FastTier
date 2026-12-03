@@ -159,6 +159,34 @@ describe("organizations, members and invitations", () => {
   });
 });
 
+describe("adding members by email", () => {
+  const base = () => `/orgs/${state.org}/members`;
+  const members = async () => (await ok("GET", base(), { token: state.admin })).members;
+
+  it("requires a manager and validates the request", async () => {
+    await fails("POST", base(), { token: state.admin, body: { email: "not-an-email" } }, 400, "invalid_email");
+    await fails("POST", base(), { token: state.admin, body: { email: "x@example.com", role: "owner" } }, 400, "invalid_role");
+    await fails("POST", base(), { token: state.admin, body: { email: "x@example.com", role: "wizard" } }, 400, "invalid_role");
+    await fails("POST", base(), { token: state.bob, body: { email: "x@example.com" } }, 403);
+    await fails("POST", base(), { token: state.carol, body: { email: "x@example.com" } }, 404);
+  });
+
+  it("creates a password-less account for an unknown address", async () => {
+    const member = await ok("POST", base(), { token: state.admin, body: { email: "Directory.User@Example.com", display_name: "Directory User", role: "auditor" } }, 201);
+    assert.deepEqual([member.email, member.display_name, member.role, member.username], ["directory.user@example.com", "Directory User", "auditor", null]);
+    assert.ok((await members()).some((row) => row.id === member.id));
+    // Until a password is recovered the account cannot sign in.
+    await fails("POST", "/auth/login", { body: { identifier: "directory.user@example.com", password: "anything-123" } }, 401, "invalid_credentials");
+  });
+
+  it("adds an existing account and rejects a duplicate membership", async () => {
+    const outsider = await ok("POST", "/auth/register", { body: { email: "outsider@example.com", username: "outsider", password: "outsider-pass-1" } }, 201);
+    const member = await ok("POST", base(), { token: state.admin, body: { email: "Outsider@Example.com", role: "billing_admin" } }, 201);
+    assert.deepEqual([member.id, member.username, member.role], [outsider.user.id, "outsider", "billing_admin"]);
+    await fails("POST", base(), { token: state.admin, body: { email: "outsider@example.com" } }, 409, "already_member");
+  });
+});
+
 describe("two-factor authentication (TOTP)", () => {
   const base32 = (text) => {
     const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";

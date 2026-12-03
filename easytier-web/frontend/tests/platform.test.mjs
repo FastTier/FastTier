@@ -104,6 +104,16 @@ test('creates a join key and an invitation', async () => {
     assert.ok((await page.locator('[data-testid=invite-code]').inputValue()).length >= 8);
     await page.keyboard.press('Escape');
     await page.getByRole('dialog').waitFor({ state: 'hidden' });
+
+    await page.locator('[data-testid=add-member]').click();
+    const add = page.getByRole('dialog');
+    await add.locator('[data-testid=member-email]').fill('directory-ui@example.com');
+    await add.locator('[data-testid=member-name]').fill('Directory UI');
+    await add.locator('[data-testid=member-save]').click();
+    await add.waitFor({ state: 'hidden' });
+    const added = page.locator('tbody tr', { hasText: 'Directory UI' });
+    await added.waitFor();
+    assert.match(await added.innerText(), /directory-ui@example\.com/);
 });
 
 test('the platform admin sees the SMS outbox', async () => {
