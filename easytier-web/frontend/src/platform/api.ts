@@ -51,11 +51,11 @@ const put = <T>(path: string, body: unknown) => request<T>('PUT', path, body);
 const del = <T>(path: string) => request<T>('DELETE', path);
 
 export interface User { id: string; email: string | null; username: string | null; phone: string | null; display_name: string; is_super_admin: boolean; locale: string; totp_enabled: boolean }
-export interface Org { id: string; slug: string; name: string; hidden: boolean; self_enroll: boolean; allow_pending: boolean; max_terminals_per_user: number; revision: number; role?: string }
+export interface Org { id: string; slug: string; name: string; hidden: boolean; self_enroll: boolean; allow_pending: boolean; max_terminals_per_user: number; device_key_days: number; revision: number; role?: string }
 export interface Network { id: string; org_id: string; name: string; cidr: string; topology: string; discovery: boolean; created_at: number; members?: NetworkMember[] }
 export interface NetworkMember { id: string; name: string; kind: 'node' | 'terminal'; ip: string }
-export interface NodeInfo { id: string; name: string; status: string; online: boolean; last_seen: number | null; os: string; version: string; public_addrs: string[]; tags: string[]; allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; load: number; wg_port: number; owner_user_id: string | null }
-export interface TerminalInfo { id: string; user_id: string; name: string; protocol: string; node_id: string | null; status: string; last_seen: number | null }
+export interface NodeInfo { id: string; name: string; status: string; online: boolean; last_seen: number | null; os: string; version: string; public_addrs: string[]; tags: string[]; allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; load: number; wg_port: number; owner_user_id: string | null; key_expires_at: number | null }
+export interface TerminalInfo { id: string; user_id: string; name: string; protocol: string; node_id: string | null; status: string; last_seen: number | null; key_expires_at: number | null }
 export interface Member { id: string; email: string | null; username: string | null; display_name: string; role: string; created_at: number }
 export interface Invitation { id: string; code: string; kind: string; target: string | null; role: string; max_uses: number; used_count: number; expires_at: number | null; created_at: number }
 export interface Route { id: string; cidr: string; kind: string; via_node_id: string; backup_node_id: string | null; approved: boolean; enabled: boolean }
@@ -108,7 +108,7 @@ export const api = {
     discover: (q = '') => get<{ orgs: DiscoveredOrg[] }>(`/orgs/discover?q=${encodeURIComponent(q)}`),
     createOrg: (b: { name: string; slug: string; hidden?: boolean; self_enroll?: boolean; allow_pending?: boolean }) => post<Org>('/orgs', b),
     getOrg: (org: string) => get<Org>(o(org)),
-    updateOrg: (org: string, b: Partial<Pick<Org, 'name' | 'hidden' | 'self_enroll' | 'allow_pending' | 'max_terminals_per_user'>>) => patch<Org>(o(org), b),
+    updateOrg: (org: string, b: Partial<Pick<Org, 'name' | 'hidden' | 'self_enroll' | 'allow_pending' | 'max_terminals_per_user' | 'device_key_days'>>) => patch<Org>(o(org), b),
     acceptInvitation: (code: string) => post<{ org: Org; role: string }>('/invitations/accept', { code }),
 
     members: (org: string) => get<{ members: Member[] }>(`${o(org)}/members`),
@@ -161,6 +161,7 @@ export const api = {
     nodes: (org: string) => get<{ nodes: NodeInfo[] }>(`${o(org)}/nodes`),
     updateNode: (org: string, id: string, b: Record<string, unknown>) => patch<NodeInfo>(`${o(org)}/nodes/${id}`, b),
     deleteNode: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/nodes/${id}`),
+    rotateNode: (org: string, id: string, expires_in?: number) => post<{ device_token: string; key_expires_at: number | null }>(`${o(org)}/nodes/${id}/rotate`, expires_in ? { expires_in } : {}),
     approveNode: (org: string, id: string, b: { owner_user_id?: string; network_ids?: string[] }) => post<NodeInfo>(`${o(org)}/nodes/${id}/approve`, b),
     joinNode: (org: string, id: string, b: { network_id: string; ip?: string }) => post<{ ip: string }>(`${o(org)}/nodes/${id}/networks`, b),
     leaveNode: (org: string, id: string, network: string) => del<{ ok: boolean }>(`${o(org)}/nodes/${id}/networks/${network}`),
@@ -172,6 +173,7 @@ export const api = {
     terminals: (org: string) => get<{ terminals: TerminalInfo[] }>(`${o(org)}/terminals`),
     updateTerminal: (org: string, id: string, b: Record<string, unknown>) => patch<TerminalInfo>(`${o(org)}/terminals/${id}`, b),
     deleteTerminal: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/terminals/${id}`),
+    rotateTerminal: (org: string, id: string, expires_in?: number) => post<{ device_token: string; key_expires_at: number | null }>(`${o(org)}/terminals/${id}/rotate`, expires_in ? { expires_in } : {}),
     enrollTerminal: (b: { org_id: string; identifier: string; password: string; name: string }) =>
         post<{ device_id: string; status: string; device_token: string; wg_private_key: string; wg_config: string | null }>('/control/v2/enroll', { kind: 'terminal', method: 'user_login', generate_key: true, ...b }),
 

@@ -5,7 +5,7 @@ import Dialog from 'primevue/dialog';
 import InputNumber from 'primevue/inputnumber';
 import InputText from 'primevue/inputtext';
 import { api, type JoinKey, type NodeInfo } from '../api';
-import { can, currentOrg } from '../session';
+import { can, currentOrg, session } from '../session';
 import { tr } from '../i18n';
 import { copyText, formatTime, useConfirmDelete, useNotify } from '../use';
 
@@ -32,6 +32,11 @@ watch(() => currentOrg.value?.id, load, { immediate: true });
 const stateOf = (node: NodeInfo) => node.status === 'pending' ? ['warn', 'common.pending'] as const
     : node.status === 'disabled' ? ['bad', 'common.disabled'] as const
         : node.online ? ['ok', 'common.online'] as const : ['', 'common.offline'] as const;
+
+const mayRotate = (node: NodeInfo) => can.network() || node.owner_user_id === session.user?.id;
+const keyState = (node: NodeInfo) => !node.key_expires_at ? tr('devices.key_never')
+    : node.key_expires_at <= Date.now() / 1000 ? tr('devices.key_expired')
+        : formatTime(node.key_expires_at);
 
 async function approve(node: NodeInfo) {
     try { await api.approveNode(currentOrg.value!.id, node.id, {}); notify.ok(tr('common.saved')); await load(); } catch (error) { notify.fail(error); }
@@ -92,6 +97,28 @@ function removeKey(key: JoinKey) {
 async function copyKey() {
     if (await copyText(created.value)) notify.ok(tr('common.copied'));
 }
+
+const rotating = ref<NodeInfo | null>(null);
+const rotated = ref('');
+
+function openRotate(node: NodeInfo) {
+    rotating.value = node;
+    rotated.value = '';
+}
+
+async function rotate() {
+    if (!rotating.value) return;
+    try {
+        const result = await api.rotateNode(currentOrg.value!.id, rotating.value.id);
+        rotated.value = result.device_token;
+        notify.ok(tr('devices.rotated'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+async function copyRotated() {
+    if (await copyText(rotated.value)) notify.ok(tr('common.copied'));
+}
 </script>
 
 <template>
@@ -104,7 +131,7 @@ async function copyKey() {
         <section class="ft-card">
             <div v-if="!nodes.length" class="ft-empty">{{ tr('common.empty') }}</div>
             <div v-else class="ft-table-wrap"><table class="ft-table">
-                <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('common.status') }}</th><th>{{ tr('nodes.os') }}</th><th>{{ tr('nodes.version') }}</th><th>{{ tr('nodes.tags') }}</th><th>{{ tr('nodes.load') }}</th><th>{{ tr('nodes.seen') }}</th><th /></tr></thead>
+                <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('common.status') }}</th><th>{{ tr('nodes.os') }}</th><th>{{ tr('nodes.version') }}</th><th>{{ tr('nodes.tags') }}</th><th>{{ tr('nodes.load') }}</th><th>{{ tr('nodes.seen') }}</th><th>{{ tr('devices.key_expires') }}</th><th /></tr></thead>
                 <tbody><tr v-for="node in nodes" :key="node.id">
                     <td><strong>{{ node.name }}</strong></td>
                     <td><span class="ft-tag" :class="stateOf(node)[0]">{{ tr(stateOf(node)[1]) }}</span></td>
@@ -113,6 +140,7 @@ async function copyKey() {
                     <td><span v-for="tag in node.tags" :key="tag" class="ft-tag">{{ tag }}</span></td>
                     <td>{{ node.load }}</td>
                     <td class="ft-muted">{{ formatTime(node.last_seen) }}</td>
+                    <td class="ft-muted">{{ keyState(node) }}</td>
                     <td style="white-space: nowrap">
                         <template v-if="can.network()">
                             <Button v-if="node.status === 'pending'" size="small" :label="tr('nodes.approve')" text @click="approve(node)" />
@@ -120,6 +148,7 @@ async function copyKey() {
                             <Button icon="pi pi-pencil" text rounded severity="secondary" :aria-label="tr('nodes.edit')" data-testid="edit-node" @click="openEdit(node)" />
                             <Button icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="remove(node)" />
                         </template>
+                        <Button v-if="mayRotate(node)" icon="pi pi-key" text rounded severity="secondary" :aria-label="tr('devices.rotate')" data-testid="rotate-node" @click="openRotate(node)" />
                     </td>
                 </tr></tbody>
             </table></div>
@@ -165,5 +194,22 @@ async function copyKey() {
                 <Button type="submit" :label="tr('common.create')" />
             </div>
         </form>
+    </Dialog>
+
+    <Dialog :visible="!!rotating" modal :header="tr('devices.rotate')" style="width: 480px; max-width: 95vw" @update:visible="value => { if (!value) rotating = null; }">
+        <div class="ft-form">
+            <template v-if="rotated">
+                <p class="ft-muted" style="margin: 0">{{ tr('devices.rotate_once') }}</p>
+                <InputText :model-value="rotated" readonly class="ft-mono" data-testid="rotated-token" fluid />
+                <Button icon="pi pi-copy" :label="tr('common.copy')" @click="copyRotated" />
+            </template>
+            <template v-else>
+                <p class="ft-muted" style="margin: 0">{{ tr('devices.rotate_hint') }}</p>
+                <div class="ft-row" style="justify-content: flex-end">
+                    <Button :label="tr('common.cancel')" severity="secondary" text @click="rotating = null" />
+                    <Button :label="tr('devices.rotate')" data-testid="rotate-confirm" @click="rotate" />
+                </div>
+            </template>
+        </div>
     </Dialog>
 </template>

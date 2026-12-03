@@ -101,6 +101,7 @@ pub fn org_view(o: &Value) -> Value {
         "self_enroll": i(o, "self_enroll") != 0,
         "allow_pending": i(o, "allow_pending") != 0,
         "max_terminals_per_user": o["max_terminals_per_user"],
+        "device_key_days": o["device_key_days"],
         "revision": o["revision"],
     })
 }

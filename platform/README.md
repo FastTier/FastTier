@@ -76,6 +76,18 @@ address, so it can be copied into a LAN discovery service.
 The `usb` job reports the tool's own message, including "not installed", so a
 node without USB/IP says so instead of failing silently.
 
+## Device keys
+
+Organisations may give device keys a lifetime: `PATCH /orgs/{org}` accepts
+`device_key_days` (0–3650, 0 means forever). Enrolment and
+`POST /orgs/{org}/nodes/{id}/rotate` or `…/terminals/{id}/rotate` stamp
+`key_expires_at` on the device and return it with the new token. `expires_in`
+(seconds, 1–31536000) overrides the organisation default for one rotation.
+Once a key has expired every control request answers 401 `device_key_expired`
+until the device is rotated; rotation retires the old token immediately and
+the new one is shown only in that response. Managers rotate any device of the
+organisation, an owner rotates the devices they own.
+
 ## Webhooks
 
 An organisation can point FastTier at HTTPS endpoints:

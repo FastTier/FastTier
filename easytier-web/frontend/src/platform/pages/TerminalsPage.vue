@@ -27,6 +27,9 @@ watch(() => currentOrg.value?.id, load, { immediate: true });
 
 const nodeName = (id: string | null) => nodes.value.find(node => node.id === id)?.name ?? tr('common.none');
 const mine = (terminal: TerminalInfo) => terminal.user_id === session.user?.id || can.network();
+const keyState = (terminal: TerminalInfo) => !terminal.key_expires_at ? tr('devices.key_never')
+    : terminal.key_expires_at <= Date.now() / 1000 ? tr('devices.key_expired')
+        : formatTime(terminal.key_expires_at);
 
 function remove(terminal: TerminalInfo) {
     confirmDelete(terminal.name, async () => {
@@ -82,6 +85,28 @@ function closeResult() {
     result.value = null;
     qr.value = '';
 }
+
+const rotating = ref<TerminalInfo | null>(null);
+const rotated = ref('');
+
+function openRotate(terminal: TerminalInfo) {
+    rotating.value = terminal;
+    rotated.value = '';
+}
+
+async function rotate() {
+    if (!rotating.value) return;
+    try {
+        const result = await api.rotateTerminal(currentOrg.value!.id, rotating.value.id);
+        rotated.value = result.device_token;
+        notify.ok(tr('devices.rotated'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+async function copyRotated() {
+    if (await copyText(rotated.value)) notify.ok(tr('common.copied'));
+}
 </script>
 
 <template>
@@ -96,14 +121,18 @@ function closeResult() {
     <section v-else class="ft-card">
         <div v-if="!terminals.length" class="ft-empty">{{ tr('terminals.empty') }}</div>
         <div v-else class="ft-table-wrap"><table class="ft-table">
-            <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('terminals.protocol') }}</th><th>{{ tr('terminals.node') }}</th><th>{{ tr('common.status') }}</th><th>{{ tr('nodes.seen') }}</th><th /></tr></thead>
+            <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('terminals.protocol') }}</th><th>{{ tr('terminals.node') }}</th><th>{{ tr('common.status') }}</th><th>{{ tr('nodes.seen') }}</th><th>{{ tr('devices.key_expires') }}</th><th /></tr></thead>
             <tbody><tr v-for="terminal in terminals" :key="terminal.id">
                 <td><strong>{{ terminal.name }}</strong></td>
                 <td><span class="ft-tag">{{ terminal.protocol }}</span></td>
                 <td>{{ nodeName(terminal.node_id) }}</td>
                 <td><span class="ft-tag" :class="terminal.status === 'active' ? 'ok' : 'warn'">{{ terminal.status }}</span></td>
                 <td class="ft-muted">{{ formatTime(terminal.last_seen) }}</td>
-                <td><Button v-if="mine(terminal)" icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="remove(terminal)" /></td>
+                <td class="ft-muted">{{ keyState(terminal) }}</td>
+                <td>
+                    <Button v-if="mine(terminal)" icon="pi pi-key" text rounded severity="secondary" :aria-label="tr('devices.rotate')" data-testid="rotate-terminal" @click="openRotate(terminal)" />
+                    <Button v-if="mine(terminal)" icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="remove(terminal)" />
+                </td>
             </tr></tbody>
         </table></div>
     </section>
@@ -136,5 +165,22 @@ function closeResult() {
             </div>
         </div>
         <p v-else class="ft-muted" data-testid="terminal-no-node">{{ tr('terminals.no_node') }}</p>
+    </Dialog>
+
+    <Dialog :visible="!!rotating" modal :header="tr('devices.rotate')" style="width: 480px; max-width: 95vw" @update:visible="value => { if (!value) rotating = null; }">
+        <div class="ft-form">
+            <template v-if="rotated">
+                <p class="ft-muted" style="margin: 0">{{ tr('devices.rotate_once') }}</p>
+                <InputText :model-value="rotated" readonly class="ft-mono" data-testid="rotated-token" fluid />
+                <Button icon="pi pi-copy" :label="tr('common.copy')" @click="copyRotated" />
+            </template>
+            <template v-else>
+                <p class="ft-muted" style="margin: 0">{{ tr('devices.rotate_hint') }}</p>
+                <div class="ft-row" style="justify-content: flex-end">
+                    <Button :label="tr('common.cancel')" severity="secondary" text @click="rotating = null" />
+                    <Button :label="tr('devices.rotate')" data-testid="rotate-confirm" @click="rotate" />
+                </div>
+            </template>
+        </div>
     </Dialog>
 </template>

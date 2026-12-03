@@ -44,6 +44,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0010_api_tokens.sql", include_str!("../../migrations/0010_api_tokens.sql")),
     ("0011_access_grants.sql", include_str!("../../migrations/0011_access_grants.sql")),
     ("0012_webhooks.sql", include_str!("../../migrations/0012_webhooks.sql")),
+    ("0013_device_keys.sql", include_str!("../../migrations/0013_device_keys.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -139,10 +140,12 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/nodes", get(d::list_nodes))
         .route("/orgs/{org}/nodes/{id}", patch(d::patch_node).delete(d::delete_node))
         .route("/orgs/{org}/nodes/{id}/approve", post(d::approve_node))
+        .route("/orgs/{org}/nodes/{id}/rotate", post(d::rotate_node))
         .route("/orgs/{org}/nodes/{id}/networks", post(d::join_node))
         .route("/orgs/{org}/nodes/{id}/networks/{network}", delete(d::leave_node))
         .route("/orgs/{org}/terminals", get(d::list_terminals))
         .route("/orgs/{org}/terminals/{id}", patch(d::patch_terminal).delete(d::delete_terminal))
+        .route("/orgs/{org}/terminals/{id}/rotate", post(d::rotate_terminal))
         .route("/orgs/{org}/limits", get(lim::list).put(lim::put))
         .route("/orgs/{org}/limits/{id}", delete(lim::delete))
         .route("/orgs/{org}/usage", get(lim::usage))

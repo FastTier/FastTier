@@ -485,6 +485,45 @@ test('an admin wakes a machine through the plugins tab', async () => {
     await page.locator('[data-testid=plugin-table]').waitFor({ state: 'detached', timeout: 8000 });
 });
 
+test('an admin sets a key lifetime and rotates a node key from the console', async () => {
+    const api = async (method, path, body, token) => {
+        const response = await fetch(`${base}/api/platform/v1${path}`, {
+            method,
+            headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        assert.ok(response.ok, `${method} ${path} -> ${response.status}`);
+        return response.json();
+    };
+    const login = await api('POST', '/auth/login', { identifier: `admin-${suffix}@example.com`, password: 'correct-horse-battery' });
+    const { orgs } = await api('GET', '/me', undefined, login.token);
+    const org = orgs.find(o => o.name === `Acme ${suffix}`);
+    await api('PATCH', `/orgs/${org.id}`, { device_key_days: 30 }, login.token);
+    const key = await api('POST', `/orgs/${org.id}/join-keys`, { label: 'keys' }, login.token);
+    const node = await api('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'key-edge' });
+    assert.ok(node.key_expires_at > Date.now() / 1000 + 29 * 86_400, String(node.key_expires_at));
+
+    await page.locator('[data-nav=p-nodes]').click();
+    const row = page.locator('tbody tr', { hasText: 'key-edge' });
+    await row.waitFor({ timeout: 8000 });
+    await shot('device-keys');
+    await row.locator('[data-testid=rotate-node]').click();
+    await page.locator('[data-testid=rotate-confirm]').click();
+    const token = page.locator('[data-testid=rotated-token]');
+    await token.waitFor({ timeout: 8000 });
+    const fresh = await token.inputValue();
+    assert.match(fresh, /^ftd_/);
+    await page.keyboard.press('Escape');
+
+    const oldMap = await fetch(`${base}/api/platform/v1/control/v2/map`, { headers: { authorization: `Bearer ${node.device_token}` } });
+    assert.equal(oldMap.status, 401, 'the retired token stops working');
+    const newMap = await fetch(`${base}/api/platform/v1/control/v2/map`, { headers: { authorization: `Bearer ${fresh}` } });
+    assert.equal(newMap.status, 200);
+
+    await api('PATCH', `/orgs/${org.id}`, { device_key_days: 0 }, login.token);
+    await api('DELETE', `/orgs/${org.id}/nodes/${node.device_id}`, undefined, login.token);
+});
+
 test('an admin registers a webhook and verifies a signed test delivery', async () => {
     const received = [];
     const receiver = createServer((request, response) => {

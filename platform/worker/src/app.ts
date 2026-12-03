@@ -193,6 +193,7 @@ export function createApp(deps: Deps) {
     self_enroll: !!o.self_enroll,
     allow_pending: !!o.allow_pending,
     max_terminals_per_user: o.max_terminals_per_user,
+    device_key_days: o.device_key_days,
     revision: o.revision,
   });
 
@@ -394,6 +395,12 @@ export function createApp(deps: Deps) {
       const n = body.max_terminals_per_user;
       if (!Number.isInteger(n) || n < 0 || n > 10000) throw bad("invalid_request", "max_terminals_per_user");
       sets.push("max_terminals_per_user = ?");
+      values.push(n);
+    }
+    if (body.device_key_days !== undefined) {
+      const n = body.device_key_days;
+      if (!Number.isInteger(n) || n < 0 || n > 3650) throw bad("invalid_request", "device_key_days");
+      sets.push("device_key_days = ?");
       values.push(n);
     }
     if (sets.length) {
@@ -1305,6 +1312,7 @@ export function createApp(deps: Deps) {
     max_terminals: n.max_terminals,
     wg_port: n.wg_port,
     load: n.load,
+    key_expires_at: n.key_expires_at,
   });
 
   api.get("/orgs/:org/nodes", async (c) => {
@@ -1412,6 +1420,7 @@ export function createApp(deps: Deps) {
     node_id: t.node_id,
     status: t.status,
     last_seen: t.last_seen,
+    key_expires_at: t.key_expires_at,
   });
 
   api.get("/orgs/:org/terminals", async (c) => {
@@ -1464,6 +1473,40 @@ export function createApp(deps: Deps) {
     await bump(org.id);
     await audit(org.id, user.id, "terminal.delete", "terminal", terminal.id);
     return c.json({ ok: true });
+  });
+
+  // --------------------------------------------------------- key rotation
+  async function rotateDevice(org: any, user: UserRow, kind: "node" | "terminal", id: string, body: any) {
+    let expiresAt: number | null;
+    if (body.expires_in === undefined || body.expires_in === null) {
+      const days = Number(org.device_key_days ?? 0);
+      expiresAt = days > 0 ? now() + days * 86_400 : null;
+    } else {
+      const seconds = body.expires_in;
+      if (!Number.isInteger(seconds) || seconds < 1 || seconds > 31_536_000) throw bad("invalid_request", "expires_in");
+      expiresAt = now() + seconds;
+    }
+    const token = `ftd_${randomToken(32)}`;
+    const table = kind === "node" ? "nodes" : "terminals";
+    await exec(db, `UPDATE ${table} SET token_hash = ?, key_expires_at = ? WHERE id = ?`, await sha256Hex(token), expiresAt, id);
+    await bump(org.id);
+    await audit(org.id, user.id, "device.rotate", kind, id, { expires_at: expiresAt });
+    return { device_token: token, key_expires_at: expiresAt };
+  }
+
+  api.post("/orgs/:org/nodes/:id/rotate", async (c) => {
+    const { user, org, role } = await orgAccess(c, c.req.param("org"));
+    const node = await getNode(org.id, c.req.param("id"));
+    if (!NETWORK.includes(role) && node.owner_user_id !== user.id) throw forbidden();
+    return c.json(await rotateDevice(org, user, "node", node.id, await c.req.json().catch(() => ({}))));
+  });
+
+  api.post("/orgs/:org/terminals/:id/rotate", async (c) => {
+    const { user, org, role } = await orgAccess(c, c.req.param("org"));
+    const terminal = await one<any>(db, "SELECT * FROM terminals WHERE id = ? AND org_id = ?", c.req.param("id"), org.id);
+    if (!terminal) throw notFound("terminal_not_found");
+    if (!NETWORK.includes(role) && terminal.user_id !== user.id) throw forbidden();
+    return c.json(await rotateDevice(org, user, "terminal", terminal.id, await c.req.json().catch(() => ({}))));
   });
 
   // ----------------------------------------------------------------- audit
@@ -2067,6 +2110,9 @@ export function createApp(deps: Deps) {
       throw bad("invalid_method");
     }
 
+    const keyDays = Number(org.device_key_days ?? 0);
+    const keyExpiresAt = keyDays > 0 ? now() + keyDays * 86_400 : null;
+
     if (method === "replace") {
       const deviceId = str(body, "device_id", { required: true })!;
       const table = kind === "node" ? "nodes" : "terminals";
@@ -2076,10 +2122,10 @@ export function createApp(deps: Deps) {
       const member = owner!.is_super_admin ? "owner" : (await one<{ role: Role }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", org.id, owner!.id))!.role;
       if (ownerId !== owner!.id && !NETWORK.includes(member as Role)) throw forbidden("not_device_owner");
       if (target.last_seen && target.last_seen > now() - ONLINE_WINDOW) throw new HttpError(409, "device_online");
-      await exec(db, `UPDATE ${table} SET token_hash = ?, public_key = ?, last_seen = NULL WHERE id = ?`, tokenHash, publicKey, deviceId);
+      await exec(db, `UPDATE ${table} SET token_hash = ?, public_key = ?, last_seen = NULL, key_expires_at = ? WHERE id = ?`, tokenHash, publicKey, keyExpiresAt, deviceId);
       await bump(org.id);
       await audit(org.id, owner!.id, "device.replace", kind, deviceId);
-      return c.json({ device_id: deviceId, kind, org_id: org.id, status: target.status, device_token: token });
+      return c.json({ device_id: deviceId, kind, org_id: org.id, status: target.status, device_token: token, key_expires_at: keyExpiresAt });
     }
 
     const id = uuid();
@@ -2087,9 +2133,9 @@ export function createApp(deps: Deps) {
     if (kind === "node") {
       await exec(
         db,
-        "INSERT INTO nodes (id, org_id, owner_user_id, name, token_hash, public_key, hardware_id, status, os, version, tags, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO nodes (id, org_id, owner_user_id, name, token_hash, public_key, hardware_id, status, os, version, tags, key_expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         id, org.id, owner?.id ?? null, name, tokenHash, publicKey, str(body, "hardware_id") ?? "", status,
-        str(body, "os") ?? "", str(body, "version") ?? "", joinKey?.tags ?? "[]", now(),
+        str(body, "os") ?? "", str(body, "version") ?? "", joinKey?.tags ?? "[]", keyExpiresAt, now(),
       );
       if (joinKey) await exec(db, "UPDATE join_keys SET used_count = used_count + 1 WHERE id = ?", joinKey.id);
       for (const networkId of networkIds ?? []) {
@@ -2099,8 +2145,8 @@ export function createApp(deps: Deps) {
     } else {
       await exec(
         db,
-        "INSERT INTO terminals (id, user_id, org_id, name, token_hash, public_key, protocol, status, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-        id, owner!.id, org.id, name, tokenHash, publicKey, "wireguard", status, now(),
+        "INSERT INTO terminals (id, user_id, org_id, name, token_hash, public_key, protocol, status, key_expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        id, owner!.id, org.id, name, tokenHash, publicKey, "wireguard", status, keyExpiresAt, now(),
       );
       const requested: string[] | null = Array.isArray(body.network_ids) ? body.network_ids.map(String) : null;
       const networks = await many<any>(db, "SELECT * FROM networks WHERE org_id = ?", org.id);
@@ -2114,7 +2160,7 @@ export function createApp(deps: Deps) {
     if (status === "active") {
       background(c, emitWebhook(org.id, kind === "node" ? "node.enrolled" : "terminal.enrolled", { device_id: id, name, status }));
     }
-    const issued: Record<string, unknown> = { device_id: id, kind, org_id: org.id, status, device_token: token };
+    const issued: Record<string, unknown> = { device_id: id, kind, org_id: org.id, status, device_token: token, key_expires_at: keyExpiresAt };
     if (wgPrivateKey) {
       issued.wg_private_key = wgPrivateKey;
       issued.wg_config = status === "active" ? await renderWgConfig({ id, org_id: org.id, node_id: null }, wgPrivateKey) : null;
@@ -2184,9 +2230,15 @@ export function createApp(deps: Deps) {
     if (!token) throw new HttpError(401, "unauthorized");
     const hash = await sha256Hex(token);
     const node = await one<any>(db, "SELECT * FROM nodes WHERE token_hash = ?", hash);
-    if (node) return { kind: "node" as const, device: node };
+    if (node) {
+      if (node.key_expires_at && node.key_expires_at <= now()) throw new HttpError(401, "device_key_expired");
+      return { kind: "node" as const, device: node };
+    }
     const terminal = await one<any>(db, "SELECT * FROM terminals WHERE token_hash = ?", hash);
-    if (terminal) return { kind: "terminal" as const, device: terminal };
+    if (terminal) {
+      if (terminal.key_expires_at && terminal.key_expires_at <= now()) throw new HttpError(401, "device_key_expired");
+      return { kind: "terminal" as const, device: terminal };
+    }
     throw new HttpError(401, "unauthorized");
   }
 

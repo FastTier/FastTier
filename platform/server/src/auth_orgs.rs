@@ -341,6 +341,12 @@ pub async fn patch_org(State(app): State<App>, headers: HeaderMap, Path(org): Pa
         sets.push("max_terminals_per_user = ?".into());
         values.push(n.into());
     }
+    if !b["device_key_days"].is_null() {
+        let n = b["device_key_days"].as_i64().filter(|n| (0..=3650).contains(n));
+        let Some(n) = n else { return Err(bad("invalid_request").msg("device_key_days")) };
+        sets.push("device_key_days = ?".into());
+        values.push(n.into());
+    }
     if !sets.is_empty() {
         values.push(s(&a.org, "id").into());
         run(&app.pool, &format!("UPDATE organizations SET {}, revision = revision + 1 WHERE id = ?", sets.join(", ")), values).await?;

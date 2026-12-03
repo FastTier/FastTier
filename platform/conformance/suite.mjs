@@ -744,6 +744,51 @@ describe("a node joins and leaves a network on its own", () => {
   });
 });
 
+describe("device keys expire and can be rotated", () => {
+  let node;
+  let rotated;
+
+  it("validates and stores the organisation key lifetime", async () => {
+    await fails("PATCH", `/orgs/${state.org}`, { token: state.admin, body: { device_key_days: -1 } }, 400);
+    await fails("PATCH", `/orgs/${state.org}`, { token: state.admin, body: { device_key_days: 3651 } }, 400);
+    const org = await ok("PATCH", `/orgs/${state.org}`, { token: state.admin, body: { device_key_days: 30 } });
+    assert.equal(org.device_key_days, 30);
+  });
+
+  it("issues a key with the organisation lifetime", async () => {
+    const key = await ok("POST", `/orgs/${state.org}/join-keys`, { token: state.bob, body: { label: "keys" } }, 201);
+    node = await ok("POST", "/control/v2/enroll", { body: { kind: "node", method: "join_key", join_key: key.key, name: "key-node" } }, 201);
+    assert.ok(node.key_expires_at > Date.now() / 1000 + 29 * 86_400, String(node.key_expires_at));
+    await ok("GET", "/control/v2/map", { token: node.device_token });
+  });
+
+  it("rotates a key and retires the old one", async () => {
+    await fails("POST", `/orgs/${state.org}/nodes/${node.device_id}/rotate`, { token: state.carol }, 404);
+    await fails("POST", `/orgs/${state.org}/nodes/${node.device_id}/rotate`, { token: state.bob, body: { expires_in: 0 } }, 400);
+    rotated = await ok("POST", `/orgs/${state.org}/nodes/${node.device_id}/rotate`, { token: state.bob, body: { expires_in: 3600 } });
+    assert.match(rotated.device_token, /^ftd_/);
+    assert.ok(rotated.key_expires_at > Date.now() / 1000);
+    await fails("GET", "/control/v2/map", { token: node.device_token }, 401);
+    await ok("GET", "/control/v2/map", { token: rotated.device_token });
+  });
+
+  it("refuses an expired key and takes a fresh one", async () => {
+    const short = await ok("POST", `/orgs/${state.org}/nodes/${node.device_id}/rotate`, { token: state.bob, body: { expires_in: 1 } });
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    await fails("GET", "/control/v2/map", { token: short.device_token }, 401, "device_key_expired");
+    await fails("POST", "/control/v2/report", { token: short.device_token, body: { usage: {} } }, 401, "device_key_expired");
+
+    const restored = await ok("POST", `/orgs/${state.org}/nodes/${node.device_id}/rotate`, { token: state.bob });
+    assert.ok(restored.key_expires_at > Date.now() / 1000 + 29 * 86_400);
+    await ok("GET", "/control/v2/map", { token: restored.device_token });
+    const listed = await ok("GET", `/orgs/${state.org}/nodes`, { token: state.bob });
+    assert.ok(listed.nodes.find((item) => item.id === node.device_id).key_expires_at > 0);
+
+    await ok("PATCH", `/orgs/${state.org}`, { token: state.admin, body: { device_key_days: 0 } });
+    await ok("DELETE", `/orgs/${state.org}/nodes/${node.device_id}`, { token: state.bob });
+  });
+});
+
 describe("temporary access grants (JIT)", () => {
   const base = () => `/orgs/${state.org}/networks/${state.net}/apps`;
   const app = (extra = {}) => ({

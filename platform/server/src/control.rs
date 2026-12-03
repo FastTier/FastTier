@@ -181,6 +181,8 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
         _ => return Err(bad("invalid_method")),
     }
     let org_id = s(&org, "id").to_string();
+    let key_days = i(&org, "device_key_days");
+    let key_expires_at = (key_days > 0).then(|| now() + key_days * 86_400);
 
     if method == "replace" {
         let owner = owner.as_ref().unwrap();
@@ -199,10 +201,10 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
         if is_online(&target) {
             return Err(conflict("device_online"));
         }
-        run(&app.pool, &format!("UPDATE {table} SET token_hash = ?, public_key = ?, last_seen = NULL WHERE id = ?"), p![&token_hash, &public_key, &device_id]).await?;
+        run(&app.pool, &format!("UPDATE {table} SET token_hash = ?, public_key = ?, last_seen = NULL, key_expires_at = ? WHERE id = ?"), p![&token_hash, &public_key, key_expires_at, &device_id]).await?;
         bump(&app, &org_id).await?;
         audit(&app, Some(&org_id), Some(s(owner, "id")), "device.replace", &kind, &device_id, json!({})).await?;
-        return ok(json!({ "device_id": device_id, "kind": kind, "org_id": org_id, "status": target["status"], "device_token": token }));
+        return ok(json!({ "device_id": device_id, "kind": kind, "org_id": org_id, "status": target["status"], "device_token": token, "key_expires_at": key_expires_at }));
     }
 
     crate::billing::enforce_quota(&app, &org_id, if kind == "node" { "nodes" } else { "terminals" }).await?;
@@ -211,8 +213,8 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
         let tags = join_key.as_ref().map(|k| s(k, "tags").to_string()).unwrap_or_else(|| "[]".into());
         run(
             &app.pool,
-            "INSERT INTO nodes (id, org_id, owner_user_id, name, token_hash, public_key, hardware_id, status, os, version, tags, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            p![&id, &org_id, owner.as_ref().map(|u| s(u, "id").to_string()), &name, &token_hash, &public_key, str_opt(&b, "hardware_id", 256)?.unwrap_or_default(), status, str_opt(&b, "os", 256)?.unwrap_or_default(), str_opt(&b, "version", 256)?.unwrap_or_default(), tags, now()],
+            "INSERT INTO nodes (id, org_id, owner_user_id, name, token_hash, public_key, hardware_id, status, os, version, tags, key_expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            p![&id, &org_id, owner.as_ref().map(|u| s(u, "id").to_string()), &name, &token_hash, &public_key, str_opt(&b, "hardware_id", 256)?.unwrap_or_default(), status, str_opt(&b, "os", 256)?.unwrap_or_default(), str_opt(&b, "version", 256)?.unwrap_or_default(), tags, key_expires_at, now()],
         )
         .await?;
         if let Some(key) = &join_key {
@@ -227,8 +229,8 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
         let owner = owner.as_ref().unwrap();
         run(
             &app.pool,
-            "INSERT INTO terminals (id, user_id, org_id, name, token_hash, public_key, protocol, status, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            p![&id, s(owner, "id"), &org_id, &name, &token_hash, &public_key, "wireguard", status, now()],
+            "INSERT INTO terminals (id, user_id, org_id, name, token_hash, public_key, protocol, status, key_expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            p![&id, s(owner, "id"), &org_id, &name, &token_hash, &public_key, "wireguard", status, key_expires_at, now()],
         )
         .await?;
         let requested = b["network_ids"].is_array().then(|| string_list(&b["network_ids"]));
@@ -245,7 +247,7 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
         let event = if kind == "node" { "node.enrolled" } else { "terminal.enrolled" };
         crate::webhooks::emit(&app, &org_id, event, json!({ "device_id": &id, "name": &name, "status": status }));
     }
-    let mut issued = json!({ "device_id": id, "kind": kind, "org_id": org_id, "status": status, "device_token": token });
+    let mut issued = json!({ "device_id": id, "kind": kind, "org_id": org_id, "status": status, "device_token": token, "key_expires_at": key_expires_at });
     if let Some(private_key) = wg_private_key {
         issued["wg_config"] = if status == "active" { render_wg_config(&app, &json!({ "id": id, "org_id": org_id, "node_id": null }), &private_key).await?.map_or(Value::Null, Value::String) } else { Value::Null };
         issued["wg_private_key"] = json!(private_key);
@@ -354,12 +356,22 @@ pub(crate) async fn device_auth(app: &App, headers: &HeaderMap) -> Res<Device> {
     let token = bearer(headers).ok_or_else(|| unauthorized("unauthorized"))?;
     let hash = sha256_hex(&token);
     if let Some(row) = first(&app.pool, "SELECT * FROM nodes WHERE token_hash = ?", p![&hash]).await? {
+        ensure_key_alive(&row)?;
         return Ok(Device { kind: "node", row });
     }
     if let Some(row) = first(&app.pool, "SELECT * FROM terminals WHERE token_hash = ?", p![&hash]).await? {
+        ensure_key_alive(&row)?;
         return Ok(Device { kind: "terminal", row });
     }
     Err(unauthorized("unauthorized"))
+}
+
+/// A device whose key lifetime ran out must enrol or be rotated again.
+fn ensure_key_alive(row: &Value) -> Res<()> {
+    if row["key_expires_at"].as_i64().is_some_and(|expires| expires <= now()) {
+        return Err(unauthorized("device_key_expired"));
+    }
+    Ok(())
 }
 
 async fn schedule_terminal(app: &App, terminal: &Value) -> Res<Option<String>> {

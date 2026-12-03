@@ -77,6 +77,7 @@ pub fn node_view(n: &Value) -> Value {
         "public_addrs": json_col(n, "public_addrs"), "tags": json_col(n, "tags"),
         "allow_relay": i(n, "allow_relay") != 0, "allow_terminal": i(n, "allow_terminal") != 0,
         "max_terminals": n["max_terminals"], "load": n["load"], "wg_port": n["wg_port"],
+        "key_expires_at": n["key_expires_at"],
     })
 }
 
@@ -213,6 +214,7 @@ fn terminal_view(t: &Value) -> Value {
     json!({
         "id": t["id"], "user_id": t["user_id"], "org_id": t["org_id"], "name": t["name"], "protocol": t["protocol"],
         "node_id": t["node_id"], "status": t["status"], "last_seen": t["last_seen"],
+        "key_expires_at": t["key_expires_at"],
     })
 }
 
@@ -292,4 +294,46 @@ pub async fn delete_terminal(State(app): State<App>, headers: HeaderMap, Path((o
     bump(&app, &org_id).await?;
     audit(&app, Some(&org_id), Some(s(&a.user, "id")), "terminal.delete", "terminal", &id, json!({})).await?;
     ok(json!({ "ok": true }))
+}
+
+// ------------------------------------------------------------- key rotation
+
+/// `expires_in` (seconds) wins; otherwise the organisation's lifetime applies.
+fn requested_expiry(a: &Access, b: &Value) -> Res<Option<i64>> {
+    if b["expires_in"].is_null() {
+        let days = i(&a.org, "device_key_days");
+        return Ok((days > 0).then(|| now() + days * 86_400));
+    }
+    let seconds = b["expires_in"].as_i64().filter(|n| (1..=31_536_000).contains(n)).ok_or_else(|| bad("invalid_request").msg("expires_in"))?;
+    Ok(Some(now() + seconds))
+}
+
+async fn reissue(app: &App, a: &Access, kind: &str, id: &str, expires_at: Option<i64>) -> Res<String> {
+    let token = format!("ftd_{}", random_token(32));
+    let table = if kind == "node" { "nodes" } else { "terminals" };
+    run(&app.pool, &format!("UPDATE {table} SET token_hash = ?, key_expires_at = ? WHERE id = ?"), p![sha256_hex(&token), expires_at, id]).await?;
+    bump(app, s(&a.org, "id")).await?;
+    audit(app, Some(s(&a.org, "id")), Some(s(&a.user, "id")), "device.rotate", kind, id, json!({ "expires_at": expires_at })).await?;
+    Ok(token)
+}
+
+pub async fn rotate_node(State(app): State<App>, headers: HeaderMap, Path((org, id)): Path<(String, String)>, bytes: Bytes) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, None).await?;
+    let node = get_node(&app, s(&a.org, "id"), &id).await?;
+    if !NETWORK.contains(&a.role.as_str()) && node["owner_user_id"].as_str() != Some(s(&a.user, "id")) {
+        return Err(forbidden("forbidden"));
+    }
+    let expires_at = requested_expiry(&a, &body(&bytes))?;
+    let token = reissue(&app, &a, "node", &id, expires_at).await?;
+    ok(json!({ "device_token": token, "key_expires_at": expires_at }))
+}
+
+pub async fn rotate_terminal(State(app): State<App>, headers: HeaderMap, Path((org, id)): Path<(String, String)>, bytes: Bytes) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, None).await?;
+    terminal_for(&app, &a, &id).await?;
+    let expires_at = requested_expiry(&a, &body(&bytes))?;
+    let token = reissue(&app, &a, "terminal", &id, expires_at).await?;
+    ok(json!({ "device_token": token, "key_expires_at": expires_at }))
 }

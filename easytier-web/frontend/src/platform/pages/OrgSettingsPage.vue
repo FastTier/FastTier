@@ -12,10 +12,10 @@ import { useNotify } from '../use';
 
 const router = useRouter();
 const notify = useNotify();
-const form = ref({ name: '', hidden: false, self_enroll: true, allow_pending: false, max_terminals_per_user: 3 });
+const form = ref({ name: '', hidden: false, self_enroll: true, allow_pending: false, max_terminals_per_user: 3, device_key_days: 0 });
 
 watch(currentOrg, org => {
-    if (org) form.value = { name: org.name, hidden: org.hidden, self_enroll: org.self_enroll, allow_pending: org.allow_pending, max_terminals_per_user: org.max_terminals_per_user };
+    if (org) form.value = { name: org.name, hidden: org.hidden, self_enroll: org.self_enroll, allow_pending: org.allow_pending, max_terminals_per_user: org.max_terminals_per_user, device_key_days: org.device_key_days };
 }, { immediate: true });
 
 async function save() {
@@ -41,6 +41,7 @@ async function save() {
             <div class="ft-row"><ToggleSwitch v-model="form.self_enroll" input-id="s-self" /><label for="s-self">{{ tr('orgs.self_enroll') }}</label></div>
             <div class="ft-row"><ToggleSwitch v-model="form.allow_pending" input-id="s-pend" /><label for="s-pend">{{ tr('orgs.allow_pending') }}</label></div>
             <div class="ft-field"><label>{{ tr('orgs.max_terminals') }}</label><InputNumber v-model="form.max_terminals_per_user" :min="0" fluid /></div>
+            <div class="ft-field"><label>{{ tr('orgs.device_key_days') }}</label><InputNumber v-model="form.device_key_days" :min="0" :max="3650" fluid data-testid="device-key-days" /></div>
             <div><Button type="submit" :label="tr('common.save')" :disabled="!form.name.trim()" /></div>
         </form>
     </section>
