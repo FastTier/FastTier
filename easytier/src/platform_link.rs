@@ -110,6 +110,11 @@ impl Applier for ManagerApplier {
                 let port = config["port"].as_u64().unwrap_or(if kind == "printer" { 9100 } else { 3389 }) as u16;
                 check_port(host, port).await
             }
+            ("usb", "share") => {
+                let busid = config["busid"].as_str().context("the plugin has no USB bus id")?;
+                let host = config["host"].as_str().unwrap_or_default();
+                run_usbip((!host.is_empty()).then_some(host), busid).await
+            }
             _ => anyhow::bail!("plugin {kind}/{action} is not supported by this node"),
         }
     }
@@ -205,6 +210,32 @@ async fn check_port(host: &str, port: u16) -> Result<String> {
     Ok(format!("{target} accepted a connection in {} ms", started.elapsed().as_millis()))
 }
 
+/// The USB/IP sub-command: `bind` shares a local device, `attach` takes one
+/// from another machine.
+fn usbip_args(host: Option<&str>, busid: &str) -> Vec<String> {
+    match host {
+        Some(host) => vec!["attach".into(), "-r".into(), host.into(), "-b".into(), busid.into()],
+        None => vec!["bind".into(), "-b".into(), busid.into()],
+    }
+}
+
+/// Runs `usbip` (`usbip.exe` on Windows, from usbip-win2).
+async fn run_usbip(host: Option<&str>, busid: &str) -> Result<String> {
+    let program = if cfg!(windows) { "usbip.exe" } else { "usbip" };
+    let command = usbip_args(host, busid);
+    let output = tokio::process::Command::new(program)
+        .args(&command)
+        .output()
+        .await
+        .with_context(|| format!("{program} is not installed; run `{}` by hand after installing it", command.join(" ")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        anyhow::bail!("`{program} {}` failed: {}", command.join(" "), if stderr.is_empty() { stdout } else { stderr });
+    }
+    Ok(if stdout.is_empty() { format!("`{program} {}` finished", command.join(" ")) } else { stdout })
+}
+
 /// Binds the listener, then serves it and keeps the verification keys current.
 async fn start_gateway(options: GatewayOptions, control_url: &str) -> Result<Arc<Gateway>> {
     let login_url = options.login_url.unwrap_or_else(|| format!("{}/p/gateway", control_url.trim_end_matches('/')));
@@ -274,7 +305,7 @@ pub fn spawn(options: PlatformOptions, manager: Arc<NativeInstanceManager>) -> J
 
 #[cfg(test)]
 mod tests {
-    use super::{check_port, wake_on_lan};
+    use super::{check_port, usbip_args, wake_on_lan};
     use std::time::Duration;
 
     #[tokio::test]
@@ -307,5 +338,14 @@ mod tests {
         drop(closed);
         let error = check_port("127.0.0.1", closed_port).await.unwrap_err();
         assert!(format!("{error:#}").contains("cannot connect") || format!("{error:#}").contains("did not answer"), "{error:#}");
+    }
+
+    #[test]
+    fn usbip_shares_locally_or_attaches_remotely() {
+        assert_eq!(usbip_args(None, "1-1.2"), vec!["bind".to_string(), "-b".to_string(), "1-1.2".to_string()]);
+        assert_eq!(
+            usbip_args(Some("node-b"), "2-1"),
+            vec!["attach".to_string(), "-r".to_string(), "node-b".to_string(), "-b".to_string(), "2-1".to_string()]
+        );
     }
 }

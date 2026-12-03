@@ -422,7 +422,6 @@ test('an admin wakes a machine through the plugins tab', async () => {
     await desktopRow.waitFor({ timeout: 8000 });
     await desktopRow.getByText('192.168.1.30:3389').waitFor();
     assert.equal(await desktopRow.locator('[data-testid=plugin-open]').getAttribute('href'), 'rdp://192.168.1.30:3389');
-    await shot('plugins');
 
     await desktopRow.locator('[data-testid=plugin-check]').click();
     await page.getByText('Check queued for workshop-pc.').first().waitFor();
@@ -432,6 +431,29 @@ test('an admin wakes a machine through the plugins tab', async () => {
         if (desktopJobs.length === 0) await page.waitForTimeout(100);
     }
     assert.deepEqual(desktopJobs.map(job => [job.action, job.config.protocol, job.config.port]), [['check', 'rdp', 3389]]);
+
+    await page.locator('[data-testid=plugin-kind]').click();
+    await page.getByRole('option', { name: 'USB device' }).click();
+    await page.locator('[data-testid=plugin-name]').fill('usb-stick');
+    await page.locator('[data-testid=plugin-busid]').fill('1-1.2');
+    await page.locator('[data-testid=plugin-add]').click();
+    const usbRow = page.locator('[data-testid=plugin-table] tr', { hasText: 'usb-stick' });
+    await usbRow.waitFor({ timeout: 8000 });
+    await usbRow.getByText('1-1.2').waitFor();
+    await shot('plugins');
+
+    await usbRow.locator('[data-testid=plugin-share]').click();
+    await page.getByText('Sharing usb-stick is queued.').first().waitFor();
+    let usbJobs = [];
+    for (let i = 0; i < 40 && usbJobs.length === 0; i++) {
+        usbJobs = (await pendingJobs()).filter(job => job.kind === 'usb');
+        if (usbJobs.length === 0) await page.waitForTimeout(100);
+    }
+    assert.deepEqual(usbJobs.map(job => [job.action, job.config.busid]), [['share', '1-1.2']]);
+
+    await usbRow.locator('button').last().click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
+    await usbRow.waitFor({ state: 'detached', timeout: 8000 });
 
     await desktopRow.locator('button').last().click();
     await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();

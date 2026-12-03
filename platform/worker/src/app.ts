@@ -898,7 +898,7 @@ export function createApp(deps: Deps) {
     }
     return result.ok;
   };
-  const pluginAction = (kind: string) => (kind === "wol" ? "wake" : kind === "printer" || kind === "desktop" ? "check" : null);
+  const pluginAction = (kind: string) => (kind === "wol" ? "wake" : kind === "printer" || kind === "desktop" ? "check" : kind === "usb" ? "share" : null);
   const pluginView = (r: any) => {
     const config = json(r.config, {});
     let dnsSd: any = null;
@@ -929,7 +929,7 @@ export function createApp(deps: Deps) {
     const network = await getNetwork(org.id, c.req.param("id"));
     const body = await c.req.json().catch(() => ({}));
     const kind = str(body, "kind", { required: true, max: 32 })!;
-    if (kind !== "wol" && kind !== "printer" && kind !== "desktop") throw bad("invalid_kind");
+    if (kind !== "wol" && kind !== "printer" && kind !== "desktop" && kind !== "usb") throw bad("invalid_kind");
     const name = str(body, "name", { required: true, max: 120 })!;
     const nodeId = str(body, "node_id", { required: true, max: 64 })!;
     if (!(await one(db, "SELECT 1 FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.node_id = ? AND x.network_id = ? AND n.org_id = ?", nodeId, network.id, org.id))) {

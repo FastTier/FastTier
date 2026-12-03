@@ -21,7 +21,7 @@
     "input": { "kind": "printer", "name": "p", "config": { "host": "a b" } },
     "expect": { "error": "invalid_host" } },
   { "name": "an unknown kind is refused", "op": "plugins.config",
-    "input": { "kind": "usb", "name": "x", "config": {} },
+    "input": { "kind": "camera", "name": "x", "config": {} },
     "expect": { "error": "invalid_kind" } },
   { "name": "printer DNS-SD record escapes the instance label", "op": "plugins.dns_sd",
     "input": { "name": "Office. Printer", "protocol": "ipp", "host": "printer.lan", "port": 631 },
@@ -44,5 +44,14 @@
     "expect": { "ok": { "protocol": "rdp", "address": "pc.lan:3389", "uri": "rdp://pc.lan:3389" } } },
   { "name": "desktop link brackets an IPv6 address", "op": "plugins.desktop",
     "input": { "protocol": "vnc", "host": "::1", "port": 5900 },
-    "expect": { "ok": { "protocol": "vnc", "address": "[::1]:5900", "uri": "vnc://[::1]:5900" } } }
+    "expect": { "ok": { "protocol": "vnc", "address": "[::1]:5900", "uri": "vnc://[::1]:5900" } } },
+  { "name": "usb config exports the device on this node", "op": "plugins.config",
+    "input": { "kind": "usb", "name": "stick", "config": { "busid": "1-1.2" } },
+    "expect": { "ok": { "busid": "1-1.2", "host": "" } } },
+  { "name": "usb config attaches a device from another node", "op": "plugins.config",
+    "input": { "kind": "usb", "name": "stick", "config": { "busid": "2-1", "host": "node-b.lan" } },
+    "expect": { "ok": { "busid": "2-1", "host": "node-b.lan" } } },
+  { "name": "usb config needs a bus id", "op": "plugins.config",
+    "input": { "kind": "usb", "name": "stick", "config": { "busid": "1" } },
+    "expect": { "error": "invalid_busid" } }
 ]

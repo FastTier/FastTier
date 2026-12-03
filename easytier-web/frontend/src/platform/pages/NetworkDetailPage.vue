@@ -45,13 +45,14 @@ const appForm = ref({ node_id: '', host: '', scheme: 'http', target_ip: '', targ
 const appRequires = ['public', 'login', 'org', 'rules'];
 const plugins = ref<Plugin[]>([]);
 const pluginForm = ref({
-    kind: 'wol' as 'wol' | 'printer' | 'desktop', node_id: '', name: '', mac: '', host: '',
+    kind: 'wol' as 'wol' | 'printer' | 'desktop' | 'usb', node_id: '', name: '', mac: '', host: '', busid: '',
     protocol: 'raw' as 'raw' | 'ipp' | 'rdp' | 'vnc', display_name: '',
 });
 const pluginKinds = computed(() => [
     { value: 'wol', label: tr('plugins.kind_wol') },
     { value: 'printer', label: tr('plugins.kind_printer') },
     { value: 'desktop', label: tr('plugins.kind_desktop') },
+    { value: 'usb', label: tr('plugins.kind_usb') },
 ]);
 const pluginProtocols = computed(() => pluginForm.value.kind === 'desktop'
     ? [{ value: 'rdp', label: tr('plugins.rdp') }, { value: 'vnc', label: tr('plugins.vnc') }]
@@ -62,7 +63,9 @@ watch(() => pluginForm.value.kind, (kind) => {
 const pluginReady = computed(() => {
     const f = pluginForm.value;
     if (!f.node_id || !f.name.trim()) return false;
-    return f.kind === 'wol' ? !!f.mac.trim() : !!f.host.trim();
+    if (f.kind === 'wol') return !!f.mac.trim();
+    if (f.kind === 'usb') return !!f.busid.trim();
+    return !!f.host.trim();
 });
 const dnsForm = ref({ name: '', type: 'A', value: '', ttl: 300 });
 const dnsTypes = ['A', 'AAAA', 'CNAME', 'TXT', 'SRV', 'MX'];
@@ -183,10 +186,12 @@ async function addPlugin() {
     const f = pluginForm.value;
     const config = f.kind === 'wol'
         ? { mac: f.mac.trim() }
-        : { host: f.host.trim(), protocol: f.protocol, ...(f.display_name.trim() ? { display_name: f.display_name.trim() } : {}) };
+        : f.kind === 'usb'
+            ? { busid: f.busid.trim(), ...(f.host.trim() ? { host: f.host.trim() } : {}) }
+            : { host: f.host.trim(), protocol: f.protocol, ...(f.display_name.trim() ? { display_name: f.display_name.trim() } : {}) };
     try {
         await api.createPlugin(orgId.value, id.value, { node_id: f.node_id, kind: f.kind, name: f.name.trim(), config });
-        pluginForm.value = { ...f, name: '', mac: '', host: '', display_name: '' };
+        pluginForm.value = { ...f, name: '', mac: '', host: '', busid: '', display_name: '' };
         notify.ok(tr('common.created'));
         await load();
     } catch (error) { notify.fail(error); }
@@ -195,18 +200,20 @@ async function addPlugin() {
 async function runPlugin(item: Plugin) {
     try {
         await api.runPlugin(orgId.value, id.value, item.id);
-        notify.ok(tr(item.kind === 'wol' ? 'plugins.woken' : 'plugins.checking', { name: item.name }));
+        notify.ok(tr(item.kind === 'wol' ? 'plugins.woken' : item.kind === 'usb' ? 'plugins.sharing' : 'plugins.checking', { name: item.name }));
     } catch (error) { notify.fail(error); }
 }
 
-const PLUGIN_KIND_KEY = { wol: 'plugins.kind_wol', printer: 'plugins.kind_printer', desktop: 'plugins.kind_desktop' } as const;
+const PLUGIN_KIND_KEY = { wol: 'plugins.kind_wol', printer: 'plugins.kind_printer', desktop: 'plugins.kind_desktop', usb: 'plugins.kind_usb' } as const;
 
 function pluginKind(item: Plugin) {
     return tr(PLUGIN_KIND_KEY[item.kind]);
 }
 
 function pluginTarget(item: Plugin) {
-    return item.kind === 'wol' ? item.config.mac ?? '' : `${item.config.host}:${item.config.port}`;
+    if (item.kind === 'wol') return item.config.mac ?? '';
+    if (item.kind === 'usb') return item.config.host ? `${item.config.busid}@${item.config.host}` : item.config.busid ?? '';
+    return `${item.config.host}:${item.config.port}`;
 }
 
 async function togglePlugin(item: Plugin) {
@@ -387,6 +394,10 @@ function removeDns(record: DnsRecord) {
                         </div>
                         <div class="ft-row">
                             <InputText v-if="pluginForm.kind === 'wol'" v-model="pluginForm.mac" data-testid="plugin-mac" :placeholder="tr('plugins.mac')" class="ft-mono" />
+                            <template v-else-if="pluginForm.kind === 'usb'">
+                                <InputText v-model="pluginForm.busid" data-testid="plugin-busid" :placeholder="tr('plugins.busid')" class="ft-mono" />
+                                <InputText v-model="pluginForm.host" data-testid="plugin-host" :placeholder="tr('plugins.host_from')" class="ft-mono" />
+                            </template>
                             <template v-else>
                                 <InputText v-model="pluginForm.host" data-testid="plugin-host" :placeholder="tr('plugins.host')" class="ft-mono" />
                                 <Select v-model="pluginForm.protocol" data-testid="plugin-protocol" :options="pluginProtocols" option-label="label" option-value="value" :aria-label="tr('plugins.protocol')" />
@@ -411,8 +422,8 @@ function removeDns(record: DnsRecord) {
                             <td style="white-space: nowrap">
                                 <a v-if="item.desktop" :href="item.desktop.uri" data-testid="plugin-open" class="ft-mono"
                                     style="font-size: 12px; margin-right: 8px">{{ tr('plugins.open') }}</a>
-                                <Button v-if="can.network()" size="small" :label="tr(item.kind === 'wol' ? 'plugins.wake' : 'plugins.check')"
-                                    :data-testid="item.kind === 'wol' ? 'plugin-wake' : 'plugin-check'" :disabled="!item.enabled" @click="runPlugin(item)" />
+                                <Button v-if="can.network()" size="small" :label="tr(item.kind === 'wol' ? 'plugins.wake' : item.kind === 'usb' ? 'plugins.share' : 'plugins.check')"
+                                    :data-testid="item.kind === 'wol' ? 'plugin-wake' : item.kind === 'usb' ? 'plugin-share' : 'plugin-check'" :disabled="!item.enabled" @click="runPlugin(item)" />
                                 <Button v-if="can.network()" size="small" text :label="tr(item.enabled ? 'common.disable' : 'common.enable')" @click="togglePlugin(item)" />
                                 <Button v-if="can.network()" icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removePlugin(item)" />
                             </td>

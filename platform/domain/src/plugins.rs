@@ -18,13 +18,14 @@ pub struct ConfigRequest {
     pub config: Value,
 }
 
-pub const KINDS: &[&str] = &["wol", "printer", "desktop"];
+pub const KINDS: &[&str] = &["wol", "printer", "desktop", "usb"];
 
 /// The action a plugin runs when the console does not name one.
 pub fn default_action(kind: &str) -> Option<&'static str> {
     match kind {
         "wol" => Some("wake"),
         "printer" | "desktop" => Some("check"),
+        "usb" => Some("share"),
         _ => None,
     }
 }
@@ -39,6 +40,7 @@ pub fn config(r: &ConfigRequest) -> Result<Value, String> {
         "wol" => wol(&r.config),
         "printer" => printer(&r.name, &r.config),
         "desktop" => desktop_config(&r.name, &r.config),
+        "usb" => usb(&r.config),
         _ => Err("invalid_kind".into()),
     }
 }
@@ -136,6 +138,24 @@ fn desktop_config(name: &str, config: &Value) -> Result<Value, String> {
     }))
 }
 
+/// `{ "busid", "host" }`: export the device on this node, or attach one from
+/// another machine over USB/IP.
+fn usb(config: &Value) -> Result<Value, String> {
+    let busid = text(config, "busid").map(str::trim).unwrap_or_default();
+    let shaped = !busid.is_empty()
+        && busid.len() <= 32
+        && busid.contains('-')
+        && busid.chars().all(|ch| ch.is_ascii_digit() || matches!(ch, '-' | '.'));
+    if !shaped {
+        return Err("invalid_busid".into());
+    }
+    let host = match text(config, "host").map(str::trim) {
+        None | Some("") => String::new(),
+        Some(_) => host(config)?,
+    };
+    Ok(json!({ "busid": busid, "host": host }))
+}
+
 fn truncate(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
@@ -222,7 +242,7 @@ mod tests {
         assert_eq!(out, json!({ "mac": "aabbccddee01", "broadcast": "255.255.255.255", "port": 9 }));
         assert!(cfg("wol", "desk", json!({ "mac": "zz" })).is_err());
         assert!(cfg("wol", "desk", json!({ "mac": "aabbccddee01", "port": 9100.5 })).is_err());
-        assert!(cfg("usb", "x", json!({})).unwrap_err().starts_with("invalid_kind"));
+        assert!(cfg("camera", "x", json!({})).unwrap_err().starts_with("invalid_kind"));
     }
 
     #[test]
@@ -276,10 +296,21 @@ mod tests {
     }
 
     #[test]
+    fn usb_config_exports_or_attaches() {
+        let local = cfg("usb", "stick", json!({ "busid": "1-1.2" })).unwrap();
+        assert_eq!(local, json!({ "busid": "1-1.2", "host": "" }));
+        let remote = cfg("usb", "stick", json!({ "busid": "2-1", "host": "node-b.lan" })).unwrap();
+        assert_eq!(remote, json!({ "busid": "2-1", "host": "node-b.lan" }));
+        assert!(cfg("usb", "stick", json!({ "busid": "1" })).unwrap_err().starts_with("invalid_busid"));
+        assert!(cfg("usb", "stick", json!({ "busid": "1-1", "host": "a b" })).unwrap_err().starts_with("invalid_host"));
+    }
+
+    #[test]
     fn actions_match_their_kind() {
         assert!(action_allowed("wol", "wake"));
         assert!(action_allowed("printer", "check"));
         assert!(action_allowed("desktop", "check"));
+        assert!(action_allowed("usb", "share"));
         assert!(!action_allowed("printer", "wake"));
         assert!(!action_allowed("wol", "check"));
     }

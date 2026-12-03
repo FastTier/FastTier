@@ -55,11 +55,16 @@ strings.
 |---|---|---|---|
 | `wol` | `{mac, broadcast?, port?}` | `wake` | Sends the magic packet to `<broadcast>:<port>` (default `255.255.255.255:9`). |
 | `printer` | `{host, protocol?: raw \| ipp, port?, display_name?}` | `check` | Opens `host:port` (default `9100` raw, `631` IPP) and reports how long it took. |
+| `desktop` | `{host, protocol?: rdp \| vnc, port?, display_name?}` | `check` | Opens `host:port` (default `3389` RDP, `5900` VNC); the console shows an `rdp://` or `vnc://` link. |
+| `usb` | `{busid, host?}` | `share` | Runs `usbip bind -b <busid>` to export a local device, or `usbip attach -r <host> -b <busid>` when `host` is set. Needs `usbip` (Linux) or `usbip.exe` (usbip-win2). |
 
 A printer also carries the DNS-SD records that publish it — `_pdl-datastream._tcp`
 for raw, `_ipp._tcp` for IPP, with the pointer, service, target and TXT strings in
 `dns_sd`. The console shows the fully qualified instance name next to the
 address, so it can be copied into a LAN discovery service.
+
+The `usb` job reports the tool's own message, including "not installed", so a
+node without USB/IP says so instead of failing silently.
 
 ## Access gateway
 

@@ -591,7 +591,7 @@ describe("plugins (WOL)", () => {
   const plugin = (extra = {}) => ({ node_id: state.nodeA.device_id, kind: "wol", name: "desk-pc", config: { mac: "AA-BB-CC-DD-EE-01" }, ...extra });
 
   it("validates the request", async () => {
-    await fails("POST", base(), { token: state.bob, body: plugin({ kind: "usb" }) }, 400, "invalid_kind");
+    await fails("POST", base(), { token: state.bob, body: plugin({ kind: "camera" }) }, 400, "invalid_kind");
     await fails("POST", base(), { token: state.bob, body: plugin({ config: { mac: "zz" } }) }, 400, "invalid_mac");
     await fails("POST", base(), { token: state.bob, body: plugin({ config: { mac: "aa-bb-cc-dd-ee-ff", broadcast: "300.1.1.1" } }) }, 400);
     await fails("POST", base(), { token: state.bob, body: plugin({ config: { mac: "aa-bb-cc-dd-ee-ff", port: 0 } }) }, 400);
@@ -693,6 +693,31 @@ describe("plugins (remote desktop)", () => {
     const queued = pending.networks[0].jobs.find((item) => item.id === job.id);
     assert.deepEqual([queued.kind, queued.action, queued.config.port], ["desktop", "check", 3389]);
     await ok("POST", `/control/v2/jobs/${job.id}`, { token: state.nodeA.device_token, body: { status: "done", detail: "accepted in 3 ms" } });
+    await ok("DELETE", `${base()}/${created.id}`, { token: state.bob });
+  });
+});
+
+describe("plugins (USB/IP)", () => {
+  const base = () => `/orgs/${state.org}/networks/${state.net}/plugins`;
+  const usb = (extra = {}) => ({ node_id: state.nodeA.device_id, kind: "usb", name: "usb-stick", config: { busid: "1-1.2" }, ...extra });
+
+  it("validates the USB config", async () => {
+    await fails("POST", base(), { token: state.bob, body: usb({ config: { busid: "1" } }) }, 400, "invalid_busid");
+    await fails("POST", base(), { token: state.bob, body: usb({ config: { busid: "1-1", host: "a b" } }) }, 400, "invalid_host");
+  });
+
+  it("queues a share job with the bus id", async () => {
+    const created = await ok("POST", base(), { token: state.bob, body: usb() }, 201);
+    const listed = await ok("GET", base(), { token: state.bob });
+    const row = listed.plugins.find((plugin) => plugin.id === created.id);
+    assert.deepEqual(row.config, { busid: "1-1.2", host: "" });
+
+    const job = await ok("POST", `${base()}/${created.id}/run`, { token: state.bob, body: {} });
+    const pending = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    const queued = pending.networks[0].jobs.find((item) => item.id === job.id);
+    assert.deepEqual([queued.kind, queued.action, queued.config.busid], ["usb", "share", "1-1.2"]);
+    await fails("POST", `${base()}/${created.id}/run`, { token: state.bob, body: { action: "wake" } }, 400, "invalid_action");
+    await ok("POST", `/control/v2/jobs/${job.id}`, { token: state.nodeA.device_token, body: { status: "failed", detail: "usbip.exe is not installed" } });
     await ok("DELETE", `${base()}/${created.id}`, { token: state.bob });
   });
 });
