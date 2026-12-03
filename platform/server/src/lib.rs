@@ -41,6 +41,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0008_plugins.sql", include_str!("../../migrations/0008_plugins.sql")),
     ("0009_totp.sql", include_str!("../../migrations/0009_totp.sql")),
     ("0010_api_tokens.sql", include_str!("../../migrations/0010_api_tokens.sql")),
+    ("0011_access_grants.sql", include_str!("../../migrations/0011_access_grants.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -116,6 +117,8 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/networks/{id}/forwards/{fid}", delete(n::delete_forward))
         .route("/orgs/{org}/networks/{id}/apps", get(g::list_apps).post(g::create_app))
         .route("/orgs/{org}/networks/{id}/apps/{aid}", patch(g::patch_app).delete(g::delete_app))
+        .route("/orgs/{org}/networks/{id}/apps/{aid}/grants", get(g::list_grants).post(g::create_grant))
+        .route("/orgs/{org}/networks/{id}/apps/{aid}/grants/{gid}", delete(g::delete_grant))
         .route("/orgs/{org}/networks/{id}/plugins", get(pl::list_plugins).post(pl::create_plugin))
         .route("/orgs/{org}/networks/{id}/plugins/{pid}", patch(pl::patch_plugin).delete(pl::delete_plugin))
         .route("/orgs/{org}/networks/{id}/plugins/{pid}/run", post(pl::run_plugin))

@@ -12,6 +12,7 @@ import TabPanels from 'primevue/tabpanels';
 import Tabs from 'primevue/tabs';
 import Textarea from 'primevue/textarea';
 import { api, type DnsRecord, type Forward, type GatewayApp, type Network, type NodeInfo, type Plugin, type Route } from '../api';
+import AppGrantsDialog from '../components/AppGrantsDialog.vue';
 import { can, currentOrg } from '../session';
 import { tr, type MessageKey } from '../i18n';
 import { useConfirmDelete, useNotify } from '../use';
@@ -43,6 +44,8 @@ const memberNodes = computed(() => (network.value?.members ?? []).filter(member 
 const apps = ref<GatewayApp[]>([]);
 const appForm = ref({ node_id: '', host: '', scheme: 'http', target_ip: '', target_port: null as number | null, require: 'login', roles: '', emails: '', email_domains: '', label: '' });
 const appRequires = ['public', 'login', 'org', 'rules'];
+const grantsOpen = ref(false);
+const grantsApp = ref<GatewayApp | null>(null);
 const plugins = ref<Plugin[]>([]);
 const pluginForm = ref({
     kind: 'wol' as 'wol' | 'printer' | 'desktop' | 'usb', node_id: '', name: '', mac: '', host: '', busid: '',
@@ -174,6 +177,11 @@ async function toggleApp(item: GatewayApp) {
         await api.updateApp(orgId.value, id.value, item.id, { enabled: !item.enabled });
         await load();
     } catch (error) { notify.fail(error); }
+}
+
+function openGrants(item: GatewayApp) {
+    grantsApp.value = item;
+    grantsOpen.value = true;
 }
 
 function removeApp(item: GatewayApp) {
@@ -378,6 +386,7 @@ function removeDns(record: DnsRecord) {
                             <td>{{ tr(`apps.require_${item.policy.require}` as MessageKey) }}</td>
                             <td><span class="ft-tag" :class="item.enabled ? 'ok' : 'warn'">{{ tr(item.enabled ? 'common.active' : 'common.disabled') }}</span></td>
                             <td style="white-space: nowrap">
+                                <Button v-if="can.network()" size="small" text :label="tr('apps.grants')" data-testid="app-grants" @click="openGrants(item)" />
                                 <Button v-if="can.network()" size="small" text :label="tr(item.enabled ? 'common.disable' : 'common.enable')" @click="toggleApp(item)" />
                                 <Button v-if="can.network()" icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removeApp(item)" />
                             </td>
@@ -451,4 +460,5 @@ function removeDns(record: DnsRecord) {
             </TabPanels>
         </Tabs>
     </section>
+    <AppGrantsDialog v-model:visible="grantsOpen" :org-id="orgId" :network-id="id" :app="grantsApp" />
 </template>

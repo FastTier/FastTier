@@ -816,7 +816,7 @@ export function createApp(deps: Deps) {
     };
   };
 
-  const appPolicy = (row: any) => ({ require: row.require, roles: json(row.roles), emails: json(row.emails), email_domains: json(row.email_domains) });
+  const appPolicy = (row: any, grants: any[] = []) => ({ require: row.require, roles: json(row.roles), emails: json(row.emails), email_domains: json(row.email_domains), grants });
   const appView = (r: any) => ({
     id: r.id, network_id: r.network_id, node_id: r.node_id, host: r.host, scheme: r.scheme, target_ip: r.target_ip,
     target_port: r.target_port, label: r.label, policy: appPolicy(r), enabled: !!r.enabled, created_at: r.created_at,
@@ -884,8 +884,54 @@ export function createApp(deps: Deps) {
     const network = await getNetwork(org.id, c.req.param("id"));
     const res = await exec(db, "DELETE FROM gateway_apps WHERE id = ? AND network_id = ?", c.req.param("aid"), network.id);
     if (!res.meta.changes) throw notFound();
+    await exec(db, "DELETE FROM access_grants WHERE app_id = ?", c.req.param("aid"));
     await bump(org.id);
     await audit(org.id, user.id, "app.delete", "gateway_app", c.req.param("aid"));
+    return c.json({ ok: true });
+  });
+
+  const emailOk = (email: string) => {
+    const parts = email.split("@");
+    return parts.length === 2 && parts[0].length > 0 && parts[1].includes(".") && !parts[1].startsWith(".") && !parts[1].endsWith(".") && !/\s/.test(email) && email.length <= 254;
+  };
+  const grantView = (r: any) => ({ id: r.id, email: r.email, expires_at: r.expires_at, created_at: r.created_at });
+
+  api.get("/orgs/:org/networks/:id/apps/:aid/grants", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"));
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const rows = await many(db, "SELECT * FROM access_grants WHERE app_id = ? AND org_id = ? AND expires_at > ? ORDER BY expires_at", c.req.param("aid"), org.id, now());
+    return c.json({ grants: rows.map(grantView) });
+  });
+
+  api.post("/orgs/:org/networks/:id/apps/:aid/grants", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    if (!(await one(db, "SELECT 1 FROM gateway_apps WHERE id = ? AND network_id = ?", c.req.param("aid"), network.id))) throw notFound();
+    const body = await c.req.json().catch(() => ({}));
+    const email = str(body, "email", { required: true, max: 254 })!.toLowerCase();
+    if (!emailOk(email)) throw bad("invalid_email");
+    const hours = Number(body.hours ?? 0);
+    if (!Number.isInteger(hours) || hours < 1 || hours > 720) throw bad("invalid_request", "hours");
+    const expiresAt = now() + hours * 3600;
+    const grantId = uuid();
+    await exec(db, "DELETE FROM access_grants WHERE app_id = ? AND email = ?", c.req.param("aid"), email);
+    await exec(
+      db,
+      "INSERT INTO access_grants (id, org_id, app_id, email, expires_at, created_by, created_at) VALUES (?,?,?,?,?,?,?)",
+      grantId, org.id, c.req.param("aid"), email, expiresAt, user.id, now(),
+    );
+    await bump(org.id);
+    await audit(org.id, user.id, "app.grant", "gateway_app", c.req.param("aid"), { email, expires_at: expiresAt });
+    return c.json({ id: grantId, email, expires_at: expiresAt }, 201);
+  });
+
+  api.delete("/orgs/:org/networks/:id/apps/:aid/grants/:gid", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const res = await exec(db, "DELETE FROM access_grants WHERE id = ? AND app_id = ? AND org_id = ?", c.req.param("gid"), c.req.param("aid"), org.id);
+    if (!res.meta.changes) throw notFound();
+    await bump(org.id);
+    await audit(org.id, user.id, "app.ungrant", "gateway_app", c.req.param("aid"), { grant: c.req.param("gid") });
     return c.json({ ok: true });
   });
 
@@ -1011,7 +1057,8 @@ export function createApp(deps: Deps) {
     if (!row) throw notFound("app_not_found");
     if (row.require === "public") throw bad("app_is_public");
     const role = (await one<{ role: string }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", row.org_id, user.id))?.role ?? null;
-    const decision = call<{ allow: boolean; reason: string }>("access.evaluate", { policy: appPolicy(row), subject: { email: user.email, role } });
+    const grants = await many<any>(db, "SELECT email, expires_at FROM access_grants WHERE app_id = ? AND expires_at > ?", row.id, now());
+    const decision = call<{ allow: boolean; reason: string }>("access.evaluate", { policy: appPolicy(row, grants), subject: { email: user.email, role }, now: now() });
     if (!decision.allow) throw new HttpError(403, "access_denied", decision.reason);
     const { privateKey } = await signingKey();
     const issued = now();
@@ -2128,13 +2175,16 @@ export function createApp(deps: Deps) {
             device.id, network.id,
           )
         ).map((r) => ({ id: r.id, action: r.action, kind: r.kind, config: json(r.config, {}) }));
-        entry.apps = (
-          await many<any>(
-            db,
-            "SELECT id, host, scheme, target_ip, target_port, require, roles, emails, email_domains FROM gateway_apps WHERE network_id = ? AND node_id = ? AND enabled = 1 ORDER BY created_at",
-            network.id, device.id,
-          )
-        ).map((r) => ({ id: r.id, host: r.host, scheme: r.scheme, target_ip: r.target_ip, target_port: r.target_port, policy: appPolicy(r) }));
+        const apps: any[] = [];
+        for (const r of await many<any>(
+          db,
+          "SELECT id, host, scheme, target_ip, target_port, require, roles, emails, email_domains FROM gateway_apps WHERE network_id = ? AND node_id = ? AND enabled = 1 ORDER BY created_at",
+          network.id, device.id,
+        )) {
+          const grants = await many<any>(db, "SELECT email, expires_at FROM access_grants WHERE app_id = ? AND expires_at > ?", r.id, now());
+          apps.push({ id: r.id, host: r.host, scheme: r.scheme, target_ip: r.target_ip, target_port: r.target_port, policy: appPolicy(r, grants) });
+        }
+        entry.apps = apps;
       }
       networks.push(entry);
     }

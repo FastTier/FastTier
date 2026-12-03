@@ -1,36 +1,261 @@
 [
-  { "name": "keypair from a fixed seed", "op": "jwt.keypair",
-    "input": { "seed": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=" },
-    "expect": { "ok": { "private_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=", "public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw", "kid": "ea4a6c63e29c520a" } } },
-  { "name": "sign matches an independent Ed25519 implementation", "op": "jwt.sign",
-    "input": { "private_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=", "claims": { "sub": "u1", "aud": "app.example.com", "exp": 200 } },
-    "expect": { "ok": { "token": "eyJhbGciOiJFZERTQSIsImtpZCI6ImVhNGE2YzYzZTI5YzUyMGEiLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhcHAuZXhhbXBsZS5jb20iLCJleHAiOjIwMCwic3ViIjoidTEifQ.qKnbzCk1inMpKkkaobvetwcWljgOLZlf2ZG3sRFwqx1jd6pxZ8wf4tqhy4miBmG7Z06Cc-plA7a4l_GLx95FDg" } } },
-  { "name": "verify accepts a valid token", "op": "jwt.verify",
-    "input": { "token": "eyJhbGciOiJFZERTQSIsImtpZCI6ImVhNGE2YzYzZTI5YzUyMGEiLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhcHAuZXhhbXBsZS5jb20iLCJleHAiOjIwMCwic3ViIjoidTEifQ.qKnbzCk1inMpKkkaobvetwcWljgOLZlf2ZG3sRFwqx1jd6pxZ8wf4tqhy4miBmG7Z06Cc-plA7a4l_GLx95FDg",
-      "keys": [{ "kid": "ea4a6c63e29c520a", "x": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw" }], "now": 100, "audience": "app.example.com" },
-    "expect": { "ok": { "claims": { "aud": "app.example.com", "exp": 200, "sub": "u1" } } } },
-  { "name": "verify rejects an expired token", "op": "jwt.verify",
-    "input": { "token": "eyJhbGciOiJFZERTQSIsImtpZCI6ImVhNGE2YzYzZTI5YzUyMGEiLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhcHAuZXhhbXBsZS5jb20iLCJleHAiOjIwMCwic3ViIjoidTEifQ.qKnbzCk1inMpKkkaobvetwcWljgOLZlf2ZG3sRFwqx1jd6pxZ8wf4tqhy4miBmG7Z06Cc-plA7a4l_GLx95FDg",
-      "keys": [{ "kid": "ea4a6c63e29c520a", "x": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw" }], "now": 200 },
-    "expect": { "error": "token expired" } },
-  { "name": "verify rejects another audience", "op": "jwt.verify",
-    "input": { "token": "eyJhbGciOiJFZERTQSIsImtpZCI6ImVhNGE2YzYzZTI5YzUyMGEiLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhcHAuZXhhbXBsZS5jb20iLCJleHAiOjIwMCwic3ViIjoidTEifQ.qKnbzCk1inMpKkkaobvetwcWljgOLZlf2ZG3sRFwqx1jd6pxZ8wf4tqhy4miBmG7Z06Cc-plA7a4l_GLx95FDg",
-      "keys": [{ "kid": "ea4a6c63e29c520a", "x": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw" }], "now": 100, "audience": "evil.example.com" },
-    "expect": { "error": "wrong audience" } },
-  { "name": "jwks publishes OKP keys", "op": "jwt.jwks",
-    "input": { "keys": [{ "kid": "ea4a6c63e29c520a", "x": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw" }] },
-    "expect": { "ok": { "keys": [{ "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "kid": "ea4a6c63e29c520a", "x": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw" }] } } },
-  { "name": "org policy denies a non-member", "op": "access.evaluate",
-    "input": { "policy": { "require": "org" }, "subject": { "email": "a@x.io", "role": null } },
-    "expect": { "ok": { "allow": false, "reason": "not_a_member" } } },
-  { "name": "rules policy matches an email domain", "op": "access.evaluate",
-    "input": { "policy": { "require": "rules", "email_domains": ["x.io"] }, "subject": { "email": "B@X.io", "role": "member" } },
-    "expect": { "ok": { "allow": true, "reason": "rule" } } },
-  { "name": "rules policy rejects a different role", "op": "access.evaluate",
-    "input": { "policy": { "require": "rules", "roles": ["admin"] }, "subject": { "email": "a@x.io", "role": "member" } },
-    "expect": { "ok": { "allow": false, "reason": "no_rule_matched" } } },
-  { "name": "host is lower-cased", "op": "access.host",
-    "input": { "host": " App.Example.COM " }, "expect": { "ok": { "host": "app.example.com" } } },
-  { "name": "single-label host is rejected", "op": "access.host",
-    "input": { "host": "localhost" }, "expect": { "error": "invalid host" } }
+  {
+    "name": "keypair from a fixed seed",
+    "op": "jwt.keypair",
+    "input": {
+      "seed": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
+    },
+    "expect": {
+      "ok": {
+        "private_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+        "public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+        "kid": "ea4a6c63e29c520a"
+      }
+    }
+  },
+  {
+    "name": "sign matches an independent Ed25519 implementation",
+    "op": "jwt.sign",
+    "input": {
+      "private_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+      "claims": {
+        "sub": "u1",
+        "aud": "app.example.com",
+        "exp": 200
+      }
+    },
+    "expect": {
+      "ok": {
+        "token": "eyJhbGciOiJFZERTQSIsImtpZCI6ImVhNGE2YzYzZTI5YzUyMGEiLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhcHAuZXhhbXBsZS5jb20iLCJleHAiOjIwMCwic3ViIjoidTEifQ.qKnbzCk1inMpKkkaobvetwcWljgOLZlf2ZG3sRFwqx1jd6pxZ8wf4tqhy4miBmG7Z06Cc-plA7a4l_GLx95FDg"
+      }
+    }
+  },
+  {
+    "name": "verify accepts a valid token",
+    "op": "jwt.verify",
+    "input": {
+      "token": "eyJhbGciOiJFZERTQSIsImtpZCI6ImVhNGE2YzYzZTI5YzUyMGEiLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhcHAuZXhhbXBsZS5jb20iLCJleHAiOjIwMCwic3ViIjoidTEifQ.qKnbzCk1inMpKkkaobvetwcWljgOLZlf2ZG3sRFwqx1jd6pxZ8wf4tqhy4miBmG7Z06Cc-plA7a4l_GLx95FDg",
+      "keys": [
+        {
+          "kid": "ea4a6c63e29c520a",
+          "x": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw"
+        }
+      ],
+      "now": 100,
+      "audience": "app.example.com"
+    },
+    "expect": {
+      "ok": {
+        "claims": {
+          "aud": "app.example.com",
+          "exp": 200,
+          "sub": "u1"
+        }
+      }
+    }
+  },
+  {
+    "name": "verify rejects an expired token",
+    "op": "jwt.verify",
+    "input": {
+      "token": "eyJhbGciOiJFZERTQSIsImtpZCI6ImVhNGE2YzYzZTI5YzUyMGEiLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhcHAuZXhhbXBsZS5jb20iLCJleHAiOjIwMCwic3ViIjoidTEifQ.qKnbzCk1inMpKkkaobvetwcWljgOLZlf2ZG3sRFwqx1jd6pxZ8wf4tqhy4miBmG7Z06Cc-plA7a4l_GLx95FDg",
+      "keys": [
+        {
+          "kid": "ea4a6c63e29c520a",
+          "x": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw"
+        }
+      ],
+      "now": 200
+    },
+    "expect": {
+      "error": "token expired"
+    }
+  },
+  {
+    "name": "verify rejects another audience",
+    "op": "jwt.verify",
+    "input": {
+      "token": "eyJhbGciOiJFZERTQSIsImtpZCI6ImVhNGE2YzYzZTI5YzUyMGEiLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhcHAuZXhhbXBsZS5jb20iLCJleHAiOjIwMCwic3ViIjoidTEifQ.qKnbzCk1inMpKkkaobvetwcWljgOLZlf2ZG3sRFwqx1jd6pxZ8wf4tqhy4miBmG7Z06Cc-plA7a4l_GLx95FDg",
+      "keys": [
+        {
+          "kid": "ea4a6c63e29c520a",
+          "x": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw"
+        }
+      ],
+      "now": 100,
+      "audience": "evil.example.com"
+    },
+    "expect": {
+      "error": "wrong audience"
+    }
+  },
+  {
+    "name": "jwks publishes OKP keys",
+    "op": "jwt.jwks",
+    "input": {
+      "keys": [
+        {
+          "kid": "ea4a6c63e29c520a",
+          "x": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw"
+        }
+      ]
+    },
+    "expect": {
+      "ok": {
+        "keys": [
+          {
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "alg": "EdDSA",
+            "use": "sig",
+            "kid": "ea4a6c63e29c520a",
+            "x": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "org policy denies a non-member",
+    "op": "access.evaluate",
+    "input": {
+      "policy": {
+        "require": "org"
+      },
+      "subject": {
+        "email": "a@x.io",
+        "role": null
+      }
+    },
+    "expect": {
+      "ok": {
+        "allow": false,
+        "reason": "not_a_member"
+      }
+    }
+  },
+  {
+    "name": "rules policy matches an email domain",
+    "op": "access.evaluate",
+    "input": {
+      "policy": {
+        "require": "rules",
+        "email_domains": [
+          "x.io"
+        ]
+      },
+      "subject": {
+        "email": "B@X.io",
+        "role": "member"
+      }
+    },
+    "expect": {
+      "ok": {
+        "allow": true,
+        "reason": "rule"
+      }
+    }
+  },
+  {
+    "name": "rules policy rejects a different role",
+    "op": "access.evaluate",
+    "input": {
+      "policy": {
+        "require": "rules",
+        "roles": [
+          "admin"
+        ]
+      },
+      "subject": {
+        "email": "a@x.io",
+        "role": "member"
+      }
+    },
+    "expect": {
+      "ok": {
+        "allow": false,
+        "reason": "no_rule_matched"
+      }
+    }
+  },
+  {
+    "name": "host is lower-cased",
+    "op": "access.host",
+    "input": {
+      "host": " App.Example.COM "
+    },
+    "expect": {
+      "ok": {
+        "host": "app.example.com"
+      }
+    }
+  },
+  {
+    "name": "single-label host is rejected",
+    "op": "access.host",
+    "input": {
+      "host": "localhost"
+    },
+    "expect": {
+      "error": "invalid host"
+    }
+  },
+  {
+    "name": "a live grant admits a guest",
+    "op": "access.evaluate",
+    "input": {
+      "policy": {
+        "require": "rules",
+        "roles": [
+          "admin"
+        ],
+        "grants": [
+          {
+            "email": "guest@x.io",
+            "expires_at": 1000
+          }
+        ]
+      },
+      "subject": {
+        "email": "Guest@x.io",
+        "role": null
+      },
+      "now": 999
+    },
+    "expect": {
+      "ok": {
+        "allow": true,
+        "reason": "grant"
+      }
+    }
+  },
+  {
+    "name": "a lapsed grant falls back to the policy",
+    "op": "access.evaluate",
+    "input": {
+      "policy": {
+        "require": "rules",
+        "roles": [
+          "admin"
+        ],
+        "grants": [
+          {
+            "email": "guest@x.io",
+            "expires_at": 1000
+          }
+        ]
+      },
+      "subject": {
+        "email": "guest@x.io",
+        "role": null
+      },
+      "now": 1000
+    },
+    "expect": {
+      "ok": {
+        "allow": false,
+        "reason": "not_a_member"
+      }
+    }
+  }
 ]

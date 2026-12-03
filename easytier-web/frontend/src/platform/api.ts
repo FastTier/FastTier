@@ -62,6 +62,7 @@ export interface Route { id: string; cidr: string; kind: string; via_node_id: st
 export interface Forward { id: string; node_id: string; proto: 'tcp' | 'udp'; public_port: number; target_ip: string; target_port: number; label: string; enabled: boolean }
 export interface AppPolicy { require: 'public' | 'login' | 'org' | 'rules'; roles: string[]; emails: string[]; email_domains: string[] }
 export interface GatewayApp { id: string; network_id: string; node_id: string; host: string; scheme: 'http' | 'https'; target_ip: string; target_port: number; label: string; policy: AppPolicy; enabled: boolean; created_at: number }
+export interface AccessGrant { id: string; email: string; expires_at: number; created_at: number }
 export interface ApiToken { id: string; name: string; prefix: string; expires_at: number | null; created_at: number; last_used_at: number | null }
 export interface PluginConfig { mac?: string; broadcast?: string; port?: number; host?: string; protocol?: 'raw' | 'ipp' | 'rdp' | 'vnc'; display_name?: string; busid?: string }
 export interface DnsSd { service: string; instance: string; ptr: string; fqdn: string; srv: { target: string; port: number }; txt: string[] }
@@ -139,6 +140,10 @@ export const api = {
     updateApp: (org: string, id: string, aid: string, b: { label?: string; enabled?: boolean; policy?: AppPolicy }) =>
         patch<{ ok: boolean }>(`${o(org)}/networks/${id}/apps/${aid}`, b),
     deleteApp: (org: string, id: string, aid: string) => del<{ ok: boolean }>(`${o(org)}/networks/${id}/apps/${aid}`),
+    grants: (org: string, id: string, aid: string) => get<{ grants: AccessGrant[] }>(`${o(org)}/networks/${id}/apps/${aid}/grants`),
+    createGrant: (org: string, id: string, aid: string, b: { email: string; hours: number }) =>
+        post<{ id: string; email: string; expires_at: number }>(`${o(org)}/networks/${id}/apps/${aid}/grants`, b),
+    deleteGrant: (org: string, id: string, aid: string, gid: string) => del<{ ok: boolean }>(`${o(org)}/networks/${id}/apps/${aid}/grants/${gid}`),
     plugins: (org: string, id: string) => get<{ plugins: Plugin[] }>(`${o(org)}/networks/${id}/plugins`),
     createPlugin: (org: string, id: string, b: { node_id: string; kind: string; name: string; config: Record<string, unknown> }) =>
         post<{ id: string }>(`${o(org)}/networks/${id}/plugins`, b),

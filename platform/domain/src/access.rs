@@ -16,6 +16,13 @@ pub enum Require {
     Rules,
 }
 
+/// A time-boxed invitation to one email address, independent of membership.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Grant {
+    pub email: String,
+    pub expires_at: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Policy {
     #[serde(default)]
@@ -26,6 +33,9 @@ pub struct Policy {
     pub emails: Vec<String>,
     #[serde(default)]
     pub email_domains: Vec<String>,
+    /// Temporary access grants (JIT); they lapse on their own.
+    #[serde(default)]
+    pub grants: Vec<Grant>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -39,6 +49,9 @@ pub struct Subject {
 pub struct EvaluateRequest {
     pub policy: Policy,
     pub subject: Subject,
+    /// Unix seconds; grants at or before this instant no longer count.
+    #[serde(default)]
+    pub now: i64,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -52,6 +65,15 @@ pub fn evaluate(request: &EvaluateRequest) -> Decision {
     let subject = &request.subject;
     let allow = |reason| Decision { allow: true, reason };
     let deny = |reason| Decision { allow: false, reason };
+    if matches!(policy.require, Require::Org | Require::Rules) {
+        let email = subject.email.as_deref();
+        let granted = email.is_some_and(|email| {
+            policy.grants.iter().any(|grant| grant.email.eq_ignore_ascii_case(email) && grant.expires_at > request.now)
+        });
+        if granted {
+            return allow("grant");
+        }
+    }
     match policy.require {
         Require::Public => allow("public"),
         Require::Login => allow("login"),
@@ -91,12 +113,12 @@ mod tests {
     use super::*;
 
     fn eval(policy: Policy, email: &str, role: Option<&str>) -> Decision {
-        evaluate(&EvaluateRequest { policy, subject: Subject { email: Some(email.into()), role: role.map(Into::into) } })
+        evaluate(&EvaluateRequest { policy, subject: Subject { email: Some(email.into()), role: role.map(Into::into) }, now: 0 })
     }
 
     fn rules(roles: &[&str], emails: &[&str], domains: &[&str]) -> Policy {
         let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
-        Policy { require: Require::Rules, roles: own(roles), emails: own(emails), email_domains: own(domains) }
+        Policy { require: Require::Rules, roles: own(roles), emails: own(emails), email_domains: own(domains), grants: vec![] }
     }
 
     #[test]
@@ -115,6 +137,20 @@ mod tests {
         assert!(!eval(rules(&[], &[], &["x.io"]), "b@y.io", Some("member")).allow);
         assert!(!eval(rules(&["admin"], &[], &[]), "a@x.io", None).allow);
         assert!(eval(rules(&[], &[], &[]), "a@x.io", Some("member")).allow);
+    }
+
+    #[test]
+    fn a_live_grant_admits_non_members_until_it_lapses() {
+        let mut policy = rules(&["admin"], &[], &[]);
+        policy.grants.push(Grant { email: "Guest@X.io".into(), expires_at: 1_000 });
+        let request = |now| EvaluateRequest { policy: policy.clone(), subject: Subject { email: Some("guest@x.io".into()), role: None }, now };
+        assert_eq!(evaluate(&request(999)), Decision { allow: true, reason: "grant" });
+        assert_eq!(evaluate(&request(1_000)).reason, "not_a_member");
+
+        let mut expired = rules(&[], &["a@x.io"], &[]);
+        expired.grants.push(Grant { email: "b@x.io".into(), expires_at: 10 });
+        let subject = |email: &str| EvaluateRequest { policy: expired.clone(), subject: Subject { email: Some(email.into()), role: Some("member".into()) }, now: 11 };
+        assert_eq!(evaluate(&subject("b@x.io")).reason, "no_rule_matched");
     }
 
     #[test]

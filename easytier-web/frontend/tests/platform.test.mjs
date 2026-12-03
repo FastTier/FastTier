@@ -315,6 +315,22 @@ test('an admin publishes an application and the console grants access to it', as
     assert.equal(published[0].host, host);
     assert.equal(published[0].policy.require, 'org');
 
+    // Temporary access for one email, granted and revoked from the console.
+    await row.getByRole('button', { name: 'Temporary access' }).click();
+    await page.locator('[data-testid=grant-email]').fill(`outsider-${suffix}@example.com`);
+    await page.locator('[data-testid=grant-hours]').fill('2');
+    await page.locator('[data-testid=grant-add]').click();
+    const grantRow = page.locator('[data-testid=grant-table] tr', { hasText: `outsider-${suffix}@example.com` });
+    await grantRow.waitFor({ timeout: 8000 });
+    await shot('app-grants');
+    const granted = await appsSeenByNode();
+    assert.deepEqual(granted[0].policy.grants.map(grant => grant.email), [`outsider-${suffix}@example.com`]);
+    await grantRow.locator('button').last().click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
+    await page.locator('[data-testid=grant-table]').waitFor({ state: 'detached', timeout: 8000 });
+    await page.locator('[data-testid=grants-dialog]').getByRole('button', { name: 'Close' }).click();
+    await page.locator('[data-testid=grants-dialog]').waitFor({ state: 'hidden', timeout: 8000 });
+
     // A signed-in outsider may not receive a grant; the owner may.
     const outsider = await api('POST', '/auth/register', { email: `outsider-${suffix}@example.com`, password: 'correct-horse-battery' });
     const denied = await fetch(`${base}/api/platform/v1/gateway/grant`, {

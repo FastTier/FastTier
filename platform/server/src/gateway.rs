@@ -159,8 +159,81 @@ pub async fn delete_app(State(app): State<App>, headers: HeaderMap, Path((org, i
     if run(&app.pool, "DELETE FROM gateway_apps WHERE id = ? AND network_id = ?", p![&aid, &id]).await? == 0 {
         return Err(not_found("not_found"));
     }
+    run(&app.pool, "DELETE FROM access_grants WHERE app_id = ?", p![&aid]).await?;
     bump(&app, &org_id).await?;
     audit(&app, Some(&org_id), Some(s(&a.user, "id")), "app.delete", "gateway_app", &aid, json!({})).await?;
+    ok(json!({ "ok": true }))
+}
+
+fn email_ok(email: &str) -> bool {
+    let mut parts = email.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else { return false };
+    !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !email.contains(char::is_whitespace)
+        && email.len() <= 254
+}
+
+fn grant_view(row: &Value) -> Value {
+    json!({ "id": row["id"], "email": row["email"], "expires_at": row["expires_at"], "created_at": row["created_at"] })
+}
+
+/// Time-boxed access for one email address, also delivered in the network map
+/// so the gateway can admit it without calling back.
+pub async fn list_grants(State(app): State<App>, headers: HeaderMap, Path((org, id, aid)): Path<(String, String, String)>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, None).await?;
+    let org_id = s(&a.org, "id").to_string();
+    get_network(&app, &org_id, &id).await?;
+    let rows = all(
+        &app.pool,
+        "SELECT * FROM access_grants WHERE app_id = ? AND org_id = ? AND expires_at > ? ORDER BY expires_at",
+        p![&aid, &org_id, now()],
+    )
+    .await?;
+    ok(json!({ "grants": rows.iter().map(grant_view).collect::<Vec<_>>() }))
+}
+
+pub async fn create_grant(State(app): State<App>, headers: HeaderMap, Path((org, id, aid)): Path<(String, String, String)>, bytes: Bytes) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
+    let org_id = s(&a.org, "id").to_string();
+    get_network(&app, &org_id, &id).await?;
+    if !exists(&app.pool, "SELECT 1 FROM gateway_apps WHERE id = ? AND network_id = ?", p![&aid, &id]).await? {
+        return Err(not_found("not_found"));
+    }
+    let b = body(&bytes);
+    let email = str_req(&b, "email", 254)?.to_lowercase();
+    if !email_ok(&email) {
+        return Err(bad("invalid_email"));
+    }
+    let hours = b["hours"].as_i64().filter(|h| (1..=720).contains(h)).ok_or_else(|| bad("invalid_request").msg("hours"))?;
+    let expires_at = now() + hours * 3600;
+    let grant_id = uuid();
+    run(&app.pool, "DELETE FROM access_grants WHERE app_id = ? AND email = ?", p![&aid, &email]).await?;
+    run(
+        &app.pool,
+        "INSERT INTO access_grants (id, org_id, app_id, email, expires_at, created_by, created_at) VALUES (?,?,?,?,?,?,?)",
+        p![&grant_id, &org_id, &aid, &email, expires_at, s(&a.user, "id"), now()],
+    )
+    .await?;
+    bump(&app, &org_id).await?;
+    audit(&app, Some(&org_id), Some(s(&a.user, "id")), "app.grant", "gateway_app", &aid, json!({ "email": email, "expires_at": expires_at })).await?;
+    created(json!({ "id": grant_id, "email": email, "expires_at": expires_at }))
+}
+
+pub async fn delete_grant(State(app): State<App>, headers: HeaderMap, Path((org, id, aid, gid)): Path<(String, String, String, String)>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
+    let org_id = s(&a.org, "id").to_string();
+    get_network(&app, &org_id, &id).await?;
+    if run(&app.pool, "DELETE FROM access_grants WHERE id = ? AND app_id = ? AND org_id = ?", p![&gid, &aid, &org_id]).await? == 0 {
+        return Err(not_found("not_found"));
+    }
+    bump(&app, &org_id).await?;
+    audit(&app, Some(&org_id), Some(s(&a.user, "id")), "app.ungrant", "gateway_app", &aid, json!({ "grant": gid })).await?;
     ok(json!({ "ok": true }))
 }
 
@@ -175,11 +248,16 @@ pub async fn grant(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> 
         return Err(bad("app_is_public"));
     }
     let role = first(&app.pool, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", p![s(&row, "org_id"), s(&user, "id")]).await?.map(|m| s(&m, "role").to_string());
+    let grants = all(&app.pool, "SELECT email, expires_at FROM access_grants WHERE app_id = ? AND expires_at > ?", p![s(&row, "id"), now()]).await?;
     let decision = call_domain(
         "access.evaluate",
         json!({
-            "policy": { "require": row["require"], "roles": json_col(&row, "roles"), "emails": json_col(&row, "emails"), "email_domains": json_col(&row, "email_domains") },
+            "policy": {
+                "require": row["require"], "roles": json_col(&row, "roles"), "emails": json_col(&row, "emails"),
+                "email_domains": json_col(&row, "email_domains"), "grants": grants,
+            },
             "subject": { "email": user["email"], "role": role },
+            "now": now(),
         }),
     )?;
     if decision["allow"] != true {

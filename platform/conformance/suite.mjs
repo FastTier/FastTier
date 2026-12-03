@@ -743,6 +743,50 @@ describe("a node joins and leaves a network on its own", () => {
   });
 });
 
+describe("temporary access grants (JIT)", () => {
+  const base = () => `/orgs/${state.org}/networks/${state.net}/apps`;
+  const app = (extra = {}) => ({
+    node_id: state.nodeA.device_id, host: "jit.example.com", target_ip: "10.144.0.9", target_port: 8080,
+    policy: { require: "rules", roles: ["owner"] }, ...extra,
+  });
+  let appId;
+  let guest;
+
+  it("validates the request and keeps grants to managers", async () => {
+    const created = await ok("POST", base(), { token: state.bob, body: app() }, 201);
+    appId = created.id;
+    guest = await ok("POST", "/auth/register", { body: { email: "guest-jit@example.com", username: "jit-guest", password: "guest-password" } }, 201);
+    await fails("GET", `${base()}/${appId}/grants`, { token: state.carol }, 404);
+    await fails("POST", `${base()}/${appId}/grants`, { token: state.bob, body: { email: "not-an-email", hours: 2 } }, 400, "invalid_email");
+    await fails("POST", `${base()}/${appId}/grants`, { token: state.bob, body: { email: "guest@x.io", hours: 0 } }, 400);
+    await fails("POST", `${base()}/${appId}/grants`, { token: state.bob, body: { email: "guest@x.io", hours: 999 } }, 400);
+  });
+
+  it("admits the granted email, publishes the grant, and lapses on revoke", async () => {
+    await fails("POST", "/gateway/grant", { token: guest.token, body: { host: "jit.example.com" } }, 403, "access_denied");
+    await fails("POST", "/gateway/grant", { token: state.bob, body: { host: "jit.example.com" } }, 403, "access_denied");
+
+    const grant = await ok("POST", `${base()}/${appId}/grants`, { token: state.bob, body: { email: "Guest-JIT@Example.com", hours: 2 } }, 201);
+    assert.equal(grant.email, "guest-jit@example.com");
+    assert.ok(grant.expires_at > Date.now() / 1000);
+    await ok("POST", "/gateway/grant", { token: guest.token, body: { host: "jit.example.com" } });
+
+    const listed = await ok("GET", `${base()}/${appId}/grants`, { token: state.bob });
+    assert.deepEqual(listed.grants.map((item) => item.email), ["guest-jit@example.com"]);
+    const map = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    const seen = map.networks[0].apps.find((item) => item.host === "jit.example.com");
+    assert.deepEqual(seen.policy.grants.map((item) => item.email), ["guest-jit@example.com"]);
+
+    const again = await ok("POST", `${base()}/${appId}/grants`, { token: state.bob, body: { email: "guest-jit@example.com", hours: 4 } }, 201);
+    assert.equal((await ok("GET", `${base()}/${appId}/grants`, { token: state.bob })).grants.length, 1);
+    await ok("DELETE", `${base()}/${appId}/grants/${again.id}`, { token: state.bob });
+    await fails("DELETE", `${base()}/${appId}/grants/${again.id}`, { token: state.bob }, 404);
+    await fails("POST", "/gateway/grant", { token: guest.token, body: { host: "jit.example.com" } }, 403, "access_denied");
+    assert.deepEqual((await ok("GET", `${base()}/${appId}/grants`, { token: state.bob })).grants, []);
+    await ok("DELETE", `${base()}/${appId}`, { token: state.bob });
+  });
+});
+
 describe("pending approval and device replacement", () => {
   it("only allows pending enrollment when the organization enables it", async () => {
     await fails("POST", "/control/v2/enroll", { body: { kind: "node", method: "pending", org_id: state.org, name: "lab-pc" } }, 403, "pending_disabled");

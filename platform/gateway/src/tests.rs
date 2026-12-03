@@ -1,7 +1,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use fasttier_platform_domain::{
-    access::Require,
+    access::{Grant, Require},
     jwt::{KeypairRequest, SignRequest, keypair, sign},
 };
 use serde_json::{Map, json};
@@ -94,6 +94,11 @@ async fn running() -> (SocketAddr, Arc<Gateway>) {
         app("pub.test", port, Policy::default()),
         app("Login.test", port, Policy { require: Require::Login, ..Default::default() }),
         app("admin.test", port, rules(&["owner"])),
+        app("grant.test", port, {
+            let mut policy = rules(&["owner"]);
+            policy.grants.push(Grant { email: "ann@example.com".into(), expires_at: now() + 600 });
+            policy
+        }),
         app("dead.test", 1, Policy::default()),
     ]);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -188,6 +193,15 @@ async fn rules_are_checked_against_the_grant() {
     assert_eq!(get(gateway, "admin.test", "/", &format!("Cookie: {COOKIE}={member}\r\n")).await.status, 403);
     let owner = grant("admin.test", Some("owner"), 600);
     assert_eq!(get(gateway, "admin.test", "/", &format!("Cookie: {COOKIE}={owner}\r\n")).await.status, 200);
+}
+
+#[tokio::test]
+async fn a_live_grant_admits_a_guest() {
+    let (gateway, _) = running().await;
+    let guest = grant("grant.test", None, 600);
+    assert_eq!(get(gateway, "grant.test", "/", &format!("Cookie: {COOKIE}={guest}\r\n")).await.status, 200);
+    let outsider = grant("admin.test", None, 600);
+    assert_eq!(get(gateway, "admin.test", "/", &format!("Cookie: {COOKIE}={outsider}\r\n")).await.status, 403);
 }
 
 #[tokio::test]

@@ -161,7 +161,11 @@ impl Gateway {
         }
         let Some(token) = cookie else { return Access::Login };
         let Ok((identity, _)) = self.check_grant(token, &app.host.to_ascii_lowercase()) else { return Access::Login };
-        let decision = evaluate(&EvaluateRequest { policy: app.policy.clone(), subject: Subject { email: identity.email.clone(), role: identity.role.clone() } });
+        let decision = evaluate(&EvaluateRequest {
+            policy: app.policy.clone(),
+            subject: Subject { email: identity.email.clone(), role: identity.role.clone() },
+            now: now(),
+        });
         if decision.allow { Access::Allowed(Some(identity)) } else { Access::Denied }
     }
 

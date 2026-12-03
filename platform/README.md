@@ -99,3 +99,11 @@ application without a valid grant redirects the visitor to
 to the host; the gateway verifies it against `/gateway/jwks` and keeps it in an
 `ft_gw` cookie. Forwarded requests carry `X-Forwarded-For/Proto/Host` and
 `X-Fasttier-User/Email/Role`.
+
+Applications can also admit guests for a fixed number of hours:
+`POST /orgs/{org}/networks/{id}/apps/{aid}/grants` with `{email, hours}`
+(1–720). Only an unexpired, unrevoked grant for the signed-in email bypasses the
+policy; live grants travel in the map's `policy.grants`, so the gateway decides
+without calling back, and a revoked or lapsed grant closes the door on the next
+request. `GET` and `DELETE …/grants/{gid}` list and revoke them; the console
+offers the same under "Temporary access".

@@ -478,20 +478,24 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
                 .map(|r| json!({ "id": r["id"], "action": r["action"], "kind": r["kind"], "config": json_col(&r, "config") }))
                 .collect::<Vec<_>>()
             );
-            entry["apps"] = json!(
-                all(
-                    &app.pool,
-                    "SELECT id, host, scheme, target_ip, target_port, require, roles, emails, email_domains FROM gateway_apps WHERE network_id = ? AND node_id = ? AND enabled = 1 ORDER BY created_at",
-                    p![&nid, s(d, "id")],
-                )
-                .await?
-                .into_iter()
-                .map(|r| json!({
+            let mut apps = vec![];
+            for r in all(
+                &app.pool,
+                "SELECT id, host, scheme, target_ip, target_port, require, roles, emails, email_domains FROM gateway_apps WHERE network_id = ? AND node_id = ? AND enabled = 1 ORDER BY created_at",
+                p![&nid, s(d, "id")],
+            )
+            .await?
+            {
+                let grants = all(&app.pool, "SELECT email, expires_at FROM access_grants WHERE app_id = ? AND expires_at > ?", p![s(&r, "id"), now()]).await?;
+                apps.push(json!({
                     "id": r["id"], "host": r["host"], "scheme": r["scheme"], "target_ip": r["target_ip"], "target_port": r["target_port"],
-                    "policy": { "require": r["require"], "roles": json_col(&r, "roles"), "emails": json_col(&r, "emails"), "email_domains": json_col(&r, "email_domains") },
-                }))
-                .collect::<Vec<_>>()
-            );
+                    "policy": {
+                        "require": r["require"], "roles": json_col(&r, "roles"), "emails": json_col(&r, "emails"),
+                        "email_domains": json_col(&r, "email_domains"), "grants": grants,
+                    },
+                }));
+            }
+            entry["apps"] = json!(apps);
         }
         networks.push(entry);
     }
