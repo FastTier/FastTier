@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import Button from 'primevue/button';
 import InputText from 'primevue/inputtext';
@@ -30,9 +30,58 @@ const resetEmail = ref('');
 const resetCode = ref('');
 const newPassword = ref('');
 const sso = ref({ enabled: false, label: '' });
+const captcha = ref({ enabled: false, site_key: '', script_url: '' });
+const captchaToken = ref('');
+const captchaHost = ref<HTMLElement | null>(null);
+let captchaWidget: unknown = null;
 
-onMounted(async () => {
-    try { sso.value = await api.oidcMeta(); } catch { /* single sign-on simply stays hidden */ }
+function loadCaptchaScript(): Promise<void> {
+    if ((window as any).turnstile) return Promise.resolve();
+    return new Promise(resolve => {
+        const script = document.createElement('script');
+        script.src = captcha.value.script_url || 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+        script.async = true;
+        script.onload = () => resolve();
+        script.onerror = () => resolve();
+        document.head.appendChild(script);
+    });
+}
+
+async function setupCaptcha() {
+    try { captcha.value = await api.captchaMeta(); } catch { return; }
+    if (!captcha.value.enabled) return;
+    await loadCaptchaScript();
+    await nextTick();
+    renderWidget();
+}
+
+function renderWidget() {
+    const turnstile = (window as any).turnstile;
+    if (!turnstile || !captchaHost.value) return;
+    captchaWidget = turnstile.render(captchaHost.value, {
+        sitekey: captcha.value.site_key,
+        callback: (token: string) => { captchaToken.value = token; },
+        'expired-callback': () => { captchaToken.value = ''; },
+        'error-callback': () => { captchaToken.value = ''; },
+    });
+}
+
+watch(() => recovery.value, async value => {
+    if (value === 'off') {
+        await nextTick();
+        renderWidget();
+    }
+});
+
+function resetCaptcha() {
+    captchaToken.value = '';
+    const turnstile = (window as any).turnstile;
+    if (turnstile && captchaWidget !== null) turnstile.reset(captchaWidget);
+}
+
+onMounted(() => {
+    try { api.oidcMeta().then(meta => { sso.value = meta; }).catch(() => {}); } catch { /* single sign-on stays hidden */ }
+    setupCaptcha();
 });
 
 function targetPath(): string {
@@ -49,7 +98,7 @@ async function startSso() {
     } catch (error) { notify.fail(error); busy.value = false; }
 }
 
-const canSubmit = computed(() => (props.registering ? email.value.trim() !== '' : identifier.value.trim() !== '') && password.value.length > 0 && (!needsTotp.value || totp.value.trim().length === 6));
+const canSubmit = computed(() => (props.registering ? email.value.trim() !== '' : identifier.value.trim() !== '') && password.value.length > 0 && (!needsTotp.value || totp.value.trim().length === 6) && (!captcha.value.enabled || captchaToken.value !== ''));
 const canRecover = computed(() => recovery.value === 'forgot'
     ? resetEmail.value.trim() !== ''
     : resetCode.value.trim().length === 6 && newPassword.value.length >= 8);
@@ -93,12 +142,14 @@ async function submit() {
                 username: username.value.trim() || undefined,
                 password: password.value,
                 invite_code: inviteCode.value.trim() || undefined,
+                captcha_token: captchaToken.value || undefined,
             })
-            : await api.login(identifier.value.trim(), password.value, needsTotp.value ? totp.value.trim() : undefined);
+            : await api.login(identifier.value.trim(), password.value, needsTotp.value ? totp.value.trim() : undefined, captchaToken.value || undefined);
         startSession(result.token, result.user);
         await refreshSession();
         router.replace(targetPath());
     } catch (error) {
+        resetCaptcha();
         if (error instanceof ApiError && error.code === 'totp_required') {
             needsTotp.value = true;
             notify.ok(tr('auth.totp_required'));
@@ -162,6 +213,7 @@ function cycleMode() {
                             :input-props="{ autocomplete: registering ? 'new-password' : 'current-password' }" />
                     </div>
                     <div v-if="registering" class="ft-field"><label>{{ tr('auth.invite_code') }}</label><InputText v-model="inviteCode" fluid /></div>
+                    <div v-if="captcha.enabled" ref="captchaHost" style="display: flex; justify-content: center" data-testid="captcha" />
                     <Button type="submit" :label="tr(registering ? 'auth.register' : 'auth.login')" :loading="busy" :disabled="!canSubmit" fluid />
                     <router-link :to="{ name: registering ? 'p-login' : 'p-register' }" class="ft-muted" style="text-align: center; font-size: 13px">
                         {{ tr(registering ? 'auth.to_login' : 'auth.to_register') }}

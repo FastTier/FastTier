@@ -205,6 +205,21 @@ Every message lands in `sms_outbox` with its provider and error, and
 shows the same list next to the mail outbox. A failing gateway records the
 error but does not fail the invitation, so the code and link are still usable.
 
+## Captcha
+
+Set `captcha_provider` to `turnstile` with a `turnstile_site_key` and
+`turnstile_secret` to guard registration and sign-in. `GET /auth/captcha`
+tells the sign-in page whether the widget is needed and which site key to use;
+`turnstile_verify_url` (default Cloudflare's siteverify) and
+`turnstile_script_url` can point at a compatible or self-hosted service.
+
+Both `/auth/register` and `/auth/login` then require `captcha_token` and ask
+the provider server-side; a missing or rejected token answers 400
+`invalid_captcha`, an unreachable provider 400 `captcha_unavailable`. The
+browser never decides on its own, and the widget resets after a failed
+attempt. Password recovery, invitations and single sign-on keep their own
+protections and are not gated by the captcha.
+
 ## Access gateway
 
 An application published on a network is served by the node named as its

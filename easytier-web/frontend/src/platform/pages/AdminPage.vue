@@ -24,6 +24,7 @@ const gateway = ref({ public_url: '', epay_url: '', epay_pid: '', epay_key: '' }
 const mail = ref({ provider: 'capture', from: '', key: '' });
 const oidc = ref({ issuer: '', client_id: '', secret: '', label: '' });
 const sms = ref({ provider: 'capture', url: '', token: '' });
+const captcha = ref({ provider: 'off', site_key: '', secret: '', verify_url: '', script_url: '' });
 const smsMessages = ref<SmsMessage[]>([]);
 const messages = ref<MailMessage[]>([]);
 const ready = ref(false);
@@ -64,6 +65,13 @@ async function load() {
         mail.value = { provider: s.settings.mail_provider ?? 'capture', from: s.settings.mail_from ?? '', key: s.settings.resend_key ?? '' };
         oidc.value = { issuer: s.settings.oidc_issuer ?? '', client_id: s.settings.oidc_client_id ?? '', secret: s.settings.oidc_client_secret ?? '', label: s.settings.oidc_label ?? '' };
         sms.value = { provider: s.settings.sms_provider ?? 'capture', url: s.settings.sms_webhook_url ?? '', token: s.settings.sms_webhook_token ?? '' };
+        captcha.value = {
+            provider: s.settings.captcha_provider ?? 'off',
+            site_key: s.settings.turnstile_site_key ?? '',
+            secret: s.settings.turnstile_secret ?? '',
+            verify_url: s.settings.turnstile_verify_url ?? '',
+            script_url: s.settings.turnstile_script_url ?? '',
+        };
     } catch (error) { notify.fail(error); } finally { ready.value = true; }
 }
 onMounted(load);
@@ -108,6 +116,18 @@ async function saveSms() {
         await api.saveSetting('sms_provider', sms.value.provider);
         if (sms.value.url) await api.saveSetting('sms_webhook_url', sms.value.url.trim());
         if (sms.value.token && sms.value.token !== MASK) await api.saveSetting('sms_webhook_token', sms.value.token.trim());
+        notify.ok(tr('common.saved'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+async function saveCaptcha() {
+    try {
+        await api.saveSetting('captcha_provider', captcha.value.provider);
+        if (captcha.value.site_key) await api.saveSetting('turnstile_site_key', captcha.value.site_key.trim());
+        if (captcha.value.verify_url) await api.saveSetting('turnstile_verify_url', captcha.value.verify_url.trim());
+        if (captcha.value.script_url) await api.saveSetting('turnstile_script_url', captcha.value.script_url.trim());
+        if (captcha.value.secret && captcha.value.secret !== MASK) await api.saveSetting('turnstile_secret', captcha.value.secret.trim());
         notify.ok(tr('common.saved'));
         await load();
     } catch (error) { notify.fail(error); }
@@ -249,6 +269,24 @@ function removeCode(code: RedeemCode) {
                 <div class="ft-field"><label>{{ tr('sms.token') }}</label><InputText v-model="sms.token" type="password" autocomplete="new-password" data-testid="sms-token" /></div>
                 <small class="ft-muted">{{ tr('sms.hint') }}</small>
                 <div class="ft-row" style="justify-content: flex-end"><Button type="submit" :label="tr('common.save')" data-testid="sms-save" /></div>
+            </form>
+        </section>
+
+        <section class="ft-card">
+            <h2>{{ tr('captcha.title') }}</h2>
+            <form class="ft-form" style="max-width: 560px" @submit.prevent="saveCaptcha">
+                <div class="ft-field"><label>{{ tr('captcha.provider') }}</label>
+                    <Select v-model="captcha.provider" :options="['off', 'turnstile']" fluid data-testid="captcha-provider">
+                        <template #value="{ value }">{{ tr(`captcha.${value}` as MessageKey) }}</template>
+                        <template #option="{ option }">{{ tr(`captcha.${option}` as MessageKey) }}</template>
+                    </Select>
+                </div>
+                <div class="ft-field"><label>{{ tr('captcha.site_key') }}</label><InputText v-model="captcha.site_key" data-testid="captcha-site" /></div>
+                <div class="ft-field"><label>{{ tr('captcha.secret') }}</label><InputText v-model="captcha.secret" type="password" autocomplete="new-password" data-testid="captcha-secret" /></div>
+                <div class="ft-field"><label>{{ tr('captcha.verify_url') }}</label><InputText v-model="captcha.verify_url" placeholder="https://challenges.cloudflare.com/turnstile/v0/siteverify" data-testid="captcha-verify" /></div>
+                <div class="ft-field"><label>{{ tr('captcha.script_url') }}</label><InputText v-model="captcha.script_url" data-testid="captcha-script" /></div>
+                <small class="ft-muted">{{ tr('captcha.hint') }}</small>
+                <div class="ft-row" style="justify-content: flex-end"><Button type="submit" :label="tr('common.save')" data-testid="captcha-save" /></div>
             </form>
         </section>
 

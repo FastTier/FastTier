@@ -230,11 +230,12 @@ export function createApp(deps: Deps) {
   // ------------------------------------------------------------------ auth
   api.post("/auth/register", async (c) => {
     const body = await c.req.json().catch(() => ({}));
+    await requireCaptcha(body);
     const email = str(body, "email")?.toLowerCase();
     const username = str(body, "username", { max: 64 })?.toLowerCase();
     const password = str(body, "password", { required: true, max: 256 })!;
     if (!email && !username) throw bad("invalid_request", "email or username is required");
-    if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw bad("invalid_email");
+    if (email && !validEmail(email)) throw bad("invalid_email");
     if (username && !/^[a-z0-9_.-]{3,64}$/.test(username)) throw bad("invalid_username");
     if (password.length < 8) throw bad("weak_password", "password must be at least 8 characters");
 
@@ -273,8 +274,15 @@ export function createApp(deps: Deps) {
     return user;
   }
 
+  api.get("/auth/captcha", async (c) => {
+    const siteKey = (await setting("turnstile_site_key")) ?? "";
+    const enabled = (await setting("captcha_provider")) === "turnstile" && siteKey !== "";
+    return c.json({ enabled, site_key: siteKey, script_url: (await setting("turnstile_script_url")) ?? "" });
+  });
+
   api.post("/auth/login", async (c) => {
     const body = await c.req.json().catch(() => ({}));
+    await requireCaptcha(body);
     const user = await authenticate(str(body, "identifier", { required: true })!, str(body, "password", { required: true })!);
     if (user.totp_enabled) {
       const code = str(body, "totp", { max: 16 });
@@ -1726,8 +1734,8 @@ export function createApp(deps: Deps) {
   });
 
   // ----------------------------------------------------------------- billing
-  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token"];
-  const SECRET_SETTINGS = ["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token"];
+  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url"];
+  const SECRET_SETTINGS = ["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token", "turnstile_secret"];
   const MASK = "********";
   const cents = (value: unknown, key: string, min = 0) => {
     if (!Number.isInteger(value) || (value as number) < min || (value as number) > 10 ** 12) throw bad("invalid_request", `${key} must be an integer >= ${min}`);
@@ -1798,6 +1806,28 @@ export function createApp(deps: Deps) {
       "INSERT INTO sms_outbox (id, to_phone, body, provider, error, created_at) VALUES (?,?,?,?,?,?)",
       uuid(), to, text, used, error, now(),
     );
+  }
+
+  /** Asks the configured captcha provider; the browser never verifies itself. */
+  async function requireCaptcha(body: any) {
+    if ((await setting("captcha_provider")) !== "turnstile") return;
+    const token = str(body, "captcha_token", { max: 2048 });
+    if (!token) throw bad("invalid_captcha");
+    const secret = await setting("turnstile_secret");
+    if (!secret) throw bad("captcha_unavailable");
+    const url = (await setting("turnstile_verify_url")) || "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+    let result: any;
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ secret, response: token }),
+      });
+      result = await response.json();
+    } catch {
+      throw bad("captcha_unavailable");
+    }
+    if (result?.success !== true) throw bad("invalid_captcha");
   }
 
   /** Discovery, the callback URL and RS256 verification shared by the OIDC routes. */
@@ -2026,9 +2056,10 @@ export function createApp(deps: Deps) {
     if (key === "registration" && !["open", "closed", "invite_only"].includes(value)) throw bad("invalid_request", "value");
     if (key === "billing_enforce" && !["0", "1"].includes(value)) throw bad("invalid_request", "value");
     if (key === "billing_default_entitlements") call("pricing.entitlements", { plans: [json(value, null)] });
-    if ((key === "public_url" || key === "epay_url" || key === "oidc_issuer" || key === "sms_webhook_url") && !/^https?:\/\/[^\s/]+[^\s]*$/.test(value)) throw bad("invalid_request", "value must be an http(s) URL");
+    if ((key === "public_url" || key === "epay_url" || key === "oidc_issuer" || key === "sms_webhook_url" || key === "turnstile_verify_url" || key === "turnstile_script_url") && !/^https?:\/\/[^\s/]+[^\s]*$/.test(value)) throw bad("invalid_request", "value must be an http(s) URL");
     if (key === "mail_provider" && !["capture", "resend"].includes(value)) throw bad("invalid_request", "value");
     if (key === "sms_provider" && !["capture", "webhook"].includes(value)) throw bad("invalid_request", "value");
+    if (key === "captcha_provider" && !["off", "turnstile"].includes(value)) throw bad("invalid_request", "value");
     const secret = SECRET_SETTINGS.includes(key);
     await exec(db, "INSERT INTO settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value);
     await audit(null, user.id, "setting.update", "setting", key, secret ? {} : { value });

@@ -118,12 +118,7 @@ pub async fn start(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> 
 
 /// Percent-encodes everything except unreserved characters.
 fn percent(text: &str) -> String {
-    text.bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (byte as char).to_string(),
-            _ => format!("%{byte:02X}"),
-        })
-        .collect()
+    percent_encode(text)
 }
 
 fn unverified(claims: &Value) -> bool {

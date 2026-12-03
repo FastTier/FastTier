@@ -461,6 +461,53 @@ describe("SMS delivery", () => {
   });
 });
 
+describe("captcha", () => {
+  let server;
+  let verifyUrl;
+
+  const setting = (key, value) => ok("PUT", "/admin/settings", { token: state.admin, body: { key, value } });
+
+  before(async () => {
+    server = createServer((request, response) => {
+      let body = "";
+      request.on("data", (chunk) => (body += chunk));
+      request.on("end", () => {
+        const params = new URLSearchParams(body);
+        const success = params.get("secret") === "captcha-secret" && params.get("response") === "good-token";
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ success }));
+      });
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    verifyUrl = `http://127.0.0.1:${server.address().port}/siteverify`;
+    for (const [key, value] of [
+      ["captcha_provider", "turnstile"],
+      ["turnstile_site_key", "site-key"],
+      ["turnstile_secret", "captcha-secret"],
+      ["turnstile_verify_url", verifyUrl],
+    ]) {
+      await setting(key, value);
+    }
+  });
+
+  after(async () => {
+    await setting("captcha_provider", "off");
+    server.close();
+  });
+
+  it("requires a token the provider accepts for registration and sign-in", async () => {
+    const meta = await ok("GET", "/auth/captcha");
+    assert.deepEqual([meta.enabled, meta.site_key], [true, "site-key"]);
+    await fails("PUT", "/admin/settings", { token: state.admin, body: { key: "captcha_provider", value: "recaptcha" } }, 400, "invalid_request");
+    await fails("POST", "/auth/register", { body: { email: "captcha@example.com", password: "captcha-pass-1" } }, 400, "invalid_captcha");
+    await fails("POST", "/auth/register", { body: { email: "captcha@example.com", password: "captcha-pass-1", captcha_token: "forged" } }, 400, "invalid_captcha");
+    const created = await ok("POST", "/auth/register", { body: { email: "captcha@example.com", password: "captcha-pass-1", captcha_token: "good-token" } }, 201);
+    await fails("POST", "/auth/login", { body: { identifier: "captcha@example.com", password: "captcha-pass-1" } }, 400, "invalid_captcha");
+    const signed = await ok("POST", "/auth/login", { body: { identifier: "captcha@example.com", password: "captcha-pass-1", captcha_token: "good-token" } });
+    assert.equal(signed.user.id, created.user.id);
+  });
+});
+
 describe("networks, ACL, routes and DNS", () => {
   it("creates networks and rejects overlapping ranges", async () => {
     const n = await ok("POST", `/orgs/${state.org}/networks`, { token: state.bob, body: { name: "office", cidr: "10.144.0.0/24" } }, 201);

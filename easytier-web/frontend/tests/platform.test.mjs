@@ -873,6 +873,72 @@ test('a user signs in through OpenID Connect', async () => {
     }
 });
 
+test('a configured captcha guards the sign-in form', async () => {
+    const email = `captcha-${suffix}@example.com`;
+    const registered = await fetch(`${base}/api/platform/v1/auth/register`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email, password: 'captcha-password-1' }),
+    });
+    assert.equal(registered.status, 201);
+
+    const mock = createServer((request, response) => {
+        if (request.url.startsWith('/script.js')) {
+            response.writeHead(200, { 'content-type': 'application/javascript' });
+            response.end(`window.turnstile = { render: function (element, options) {
+                element.innerHTML = '<button type="button" data-testid="captcha-mock">Verify</button>';
+                element.querySelector('button').onclick = function () { options.callback('good-token'); };
+                return 1;
+            }, reset: function () {} };`);
+            return;
+        }
+        if (request.url.startsWith('/siteverify')) {
+            let body = '';
+            request.on('data', chunk => { body += chunk; });
+            request.on('end', () => {
+                response.writeHead(200, { 'content-type': 'application/json' });
+                response.end(JSON.stringify({ success: new URLSearchParams(body).get('response') === 'good-token' }));
+            });
+            return;
+        }
+        response.writeHead(404).end();
+    });
+    await new Promise(resolve => mock.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${mock.address().port}`;
+
+    const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
+    const save = (key, value) => fetch(`${base}/api/platform/v1/admin/settings`, {
+        method: 'PUT', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ key, value }),
+    });
+
+    const guest = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    try {
+        for (const [key, value] of [
+            ['captcha_provider', 'turnstile'],
+            ['turnstile_site_key', 'test-site'],
+            ['turnstile_secret', 'test-secret'],
+            ['turnstile_verify_url', `${origin}/siteverify`],
+            ['turnstile_script_url', `${origin}/script.js`],
+        ]) {
+            assert.equal((await save(key, value)).status, 200, key);
+        }
+        await guest.addInitScript(() => { try { localStorage.setItem('ft-locale', 'en'); } catch { /* opaque origin */ } });
+        await guest.goto(`${base}/#/p/login`);
+        await guest.locator('[data-testid=captcha-mock]').waitFor({ timeout: 8000 });
+        assert.equal(await guest.getByRole('button', { name: 'Sign in' }).isDisabled(), true);
+        await guest.locator('[data-testid=captcha-mock]').click();
+        await guest.locator('input[autocomplete=username]').fill(email);
+        await guest.locator('input[type=password]').fill('captcha-password-1');
+        await guest.getByRole('button', { name: 'Sign in' }).click();
+        await guest.waitForURL(/#\/p$/, { timeout: 10000 });
+        if (screenshotDir) await guest.screenshot({ path: `${screenshotDir}/captcha.png` });
+    } finally {
+        await save('captcha_provider', 'off');
+        await guest.close();
+        mock.close();
+    }
+});
+
 test('collapsing the sidebar keeps two-character labels', async () => {
     await page.goto(`${base}/#/p`);
     await page.locator('[data-nav=collapse]').click();

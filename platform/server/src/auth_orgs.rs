@@ -13,8 +13,44 @@ use crate::{
     util::*,
 };
 
+/// When a captcha provider is configured, registration and sign-in need a token
+/// the provider accepts; the provider is asked server-side, never the browser.
+async fn require_captcha(app: &App, b: &Value) -> Res<()> {
+    if crate::account::setting(app, "captcha_provider").await.as_deref() != Some("turnstile") {
+        return Ok(());
+    }
+    let token = str_opt(b, "captcha_token", 2048)?.ok_or_else(|| bad("invalid_captcha"))?;
+    let secret = crate::account::setting(app, "turnstile_secret").await.ok_or_else(|| bad("captcha_unavailable"))?;
+    let url = crate::account::setting(app, "turnstile_verify_url")
+        .await
+        .unwrap_or_else(|| "https://challenges.cloudflare.com/turnstile/v0/siteverify".into());
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build().map_err(|_| bad("captcha_unavailable"))?;
+    let form = format!("secret={}&response={}", percent_encode(&secret), percent_encode(&token));
+    let response = client
+        .post(&url)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form)
+        .send()
+        .await
+        .map_err(|_| bad("captcha_unavailable"))?;
+    let result: Value = response.json().await.map_err(|_| bad("captcha_unavailable"))?;
+    if result["success"].as_bool() != Some(true) {
+        return Err(bad("invalid_captcha"));
+    }
+    Ok(())
+}
+
+pub async fn captcha_meta(State(app): State<App>) -> Out {
+    let site_key = crate::account::setting(&app, "turnstile_site_key").await.unwrap_or_default();
+    let script_url = crate::account::setting(&app, "turnstile_script_url").await.unwrap_or_default();
+    let enabled = crate::account::setting(&app, "captcha_provider").await.as_deref() == Some("turnstile") && !site_key.is_empty();
+    ok(json!({ "enabled": enabled, "site_key": site_key, "script_url": script_url }))
+}
+
 pub async fn register(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Out {
     let b = body(&bytes);
+    require_captcha(&app, &b).await?;
     let email = str_opt(&b, "email", 256)?.map(|e| e.to_lowercase());
     let username = str_opt(&b, "username", 64)?.map(|u| u.to_lowercase());
     let password = str_req(&b, "password", 256)?;
@@ -22,10 +58,7 @@ pub async fn register(State(app): State<App>, headers: HeaderMap, bytes: Bytes) 
         return Err(bad("invalid_request").msg("email or username is required"));
     }
     if let Some(email) = &email {
-        let valid = email.split_once('@').is_some_and(|(local, domain)| {
-            !local.is_empty() && !email.contains(char::is_whitespace) && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
-        });
-        if !valid {
+        if !crate::account::is_email(email) {
             return Err(bad("invalid_email"));
         }
     }
@@ -110,6 +143,7 @@ pub async fn authenticate(app: &App, identifier: &str, password: &str) -> Res<Va
 
 pub async fn login(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Out {
     let b = body(&bytes);
+    require_captcha(&app, &b).await?;
     let user = authenticate(&app, &str_req(&b, "identifier", 256)?, &str_req(&b, "password", 256)?).await?;
     if i(&user, "totp_enabled") != 0 {
         let Some(code) = str_opt(&b, "totp", 16)? else {

@@ -101,6 +101,7 @@ pub fn router(app: App) -> Router {
         .route("/health", get(health))
         .route("/auth/register", post(a::register))
         .route("/auth/login", post(a::login))
+        .route("/auth/captcha", get(a::captcha_meta))
         .route("/auth/logout", post(a::logout))
         .route("/auth/totp/setup", post(a::totp_setup))
         .route("/auth/totp/enable", post(a::totp_enable))

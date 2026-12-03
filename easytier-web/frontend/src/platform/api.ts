@@ -98,8 +98,9 @@ const o = (org: string) => `/orgs/${org}`;
 
 export const api = {
     health: () => get<{ status: string; backend: string }>('/health'),
-    register: (b: { email?: string; username?: string; password: string; invite_code?: string }) => post<{ token: string; user: User }>('/auth/register', b),
-    login: (identifier: string, password: string, totp?: string) => post<{ token: string; user: User }>('/auth/login', { identifier, password, ...(totp ? { totp } : {}) }),
+    register: (b: { email?: string; username?: string; password: string; invite_code?: string; captcha_token?: string }) => post<{ token: string; user: User }>('/auth/register', b),
+    login: (identifier: string, password: string, totp?: string, captchaToken?: string) => post<{ token: string; user: User }>('/auth/login', { identifier, password, ...(totp ? { totp } : {}), ...(captchaToken ? { captcha_token: captchaToken } : {}) }),
+    captchaMeta: () => get<{ enabled: boolean; site_key: string; script_url: string }>('/auth/captcha'),
     totpSetup: () => post<{ secret: string; otpauth_url: string }>('/auth/totp/setup'),
     totpEnable: (code: string) => post<{ ok: boolean }>('/auth/totp/enable', { code }),
     totpDisable: (password: string) => post<{ ok: boolean }>('/auth/totp/disable', { password }),
