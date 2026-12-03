@@ -23,6 +23,7 @@ mod control;
 mod devices;
 mod directory;
 mod gateway;
+pub mod import;
 mod legacy;
 mod plugins;
 mod limits;

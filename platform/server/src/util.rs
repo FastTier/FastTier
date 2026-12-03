@@ -36,6 +36,14 @@ impl ApiError {
     }
 }
 
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} {}", self.status.as_u16(), self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
 pub fn bad(code: &str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, code)
 }
@@ -289,9 +297,16 @@ fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
     t.into()
 }
 
+/// Lowercase md5, matching `ts-md5`'s `Md5.hashStr` in the legacy console.
+pub fn md5_hex(text: &str) -> String {
+    use md5::{Digest, Md5};
+    let mut hasher = Md5::new();
+    hasher.update(text.as_bytes());
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Same format as the Worker (`pbkdf2-sha256$iterations$salt$hash`, base64url).
-pub fn hash_password(password: &str) -> String {
-    let mut salt = [0u8; 16];
+pub fn hash_password(password: &str) -> String {    let mut salt = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt);
     let hash = pbkdf2_sha256(password.as_bytes(), &salt, ITERATIONS);
     format!("pbkdf2-sha256${ITERATIONS}${}${}", URL_SAFE_NO_PAD.encode(salt), URL_SAFE_NO_PAD.encode(hash))
@@ -299,6 +314,14 @@ pub fn hash_password(password: &str) -> String {
 
 pub fn verify_password(password: &str, stored: Option<&str>) -> bool {
     let Some(stored) = stored else { return false };
+    // Accounts imported from easytier-web keep their argon2 hash. That console
+    // hashed the md5 of the password client-side, so try both spellings.
+    if stored.starts_with("$argon2") {
+        if password_auth::verify_password(password, stored).is_ok() {
+            return true;
+        }
+        return password_auth::verify_password(md5_hex(password), stored).is_ok();
+    }
     let parts: Vec<&str> = stored.split('$').collect();
     let [scheme, iterations, salt, hash] = parts[..] else { return false };
     if scheme != "pbkdf2-sha256" {
@@ -345,6 +368,16 @@ mod tests {
         let stored = "pbkdf2-sha256$100000$o4r71hjwa5GNYKsFAwRmRg$3rYTPV3ZUwp1g0qWOBNVsaImtTRbu8J-2GFsxpCI0pc";
         assert!(verify_password("portable-secret", Some(stored)));
         assert!(!verify_password("other", Some(stored)));
+    }
+
+    #[test]
+    fn accepts_argon2_hashes_from_the_legacy_import() {
+        let stored = password_auth::generate_hash("legacy-secret");
+        assert!(verify_password("legacy-secret", Some(&stored)));
+        let md5 = password_auth::generate_hash(md5_hex("legacy-secret"));
+        assert!(verify_password("legacy-secret", Some(&md5)), "the old console hashed md5 first");
+        assert!(!verify_password("other", Some(&stored)));
+        assert_eq!(md5_hex("abc"), "900150983cd24fb0d6963f7d28e17f72");
     }
 
     #[test]

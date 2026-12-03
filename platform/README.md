@@ -200,6 +200,22 @@ The managed payload is the core's own `NetworkConfig` shape (instance id,
 `exit_nodes`, `flags`) built from the same network, route, forward and peer rows
 as the control-v2 map. The Worker backend does not implement this protocol.
 
+### Importing an existing database
+
+```
+fasttier-platform-server --database fasttier-platform.db --import-legacy easytier-web.db
+```
+
+copies an easytier-web SQLite database and exits. Usernames and argon2
+passwords are kept — the old console hashed the md5 of the password client-side,
+and login accepts both spellings. Every legacy user receives a personal
+organisation (slug derived from the username), each central network keeps its
+display name, network name, secret and CIDR (a free `10.144.x.0/24` when the
+legacy network had none), and each network member becomes a node whose id is the
+legacy machine id, joined at its old address. The import also primes
+`legacy_devices`, so those machines can immediately reconnect through the
+legacy bridge. Running it twice adds nothing.
+
 ## Command line
 
 `easytier-cli platform login --control-url … --org-id … --identifier … --password …`

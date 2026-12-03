@@ -3385,6 +3385,8 @@ dependencies = [
  "fasttier-platform-domain",
  "futures",
  "hmac 0.12.1",
+ "md-5",
+ "password-auth",
  "rand 0.8.8",
  "reqwest",
  "ring",
