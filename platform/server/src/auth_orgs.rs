@@ -218,6 +218,49 @@ pub async fn me(State(app): State<App>, headers: HeaderMap) -> Out {
     ok(json!({ "user": public_user(user), "orgs": orgs }))
 }
 
+pub async fn list_tokens(State(app): State<App>, headers: HeaderMap) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let user = c.user()?.clone();
+    let rows = all(
+        &app.pool,
+        "SELECT id, name, prefix, expires_at, created_at, last_used_at FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC",
+        p![s(&user, "id")],
+    )
+    .await?;
+    ok(json!({ "tokens": rows }))
+}
+
+pub async fn create_token(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let user = c.user()?.clone();
+    let b = body(&bytes);
+    let name = str_req(&b, "name", 120)?;
+    let expires_at: Option<i64> = match &b["expires_in"] {
+        Value::Null => None,
+        days => Some(days.as_i64().filter(|days| (1..=3650).contains(days)).map(|days| now() + days * 86_400).ok_or_else(|| bad("invalid_request").msg("expires_in is a number of days, 1 to 3650"))?),
+    };
+    let token = format!("fta_{}", random_token(32));
+    let id = uuid();
+    run(
+        &app.pool,
+        "INSERT INTO api_tokens (id, user_id, name, prefix, token_hash, expires_at, created_at) VALUES (?,?,?,?,?,?,?)",
+        p![&id, s(&user, "id"), &name, &token[..12], sha256_hex(&token), expires_at, now()],
+    )
+    .await?;
+    audit(&app, None, Some(s(&user, "id")), "token.create", "api_token", &id, json!({ "name": name })).await?;
+    created(json!({ "id": id, "token": token, "prefix": &token[..12] }))
+}
+
+pub async fn delete_token(State(app): State<App>, headers: HeaderMap, Path(id): Path<String>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let user = c.user()?.clone();
+    if run(&app.pool, "DELETE FROM api_tokens WHERE id = ? AND user_id = ?", p![&id, s(&user, "id")]).await? == 0 {
+        return Err(not_found("not_found"));
+    }
+    audit(&app, None, Some(s(&user, "id")), "token.delete", "api_token", &id, json!({})).await?;
+    ok(json!({ "ok": true }))
+}
+
 // ---------------------------------------------------------- organizations
 
 pub async fn discover(State(app): State<App>, Query(q): Query<HashMap<String, String>>) -> Out {

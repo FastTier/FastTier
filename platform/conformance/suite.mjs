@@ -199,6 +199,30 @@ describe("two-factor authentication (TOTP)", () => {
   });
 });
 
+describe("personal API tokens", () => {
+  it("authenticates like a session until it is removed", async () => {
+    await fails("POST", "/auth/tokens", { body: { name: "nobody" } }, 401);
+    const created = await ok("POST", "/auth/tokens", { token: state.bob, body: { name: "cli" } }, 201);
+    assert.ok(created.token.startsWith("fta_"), created.token);
+    assert.equal(created.token.slice(0, 12), created.prefix);
+    await fails("POST", "/auth/tokens", { token: state.bob, body: { name: "bad", expires_in: 0 } }, 400);
+    await fails("POST", "/auth/tokens", { token: state.bob, body: { name: "bad", expires_in: 4000 } }, 400);
+
+    const listed = await ok("GET", "/auth/tokens", { token: state.bob });
+    assert.deepEqual(listed.tokens.map((t) => [t.name, t.prefix, t.last_used_at]), [["cli", created.prefix, null]]);
+
+    const me = await ok("GET", "/me", { token: created.token });
+    assert.equal(me.user.id, state.bobId);
+    assert.notEqual((await ok("GET", "/auth/tokens", { token: state.bob })).tokens[0].last_used_at, null);
+
+    // Only the owner may remove a token.
+    await fails("DELETE", `/auth/tokens/${created.id}`, { token: state.admin }, 404);
+    await ok("DELETE", `/auth/tokens/${created.id}`, { token: state.bob });
+    await fails("GET", "/me", { token: created.token }, 401);
+    await fails("DELETE", `/auth/tokens/${created.id}`, { token: state.bob }, 404);
+  });
+});
+
 describe("networks, ACL, routes and DNS", () => {
   it("creates networks and rejects overlapping ranges", async () => {
     const n = await ok("POST", `/orgs/${state.org}/networks`, { token: state.bob, body: { name: "office", cidr: "10.144.0.0/24" } }, 201);

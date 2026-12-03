@@ -458,6 +458,28 @@ test('an admin turns on two-factor authentication and signs in with a code', asy
     assert.equal((await me()).totp_enabled, false);
 });
 
+test('an admin issues an API token and revokes it', async () => {
+    await page.goto(`${base}/#/p`);
+    await page.locator('.ft-avatar').click();
+    await page.getByRole('menuitem', { name: 'API tokens' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.locator('[data-testid=token-name]').fill('ci');
+    await dialog.locator('[data-testid=token-create]').click();
+    const value = await dialog.locator('[data-testid=token-value]').inputValue();
+    assert.ok(value.startsWith('fta_'), value);
+    const me = await fetch(`${base}/api/platform/v1/me`, { headers: { authorization: `Bearer ${value}` } });
+    assert.equal(me.status, 200);
+
+    const row = dialog.locator('[data-testid=token-table] tr', { hasText: 'ci' });
+    await row.waitFor({ timeout: 8000 });
+    await row.locator('button').click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
+    await dialog.locator('[data-testid=token-table]').waitFor({ state: 'detached', timeout: 8000 });
+    const revoked = await fetch(`${base}/api/platform/v1/me`, { headers: { authorization: `Bearer ${value}` } });
+    assert.equal(revoked.status, 401);
+    await page.keyboard.press('Escape');
+});
+
 test('collapsing the sidebar keeps two-character labels', async () => {
     await page.goto(`${base}/#/p`);
     await page.locator('[data-nav=collapse]').click();

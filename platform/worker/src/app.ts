@@ -148,6 +148,17 @@ export function createApp(deps: Deps) {
       if (row) {
         c.set("user", row);
         c.set("session", hash);
+      } else {
+        // A personal API token authenticates like a session but cannot be logged out.
+        const tagged = await one<UserRow>(
+          db,
+          "SELECT u.* FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ? AND (t.expires_at IS NULL OR t.expires_at > ?) AND u.status = 'active'",
+          hash, now(),
+        );
+        if (tagged) {
+          await exec(db, "UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ?", now(), hash);
+          c.set("user", tagged);
+        }
       }
     }
     await next();
@@ -250,6 +261,40 @@ export function createApp(deps: Deps) {
   const hex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
   const otpauthUrl = (secret: string, account: string) =>
     `otpauth://totp/${encodeURIComponent(`FastTier:${account}`)}?secret=${secret}&issuer=FastTier&algorithm=SHA1&digits=6&period=30`;
+
+  api.get("/auth/tokens", async (c) => {
+    const user = requireUser(c);
+    const tokens = await many(db, "SELECT id, name, prefix, expires_at, created_at, last_used_at FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC", user.id);
+    return c.json({ tokens });
+  });
+
+  api.post("/auth/tokens", async (c) => {
+    const user = requireUser(c);
+    const body = await c.req.json().catch(() => ({}));
+    const name = str(body, "name", { required: true, max: 120 })!;
+    const days = body?.expires_in === undefined || body?.expires_in === null
+      ? null
+      : Number.isInteger(body.expires_in) && body.expires_in >= 1 && body.expires_in <= 3650
+        ? body.expires_in
+        : (() => { throw bad("invalid_request", "expires_in is a number of days, 1 to 3650"); })();
+    const token = `fta_${randomToken(32)}`;
+    const id = uuid();
+    await exec(
+      db,
+      "INSERT INTO api_tokens (id, user_id, name, prefix, token_hash, expires_at, created_at) VALUES (?,?,?,?,?,?,?)",
+      id, user.id, name, token.slice(0, 12), await sha256Hex(token), days === null ? null : now() + days * 86400, now(),
+    );
+    await audit(null, user.id, "token.create", "api_token", id, { name });
+    return c.json({ id, token, prefix: token.slice(0, 12) }, 201);
+  });
+
+  api.delete("/auth/tokens/:id", async (c) => {
+    const user = requireUser(c);
+    const res = await exec(db, "DELETE FROM api_tokens WHERE id = ? AND user_id = ?", c.req.param("id"), user.id);
+    if (!res.meta.changes) throw notFound();
+    await audit(null, user.id, "token.delete", "api_token", c.req.param("id"));
+    return c.json({ ok: true });
+  });
 
   api.post("/auth/totp/setup", async (c) => {
     const user = requireUser(c);

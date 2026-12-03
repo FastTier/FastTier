@@ -31,6 +31,18 @@ node platform/conformance/run.mjs rust
 
 The first registered user becomes the super administrator.
 
+## Accounts
+
+`POST /auth/login` accepts `{identifier, password, totp?}`. A user who turned on
+two-factor authentication must send a six-digit code; without it the answer is
+`401 totp_required`. `POST /auth/totp/setup`, `/auth/totp/enable` and
+`/auth/totp/disable` manage it; the codes come from one RFC 6238 implementation
+in `domain/`, so both backends agree.
+
+`POST /auth/tokens` issues a personal API token (`fta_…`) for scripts. It
+authenticates like a session token on every endpoint but cannot be logged out;
+`DELETE /auth/tokens/{id}` revokes it.
+
 ## Access gateway
 
 An application published on a network is served by the node named as its

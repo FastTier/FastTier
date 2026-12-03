@@ -33,8 +33,21 @@ pub async fn ctx(app: &App, headers: &HeaderMap) -> Res<Ctx> {
         p![&hash, now()],
     )
     .await?;
-    Ok(match user {
-        Some(user) => Ctx { user: Some(user), session: Some(hash) },
+    if let Some(user) = user {
+        return Ok(Ctx { user: Some(user), session: Some(hash) });
+    }
+    // A personal API token authenticates like a session but cannot be logged out.
+    let tagged = first(
+        &app.pool,
+        "SELECT u.* FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ? AND (t.expires_at IS NULL OR t.expires_at > ?) AND u.status = 'active'",
+        p![&hash, now()],
+    )
+    .await?;
+    if tagged.is_some() {
+        run(&app.pool, "UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ?", p![now(), &hash]).await?;
+    }
+    Ok(match tagged {
+        Some(user) => Ctx { user: Some(user), session: None },
         None => Ctx { user: None, session: None },
     })
 }
