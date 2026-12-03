@@ -1295,6 +1295,20 @@ export function createApp(deps: Deps) {
   });
 
   // ----------------------------------------------------------------- nodes
+  const parseHealth = (value: unknown) => {
+    if (typeof value !== "string" || !value) return null;
+    try {
+      const parsed = JSON.parse(value);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch { return null; }
+  };
+  const healthWarnings = (health: any) => {
+    const out: string[] = [];
+    if (health?.disk_encrypted === false) out.push("disk_not_encrypted");
+    if (health?.firewall === false) out.push("firewall_off");
+    return out;
+  };
+
   const nodeView = (n: any) => ({
     id: n.id,
     org_id: n.org_id,
@@ -1313,6 +1327,9 @@ export function createApp(deps: Deps) {
     wg_port: n.wg_port,
     load: n.load,
     key_expires_at: n.key_expires_at,
+    health: parseHealth(n.health),
+    health_at: n.health_at,
+    warnings: healthWarnings(parseHealth(n.health)),
   });
 
   api.get("/orgs/:org/nodes", async (c) => {
@@ -1421,6 +1438,9 @@ export function createApp(deps: Deps) {
     status: t.status,
     last_seen: t.last_seen,
     key_expires_at: t.key_expires_at,
+    health: parseHealth(t.health),
+    health_at: t.health_at,
+    warnings: healthWarnings(parseHealth(t.health)),
   });
 
   api.get("/orgs/:org/terminals", async (c) => {
@@ -2051,6 +2071,25 @@ export function createApp(deps: Deps) {
   });
 
   // ------------------------------------------------------------ control v2
+  function healthReport(value: unknown): Record<string, unknown> | null {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== "object" || Array.isArray(value)) throw bad("invalid_health");
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (key === "disk_encrypted" || key === "firewall") {
+        if (typeof item !== "boolean") throw bad("invalid_health");
+        out[key] = item;
+      } else if (key === "os_version" || key === "agent_version") {
+        if (typeof item !== "string") throw bad("invalid_health");
+        out[key] = item.slice(0, 64);
+      } else if (key === "uptime") {
+        if (!Number.isInteger(item) || (item as number) < 0 || (item as number) > 1_000_000_000) throw bad("invalid_health");
+        out[key] = item;
+      }
+    }
+    return out;
+  }
+
   api.post("/control/v2/enroll", async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const kind = str(body, "kind", { required: true });
@@ -2396,6 +2435,7 @@ export function createApp(deps: Deps) {
   api.post("/control/v2/report", async (c) => {
     const { kind, device } = await deviceAuth(c);
     const body = await c.req.json().catch(() => ({}));
+    const health = healthReport(body.health);
     if (kind === "node") {
       const sets = ["last_seen = ?"];
       const values: unknown[] = [now()];
@@ -2408,11 +2448,15 @@ export function createApp(deps: Deps) {
       let wgChanged = false;
       if (typeof body.public_key === "string" && body.public_key.length <= 256 && body.public_key !== device.public_key) (sets.push("public_key = ?"), values.push(body.public_key), (wgChanged = true));
       if (Number.isInteger(body.wg_port) && body.wg_port >= 1 && body.wg_port <= 65535 && body.wg_port !== device.wg_port) (sets.push("wg_port = ?"), values.push(body.wg_port), (wgChanged = true));
+      if (health) (sets.push("health = ?"), sets.push("health_at = ?"), values.push(JSON.stringify(health), now()));
       const addrsChanged = Array.isArray(body.public_addrs) && JSON.stringify(body.public_addrs.map(String)) !== device.public_addrs;
       await exec(db, `UPDATE nodes SET ${sets.join(", ")} WHERE id = ?`, ...values, device.id);
       if (addrsChanged || wgChanged) await bump(device.org_id);
     } else {
-      await exec(db, "UPDATE terminals SET last_seen = ? WHERE id = ?", now(), device.id);
+      const sets = ["last_seen = ?"];
+      const values: unknown[] = [now()];
+      if (health) (sets.push("health = ?"), sets.push("health_at = ?"), values.push(JSON.stringify(health), now()));
+      await exec(db, `UPDATE terminals SET ${sets.join(", ")} WHERE id = ?`, ...values, device.id);
     }
     await creditUsage(kind, device, body);
     const org = (await one<any>(db, "SELECT revision FROM organizations WHERE id = ?", device.org_id))!;

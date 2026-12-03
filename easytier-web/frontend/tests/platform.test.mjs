@@ -520,6 +520,19 @@ test('an admin sets a key lifetime and rotates a node key from the console', asy
     const newMap = await fetch(`${base}/api/platform/v1/control/v2/map`, { headers: { authorization: `Bearer ${fresh}` } });
     assert.equal(newMap.status, 200);
 
+    const report = health => fetch(`${base}/api/platform/v1/control/v2/report`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${fresh}` },
+        body: JSON.stringify({ health }),
+    });
+    assert.equal((await report({ disk_encrypted: false, firewall: true })).status, 200);
+    await page.getByRole('button', { name: 'Refresh' }).first().click();
+    await row.getByText('Disk not encrypted').waitFor({ timeout: 8000 });
+    await shot('device-health');
+    assert.equal((await report({ disk_encrypted: true, firewall: true })).status, 200);
+    await page.getByRole('button', { name: 'Refresh' }).first().click();
+    await row.getByText('Disk not encrypted').waitFor({ state: 'detached', timeout: 8000 });
+
     await api('PATCH', `/orgs/${org.id}`, { device_key_days: 0 }, login.token);
     await api('DELETE', `/orgs/${org.id}/nodes/${node.device_id}`, undefined, login.token);
 });

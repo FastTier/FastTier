@@ -71,6 +71,7 @@ pub async fn delete_key(State(app): State<App>, headers: HeaderMap, Path((org, i
 
 pub fn node_view(n: &Value) -> Value {
     let online = n["last_seen"].as_i64().is_some_and(|t| t > now() - ONLINE_WINDOW);
+    let health = health_view(n);
     json!({
         "id": n["id"], "org_id": n["org_id"], "owner_user_id": n["owner_user_id"], "name": n["name"], "status": n["status"],
         "online": online, "last_seen": n["last_seen"], "os": n["os"], "version": n["version"],
@@ -78,7 +79,27 @@ pub fn node_view(n: &Value) -> Value {
         "allow_relay": i(n, "allow_relay") != 0, "allow_terminal": i(n, "allow_terminal") != 0,
         "max_terminals": n["max_terminals"], "load": n["load"], "wg_port": n["wg_port"],
         "key_expires_at": n["key_expires_at"],
+        "health": health, "health_at": n["health_at"], "warnings": health_warnings(&health),
     })
+}
+
+fn health_view(row: &Value) -> Value {
+    match row["health"].as_str() {
+        Some(text) => serde_json::from_str(text).unwrap_or(Value::Null),
+        None => Value::Null,
+    }
+}
+
+/// Only signals the device explicitly reported as bad; silence is not a warning.
+fn health_warnings(health: &Value) -> Vec<&'static str> {
+    let mut out = vec![];
+    if health["disk_encrypted"].as_bool() == Some(false) {
+        out.push("disk_not_encrypted");
+    }
+    if health["firewall"].as_bool() == Some(false) {
+        out.push("firewall_off");
+    }
+    out
 }
 
 async fn get_node(app: &App, org_id: &str, id: &str) -> Res<Value> {
@@ -211,10 +232,12 @@ pub async fn leave_node(State(app): State<App>, headers: HeaderMap, Path((org, i
 // ------------------------------------------------------------- terminals
 
 fn terminal_view(t: &Value) -> Value {
+    let health = health_view(t);
     json!({
         "id": t["id"], "user_id": t["user_id"], "org_id": t["org_id"], "name": t["name"], "protocol": t["protocol"],
         "node_id": t["node_id"], "status": t["status"], "last_seen": t["last_seen"],
         "key_expires_at": t["key_expires_at"],
+        "health": health, "health_at": t["health_at"], "warnings": health_warnings(&health),
     })
 }
 

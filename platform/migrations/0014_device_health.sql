@@ -1,0 +1,7 @@
+ALTER TABLE nodes ADD COLUMN health TEXT;
+
+ALTER TABLE nodes ADD COLUMN health_at INTEGER;
+
+ALTER TABLE terminals ADD COLUMN health TEXT;
+
+ALTER TABLE terminals ADD COLUMN health_at INTEGER;

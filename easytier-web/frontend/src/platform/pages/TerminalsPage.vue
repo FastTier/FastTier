@@ -30,6 +30,7 @@ const mine = (terminal: TerminalInfo) => terminal.user_id === session.user?.id |
 const keyState = (terminal: TerminalInfo) => !terminal.key_expires_at ? tr('devices.key_never')
     : terminal.key_expires_at <= Date.now() / 1000 ? tr('devices.key_expired')
         : formatTime(terminal.key_expires_at);
+const warningText = (code: string) => code === 'disk_not_encrypted' ? tr('devices.warn_disk_not_encrypted') : tr('devices.warn_firewall_off');
 
 function remove(terminal: TerminalInfo) {
     confirmDelete(terminal.name, async () => {
@@ -126,7 +127,10 @@ async function copyRotated() {
                 <td><strong>{{ terminal.name }}</strong></td>
                 <td><span class="ft-tag">{{ terminal.protocol }}</span></td>
                 <td>{{ nodeName(terminal.node_id) }}</td>
-                <td><span class="ft-tag" :class="terminal.status === 'active' ? 'ok' : 'warn'">{{ terminal.status }}</span></td>
+                <td>
+                    <span class="ft-tag" :class="terminal.status === 'active' ? 'ok' : 'warn'">{{ terminal.status }}</span>
+                    <div v-for="warning in terminal.warnings" :key="warning" style="margin-top: 4px"><span class="ft-tag bad">{{ warningText(warning) }}</span></div>
+                </td>
                 <td class="ft-muted">{{ formatTime(terminal.last_seen) }}</td>
                 <td class="ft-muted">{{ keyState(terminal) }}</td>
                 <td>

@@ -789,6 +789,34 @@ describe("device keys expire and can be rotated", () => {
   });
 });
 
+describe("device health", () => {
+  const report = (health) => ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: { health } });
+  const seenNode = async () => (await ok("GET", `/orgs/${state.org}/nodes`, { token: state.bob })).nodes.find((item) => item.id === state.nodeA.device_id);
+
+  it("keeps the reported snapshot and derives warnings", async () => {
+    await report({ disk_encrypted: false, firewall: true, os_version: "Ubuntu 24.04", agent_version: "1.2.3", uptime: 3600, vendor: "ignored" });
+    let seen = await seenNode();
+    assert.deepEqual(seen.health, { disk_encrypted: false, firewall: true, os_version: "Ubuntu 24.04", agent_version: "1.2.3", uptime: 3600 });
+    assert.deepEqual(seen.warnings, ["disk_not_encrypted"]);
+    assert.ok(seen.health_at > 0);
+
+    await report({ disk_encrypted: true, firewall: false });
+    seen = await seenNode();
+    assert.deepEqual(seen.warnings, ["firewall_off"]);
+
+    await report({ disk_encrypted: true, firewall: true });
+    assert.deepEqual((await seenNode()).warnings, []);
+  });
+
+  it("rejects malformed snapshots", async () => {
+    const url = "/control/v2/report";
+    await fails("POST", url, { token: state.nodeA.device_token, body: { health: [] } }, 400, "invalid_health");
+    await fails("POST", url, { token: state.nodeA.device_token, body: { health: { disk_encrypted: "yes" } } }, 400, "invalid_health");
+    await fails("POST", url, { token: state.nodeA.device_token, body: { health: { uptime: -1 } } }, 400, "invalid_health");
+    await fails("POST", url, { token: state.nodeA.device_token, body: { health: { os_version: 5 } } }, 400, "invalid_health");
+  });
+});
+
 describe("temporary access grants (JIT)", () => {
   const base = () => `/orgs/${state.org}/networks/${state.net}/apps`;
   const app = (extra = {}) => ({

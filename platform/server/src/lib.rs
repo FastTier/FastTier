@@ -45,6 +45,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0011_access_grants.sql", include_str!("../../migrations/0011_access_grants.sql")),
     ("0012_webhooks.sql", include_str!("../../migrations/0012_webhooks.sql")),
     ("0013_device_keys.sql", include_str!("../../migrations/0013_device_keys.sql")),
+    ("0014_device_health.sql", include_str!("../../migrations/0014_device_health.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,

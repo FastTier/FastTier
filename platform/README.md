@@ -88,6 +88,17 @@ until the device is rotated; rotation retires the old token immediately and
 the new one is shown only in that response. Managers rotate any device of the
 organisation, an owner rotates the devices they own.
 
+## Device health
+
+`POST /control/v2/report` accepts an optional `health` snapshot alongside the
+heartbeat: `{disk_encrypted?, firewall?, os_version?, agent_version?, uptime?}`
+(booleans, strings ≤64 characters, non-negative uptime seconds). Unknown fields
+are dropped and a wrong type answers 400 `invalid_health`. The snapshot and its
+`health_at` are stored on the node or terminal and returned by the device
+lists; `warnings` derives `disk_not_encrypted` and `firewall_off` only from
+signals the device explicitly reported as bad, so silence is not a warning.
+The console shows those warnings under the device status.
+
 ## Webhooks
 
 An organisation can point FastTier at HTTPS endpoints:

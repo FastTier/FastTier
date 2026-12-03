@@ -37,6 +37,7 @@ const mayRotate = (node: NodeInfo) => can.network() || node.owner_user_id === se
 const keyState = (node: NodeInfo) => !node.key_expires_at ? tr('devices.key_never')
     : node.key_expires_at <= Date.now() / 1000 ? tr('devices.key_expired')
         : formatTime(node.key_expires_at);
+const warningText = (code: string) => code === 'disk_not_encrypted' ? tr('devices.warn_disk_not_encrypted') : tr('devices.warn_firewall_off');
 
 async function approve(node: NodeInfo) {
     try { await api.approveNode(currentOrg.value!.id, node.id, {}); notify.ok(tr('common.saved')); await load(); } catch (error) { notify.fail(error); }
@@ -134,7 +135,10 @@ async function copyRotated() {
                 <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('common.status') }}</th><th>{{ tr('nodes.os') }}</th><th>{{ tr('nodes.version') }}</th><th>{{ tr('nodes.tags') }}</th><th>{{ tr('nodes.load') }}</th><th>{{ tr('nodes.seen') }}</th><th>{{ tr('devices.key_expires') }}</th><th /></tr></thead>
                 <tbody><tr v-for="node in nodes" :key="node.id">
                     <td><strong>{{ node.name }}</strong></td>
-                    <td><span class="ft-tag" :class="stateOf(node)[0]">{{ tr(stateOf(node)[1]) }}</span></td>
+                    <td>
+                        <span class="ft-tag" :class="stateOf(node)[0]">{{ tr(stateOf(node)[1]) }}</span>
+                        <div v-for="warning in node.warnings" :key="warning" style="margin-top: 4px"><span class="ft-tag bad">{{ warningText(warning) }}</span></div>
+                    </td>
                     <td>{{ node.os || tr('common.none') }}</td>
                     <td class="ft-mono">{{ node.version || tr('common.none') }}</td>
                     <td><span v-for="tag in node.tags" :key="tag" class="ft-tag">{{ tag }}</span></td>

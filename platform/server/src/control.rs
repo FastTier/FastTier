@@ -536,6 +536,7 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
     let device = device_auth(&app, &headers).await?;
     let b = body(&bytes);
     let d = &device.row;
+    let health = health_of(&b)?;
     if device.kind == "node" {
         let mut sets = vec!["last_seen = ?"];
         let mut values: Vec<P> = vec![now().into()];
@@ -573,13 +574,28 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
             values.push(port.into());
             wg_changed = true;
         }
+        if let Some(snapshot) = &health {
+            sets.push("health = ?");
+            sets.push("health_at = ?");
+            values.push(snapshot.to_string().into());
+            values.push(now().into());
+        }
         values.push(s(d, "id").into());
         run(&app.pool, &format!("UPDATE nodes SET {} WHERE id = ?", sets.join(", ")), values).await?;
         if addrs_changed || wg_changed {
             bump(&app, s(d, "org_id")).await?;
         }
     } else {
-        run(&app.pool, "UPDATE terminals SET last_seen = ? WHERE id = ?", p![now(), s(d, "id")]).await?;
+        let mut sets = vec!["last_seen = ?"];
+        let mut values: Vec<P> = vec![now().into()];
+        if let Some(snapshot) = &health {
+            sets.push("health = ?");
+            sets.push("health_at = ?");
+            values.push(snapshot.to_string().into());
+            values.push(now().into());
+        }
+        values.push(s(d, "id").into());
+        run(&app.pool, &format!("UPDATE terminals SET {} WHERE id = ?", sets.join(", ")), values).await?;
     }
     let org = first(&app.pool, "SELECT revision FROM organizations WHERE id = ?", p![s(d, "org_id")]).await?.unwrap();
     limits::credit_usage(&app, device.kind, d, &b).await?;
@@ -587,3 +603,60 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
     ok(json!({ "ok": true, "revision": org["revision"], "limit": limit }))
 }
 
+/// A self-reported health snapshot; unknown fields are dropped, wrong types rejected.
+fn health_of(b: &Value) -> Res<Option<Value>> {
+    let Some(health) = b.get("health") else { return Ok(None) };
+    if health.is_null() {
+        return Ok(None);
+    }
+    let fields = health.as_object().ok_or_else(|| bad("invalid_health"))?;
+    let mut snapshot = serde_json::Map::new();
+    for (key, value) in fields {
+        match key.as_str() {
+            "disk_encrypted" | "firewall" => {
+                let flag = value.as_bool().ok_or_else(|| bad("invalid_health"))?;
+                snapshot.insert(key.clone(), json!(flag));
+            }
+            "os_version" | "agent_version" => {
+                let text = value.as_str().ok_or_else(|| bad("invalid_health"))?;
+                snapshot.insert(key.clone(), json!(text.chars().take(64).collect::<String>()));
+            }
+            "uptime" => {
+                let seconds = value.as_i64().filter(|n| (0..=1_000_000_000).contains(n)).ok_or_else(|| bad("invalid_health"))?;
+                snapshot.insert(key.clone(), json!(seconds));
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(Value::Object(snapshot)))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_snapshots_keep_known_fields_and_drop_the_rest() {
+        let snapshot = health_of(&json!({ "health": { "disk_encrypted": false, "firewall": true, "os_version": "Ubuntu 24.04", "uptime": 60, "vendor": "acme" } })).unwrap().unwrap();
+        assert_eq!(snapshot, json!({ "disk_encrypted": false, "firewall": true, "os_version": "Ubuntu 24.04", "uptime": 60 }));
+        assert_eq!(health_of(&json!({})).unwrap(), None);
+        assert_eq!(health_of(&json!({ "health": null })).unwrap(), None);
+        assert_eq!(health_of(&json!({ "health": {} })).unwrap(), Some(json!({})));
+    }
+
+    #[test]
+    fn health_snapshots_reject_wrong_types() {
+        for bad_health in [
+            json!([]),
+            json!({ "disk_encrypted": "yes" }),
+            json!({ "firewall": 1 }),
+            json!({ "os_version": 5 }),
+            json!({ "agent_version": [] }),
+            json!({ "uptime": -1 }),
+            json!({ "uptime": 1.5 }),
+        ] {
+            assert!(health_of(&json!({ "health": bad_health })).is_err(), "{bad_health}");
+        }
+    }
+}
