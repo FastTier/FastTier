@@ -6,7 +6,7 @@ import InputText from 'primevue/inputtext';
 import Password from 'primevue/password';
 import Toast from 'primevue/toast';
 import Icon from '../../assets/fasttier.svg';
-import { api } from '../api';
+import { ApiError, api } from '../api';
 import { refreshSession, startSession } from '../session';
 import { locale, setLocale, tr } from '../i18n';
 import { appearance, THEME_MODES } from '../theme';
@@ -21,10 +21,12 @@ const identifier = ref('');
 const email = ref('');
 const username = ref('');
 const password = ref('');
+const totp = ref('');
+const needsTotp = ref(false);
 const inviteCode = ref('');
 const busy = ref(false);
 
-const canSubmit = computed(() => (props.registering ? email.value.trim() !== '' : identifier.value.trim() !== '') && password.value.length > 0);
+const canSubmit = computed(() => (props.registering ? email.value.trim() !== '' : identifier.value.trim() !== '') && password.value.length > 0 && (!needsTotp.value || totp.value.trim().length === 6));
 
 async function submit() {
     if (!canSubmit.value || busy.value) return;
@@ -37,13 +39,18 @@ async function submit() {
                 password: password.value,
                 invite_code: inviteCode.value.trim() || undefined,
             })
-            : await api.login(identifier.value.trim(), password.value);
+            : await api.login(identifier.value.trim(), password.value, needsTotp.value ? totp.value.trim() : undefined);
         startSession(result.token, result.user);
         await refreshSession();
         const redirect = route.query.redirect;
         router.replace(typeof redirect === 'string' && redirect.startsWith('/p') ? redirect : '/p');
     } catch (error) {
-        notify.fail(error);
+        if (error instanceof ApiError && error.code === 'totp_required') {
+            needsTotp.value = true;
+            notify.ok(tr('auth.totp_required'));
+        } else {
+            notify.fail(error);
+        }
     } finally {
         busy.value = false;
     }
@@ -75,6 +82,9 @@ function cycleMode() {
                     <div class="ft-field"><label>{{ tr('auth.username') }}</label><InputText v-model="username" autocomplete="username" fluid /></div>
                 </template>
                 <div v-else class="ft-field"><label>{{ tr('auth.identifier') }}</label><InputText v-model="identifier" autocomplete="username" fluid /></div>
+                <div v-if="needsTotp" class="ft-field"><label>{{ tr('auth.totp_code') }}</label>
+                    <InputText v-model="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" class="ft-mono" data-testid="login-totp" />
+                </div>
                 <div class="ft-field"><label>{{ tr('auth.password') }}</label>
                     <Password v-model="password" :feedback="false" toggle-mask fluid
                         :input-props="{ autocomplete: registering ? 'new-password' : 'current-password' }" />

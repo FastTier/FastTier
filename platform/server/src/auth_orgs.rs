@@ -111,8 +111,79 @@ pub async fn authenticate(app: &App, identifier: &str, password: &str) -> Res<Va
 pub async fn login(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Out {
     let b = body(&bytes);
     let user = authenticate(&app, &str_req(&b, "identifier", 256)?, &str_req(&b, "password", 256)?).await?;
+    if i(&user, "totp_enabled") != 0 {
+        let Some(code) = str_opt(&b, "totp", 16)? else {
+            return Err(unauthorized("totp_required"));
+        };
+        let secret = s(&user, "totp_secret").to_string();
+        if secret.is_empty() || call_domain("totp.verify", json!({ "secret": secret, "code": code, "at": now() }))?["ok"] != true {
+            return Err(unauthorized("invalid_totp"));
+        }
+    }
     let token = create_session(&app, s(&user, "id"), &headers).await?;
     ok(json!({ "token": token, "user": public_user(&user) }))
+}
+
+fn otpauth_url(secret: &str, account: &str) -> String {
+    let label = urlencode(&format!("FastTier:{account}"));
+    format!("otpauth://totp/{label}?secret={secret}&issuer=FastTier&algorithm=SHA1&digits=6&period=30")
+}
+
+/// Percent-encodes everything except unreserved characters, so the label in an
+/// `otpauth://` URL is spelled the same by both backends.
+fn urlencode(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (byte as char).to_string(),
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+/// Starts two-factor enrolment: the secret is kept pending until a code proves it.
+pub async fn totp_setup(State(app): State<App>, headers: HeaderMap) -> Out {
+    use rand::RngCore;
+    let c = ctx(&app, &headers).await?;
+    let user = c.user()?.clone();
+    if i(&user, "totp_enabled") != 0 {
+        return Err(conflict("totp_already_enabled"));
+    }
+    let mut seed = [0u8; 20];
+    rand::thread_rng().fill_bytes(&mut seed);
+    let seed_hex: String = seed.iter().map(|b| format!("{b:02x}")).collect();
+    let secret = call_domain("totp.secret", json!({ "seed_hex": seed_hex }))?["secret"].as_str().unwrap_or_default().to_string();
+    run(&app.pool, "UPDATE users SET totp_pending = ? WHERE id = ?", p![&secret, s(&user, "id")]).await?;
+    let account = user["email"].as_str().or(user["username"].as_str()).unwrap_or("account").to_string();
+    ok(json!({ "secret": secret, "otpauth_url": otpauth_url(&secret, &account) }))
+}
+
+pub async fn totp_enable(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let user = c.user()?.clone();
+    let b = body(&bytes);
+    let code = str_req(&b, "code", 16)?;
+    let pending = user["totp_pending"].as_str().unwrap_or_default().to_string();
+    if pending.is_empty() {
+        return Err(bad("totp_not_started"));
+    }
+    if call_domain("totp.verify", json!({ "secret": pending, "code": code, "at": now() }))?["ok"] != true {
+        return Err(unauthorized("invalid_totp"));
+    }
+    run(&app.pool, "UPDATE users SET totp_secret = ?, totp_pending = NULL, totp_enabled = 1 WHERE id = ?", p![&pending, s(&user, "id")]).await?;
+    audit(&app, None, Some(s(&user, "id")), "user.totp_enable", "user", s(&user, "id"), json!({})).await?;
+    ok(json!({ "ok": true }))
+}
+
+pub async fn totp_disable(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let user = c.user()?.clone();
+    let b = body(&bytes);
+    let password = str_req(&b, "password", 256)?;
+    let identifier = user["email"].as_str().or(user["username"].as_str()).unwrap_or_default().to_string();
+    authenticate(&app, &identifier, &password).await?;
+    run(&app.pool, "UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_enabled = 0 WHERE id = ?", p![s(&user, "id")]).await?;
+    audit(&app, None, Some(s(&user, "id")), "user.totp_disable", "user", s(&user, "id"), json!({})).await?;
+    ok(json!({ "ok": true }))
 }
 
 pub async fn logout(State(app): State<App>, headers: HeaderMap) -> Out {

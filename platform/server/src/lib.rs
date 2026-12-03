@@ -39,6 +39,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0006_port_forwards.sql", include_str!("../../migrations/0006_port_forwards.sql")),
     ("0007_gateway_apps.sql", include_str!("../../migrations/0007_gateway_apps.sql")),
     ("0008_plugins.sql", include_str!("../../migrations/0008_plugins.sql")),
+    ("0009_totp.sql", include_str!("../../migrations/0009_totp.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -89,6 +90,9 @@ pub fn router(app: App) -> Router {
         .route("/auth/register", post(a::register))
         .route("/auth/login", post(a::login))
         .route("/auth/logout", post(a::logout))
+        .route("/auth/totp/setup", post(a::totp_setup))
+        .route("/auth/totp/enable", post(a::totp_enable))
+        .route("/auth/totp/disable", post(a::totp_disable))
         .route("/me", get(a::me))
         .route("/orgs/discover", get(a::discover))
         .route("/orgs", post(a::create_org))

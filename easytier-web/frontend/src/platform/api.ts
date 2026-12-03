@@ -50,7 +50,7 @@ const patch = <T>(path: string, body: unknown) => request<T>('PATCH', path, body
 const put = <T>(path: string, body: unknown) => request<T>('PUT', path, body);
 const del = <T>(path: string) => request<T>('DELETE', path);
 
-export interface User { id: string; email: string | null; username: string | null; phone: string | null; display_name: string; is_super_admin: boolean; locale: string }
+export interface User { id: string; email: string | null; username: string | null; phone: string | null; display_name: string; is_super_admin: boolean; locale: string; totp_enabled: boolean }
 export interface Org { id: string; slug: string; name: string; hidden: boolean; self_enroll: boolean; allow_pending: boolean; max_terminals_per_user: number; revision: number; role?: string }
 export interface Network { id: string; org_id: string; name: string; cidr: string; topology: string; discovery: boolean; created_at: number; members?: NetworkMember[] }
 export interface NetworkMember { id: string; name: string; kind: 'node' | 'terminal'; ip: string }
@@ -89,7 +89,10 @@ const o = (org: string) => `/orgs/${org}`;
 export const api = {
     health: () => get<{ status: string; backend: string }>('/health'),
     register: (b: { email?: string; username?: string; password: string; invite_code?: string }) => post<{ token: string; user: User }>('/auth/register', b),
-    login: (identifier: string, password: string) => post<{ token: string; user: User }>('/auth/login', { identifier, password }),
+    login: (identifier: string, password: string, totp?: string) => post<{ token: string; user: User }>('/auth/login', { identifier, password, ...(totp ? { totp } : {}) }),
+    totpSetup: () => post<{ secret: string; otpauth_url: string }>('/auth/totp/setup'),
+    totpEnable: (code: string) => post<{ ok: boolean }>('/auth/totp/enable', { code }),
+    totpDisable: (password: string) => post<{ ok: boolean }>('/auth/totp/disable', { password }),
     logout: () => post<{ ok: boolean }>('/auth/logout'),
     me: () => get<{ user: User; orgs: Org[] }>('/me'),
     discover: (q = '') => get<{ orgs: DiscoveredOrg[] }>(`/orgs/discover?q=${encodeURIComponent(q)}`),

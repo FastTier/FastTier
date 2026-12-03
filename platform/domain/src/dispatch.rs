@@ -39,6 +39,15 @@ pub fn dispatch(op: &str, input: &str) -> String {
         "jwt.jwks" => run(input, |r| Ok(crate::jwt::jwks(&r))),
         "access.evaluate" => run(input, |r| Ok(crate::access::evaluate(&r))),
         "access.host" => run(input, |r| Ok(serde_json::json!({ "host": crate::access::normalize_host(&r)? }))),
+        "totp.code" => run(input, |r: crate::totp::CodeRequest| {
+            Ok(json!({ "code": crate::totp::code(&r.secret, r.at)? }))
+        }),
+        "totp.secret" => run(input, |r: crate::totp::SecretRequest| {
+            Ok(json!({ "secret": crate::totp::secret_from_seed(&r)? }))
+        }),
+        "totp.verify" => run(input, |r: crate::totp::VerifyRequest| {
+            Ok(json!({ "ok": crate::totp::verify(&r.secret, &r.code, r.at) }))
+        }),
         other => Err(format!("unknown operation: {other}")),
     };
     match result {

@@ -44,6 +44,9 @@ interface UserRow {
   status: string;
   locale: string;
   created_at: number;
+  totp_secret: string | null;
+  totp_pending: string | null;
+  totp_enabled: number;
 }
 
 const publicUser = (u: UserRow) => ({
@@ -54,6 +57,7 @@ const publicUser = (u: UserRow) => ({
   display_name: u.display_name,
   is_super_admin: !!u.is_super_admin,
   locale: u.locale,
+  totp_enabled: !!u.totp_enabled,
 });
 
 const uuid = () => crypto.randomUUID();
@@ -233,8 +237,49 @@ export function createApp(deps: Deps) {
   api.post("/auth/login", async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const user = await authenticate(str(body, "identifier", { required: true })!, str(body, "password", { required: true })!);
+    if (user.totp_enabled) {
+      const code = str(body, "totp", { max: 16 });
+      if (!code) throw new HttpError(401, "totp_required");
+      const { ok } = call<{ ok: boolean }>("totp.verify", { secret: user.totp_secret ?? "", code, at: now() });
+      if (!ok) throw new HttpError(401, "invalid_totp");
+    }
     const token = await createSession(user.id, c.req.header("user-agent") ?? "");
     return c.json({ token, user: publicUser(user) });
+  });
+
+  const hex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const otpauthUrl = (secret: string, account: string) =>
+    `otpauth://totp/${encodeURIComponent(`FastTier:${account}`)}?secret=${secret}&issuer=FastTier&algorithm=SHA1&digits=6&period=30`;
+
+  api.post("/auth/totp/setup", async (c) => {
+    const user = requireUser(c);
+    if (user.totp_enabled) throw new HttpError(409, "totp_already_enabled");
+    const seed = crypto.getRandomValues(new Uint8Array(20));
+    const { secret } = call<{ secret: string }>("totp.secret", { seed_hex: hex(seed) });
+    await exec(db, "UPDATE users SET totp_pending = ? WHERE id = ?", secret, user.id);
+    return c.json({ secret, otpauth_url: otpauthUrl(secret, user.email ?? user.username ?? "account") });
+  });
+
+  api.post("/auth/totp/enable", async (c) => {
+    const user = requireUser(c);
+    const body = await c.req.json().catch(() => ({}));
+    const code = str(body, "code", { required: true, max: 16 })!;
+    if (!user.totp_pending) throw bad("totp_not_started");
+    const { ok } = call<{ ok: boolean }>("totp.verify", { secret: user.totp_pending, code, at: now() });
+    if (!ok) throw new HttpError(401, "invalid_totp");
+    await exec(db, "UPDATE users SET totp_secret = ?, totp_pending = NULL, totp_enabled = 1 WHERE id = ?", user.totp_pending, user.id);
+    await audit(null, user.id, "user.totp_enable", "user", user.id);
+    return c.json({ ok: true });
+  });
+
+  api.post("/auth/totp/disable", async (c) => {
+    const user = requireUser(c);
+    const body = await c.req.json().catch(() => ({}));
+    const password = str(body, "password", { required: true })!;
+    await authenticate(user.email ?? user.username ?? "", password);
+    await exec(db, "UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_enabled = 0 WHERE id = ?", user.id);
+    await audit(null, user.id, "user.totp_disable", "user", user.id);
+    return c.json({ ok: true });
   });
 
   api.post("/auth/logout", async (c) => {

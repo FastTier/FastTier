@@ -8,6 +8,7 @@ import Toast from 'primevue/toast';
 import ConfirmDialog from 'primevue/confirmdialog';
 import Icon from '../../assets/fasttier.svg';
 import AppearancePanel from './AppearancePanel.vue';
+import TotpDialog from './TotpDialog.vue';
 import { appearance, THEME_MODES } from '../theme';
 import { can, currentOrg, selectOrg, session, signOut } from '../session';
 import { locale, setLocale, tr, type MessageKey } from '../i18n';
@@ -19,6 +20,7 @@ const COLLAPSE_KEY = 'ft-sidebar-collapsed';
 const collapsed = ref(localStorage.getItem(COLLAPSE_KEY) === '1');
 const mobileOpen = ref(false);
 const appearanceOpen = ref(false);
+const totpOpen = ref(false);
 const orgMenu = ref();
 const userMenu = ref();
 
@@ -65,6 +67,7 @@ const orgItems = computed(() => [
 const userItems = computed(() => [
     { label: session.user?.display_name ?? '', icon: 'pi pi-user', disabled: true },
     { separator: true },
+    { label: tr('auth.two_factor'), icon: 'pi pi-shield', command: () => { totpOpen.value = true; } },
     { label: tr('nav.legacy'), icon: 'pi pi-external-link', command: () => router.push({ name: 'dashboard' }) },
     {
         label: tr('auth.logout'), icon: 'pi pi-sign-out', command: async () => {
@@ -127,6 +130,7 @@ const initial = computed(() => Array.from(session.user?.display_name || '?')[0]?
                     @click="appearanceOpen = true" />
                 <button type="button" class="ft-avatar" style="border: 0; cursor: pointer" @click="userMenu.toggle($event)">{{ initial }}</button>
                 <Menu ref="userMenu" :model="userItems" popup />
+                <TotpDialog v-model:visible="totpOpen" />
             </header>
             <main class="ft-content"><router-view /></main>
         </div>

@@ -9,6 +9,7 @@ pub mod acl;
 pub mod dispatch;
 pub mod ipam;
 pub mod jwt;
+pub mod totp;
 pub mod limits;
 pub mod payments;
 pub mod pricing;

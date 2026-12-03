@@ -98,5 +98,6 @@ pub fn public_user(u: &Value) -> Value {
         "display_name": u["display_name"],
         "is_super_admin": i(u, "is_super_admin") != 0,
         "locale": u["locale"],
+        "totp_enabled": i(u, "totp_enabled") != 0,
     })
 }

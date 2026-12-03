@@ -5,7 +5,7 @@
 // It expects a freshly created, empty database: the first registered user
 // becomes the super admin.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { before, describe, it } from "node:test";
 
 const BASE = (process.env.BASE_URL ?? "http://127.0.0.1:8787").replace(/\/$/, "");
@@ -141,6 +141,61 @@ describe("organizations, members and invitations", () => {
     const me = await ok("GET", "/me", { token: joined.token });
     assert.deepEqual(me.orgs.map((o) => o.slug), ["acme"]);
     await fails("POST", "/auth/register", { body: { username: "erin", password: "erin-password-1", invite_code: "bogus" } }, 400, "invalid_invite");
+  });
+});
+
+describe("two-factor authentication (TOTP)", () => {
+  const base32 = (text) => {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let bits = 0;
+    let value = 0;
+    const out = [];
+    for (const character of text.replace(/=+$/, "")) {
+      value = (value << 5) | alphabet.indexOf(character.toUpperCase());
+      bits += 5;
+      if (bits >= 8) {
+        bits -= 8;
+        out.push((value >>> bits) & 0xff);
+      }
+    }
+    return Buffer.from(out);
+  };
+  // RFC 6238: HMAC-SHA1 over the step counter, dynamic truncation, six digits.
+  const code = (secret, at = Math.floor(Date.now() / 1000)) => {
+    const message = Buffer.alloc(8);
+    message.writeBigUInt64BE(BigInt(Math.floor(at / 30)));
+    const digest = createHmac("sha1", base32(secret)).update(message).digest();
+    const offset = digest[19] & 0x0f;
+    const binary = ((digest[offset] & 0x7f) << 24) | (digest[offset + 1] << 16) | (digest[offset + 2] << 8) | digest[offset + 3];
+    return String(binary % 1_000_000).padStart(6, "0");
+  };
+
+  it("enrols, requires a code at login and can be turned off again", async () => {
+    const erin = await ok("POST", "/auth/register", { body: { email: "erin@example.com", username: "erin", password: "correct-horse" } }, 201);
+    const token = erin.token;
+    assert.equal((await ok("GET", "/me", { token })).user.totp_enabled, false);
+    await fails("POST", "/auth/totp/enable", { token, body: { code: "123456" } }, 400, "totp_not_started");
+
+    const setup = await ok("POST", "/auth/totp/setup", { token });
+    assert.equal(typeof setup.secret, "string");
+    assert.equal(base32(setup.secret).length, 20);
+    assert.ok(setup.otpauth_url.startsWith("otpauth://totp/FastTier%3Aerin%40example.com?"), setup.otpauth_url);
+    assert.ok(setup.otpauth_url.includes(`secret=${setup.secret}`));
+    assert.ok(setup.otpauth_url.includes("issuer=FastTier"));
+
+    await fails("POST", "/auth/totp/enable", { token, body: { code: "000000" } }, 401, "invalid_totp");
+    await ok("POST", "/auth/totp/enable", { token, body: { code: code(setup.secret) } });
+    assert.equal((await ok("GET", "/me", { token })).user.totp_enabled, true);
+    await fails("POST", "/auth/totp/setup", { token }, 409, "totp_already_enabled");
+
+    await fails("POST", "/auth/login", { body: { identifier: "erin", password: "correct-horse" } }, 401, "totp_required");
+    await fails("POST", "/auth/login", { body: { identifier: "erin", password: "correct-horse", totp: "000000" } }, 401, "invalid_totp");
+    const signed = await ok("POST", "/auth/login", { body: { identifier: "erin", password: "correct-horse", totp: code(setup.secret) } });
+    assert.equal(signed.user.totp_enabled, true);
+
+    await fails("POST", "/auth/totp/disable", { token, body: { password: "wrong-password" } }, 401);
+    await ok("POST", "/auth/totp/disable", { token, body: { password: "correct-horse" } });
+    await ok("POST", "/auth/login", { body: { identifier: "erin", password: "correct-horse" } });
   });
 });
 

@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { mkdir } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { chromium } from 'playwright';
 
 const base = process.env.WEB_TEST_URL;
@@ -395,6 +395,67 @@ test('an admin wakes a machine through the plugins tab', async () => {
     await row.locator('button').last().click();
     await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
     await page.locator('[data-testid=plugin-table]').waitFor({ state: 'detached', timeout: 8000 });
+});
+
+test('an admin turns on two-factor authentication and signs in with a code', async () => {
+    const base32 = (text) => {
+        const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+        let bits = 0;
+        let value = 0;
+        const out = [];
+        for (const character of text.replace(/=+$/, '')) {
+            value = (value << 5) | alphabet.indexOf(character.toUpperCase());
+            bits += 5;
+            if (bits >= 8) { bits -= 8; out.push((value >>> bits) & 0xff); }
+        }
+        return Buffer.from(out);
+    };
+    const code = (secret) => {
+        const message = Buffer.alloc(8);
+        message.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 1000 / 30)));
+        const digest = createHmac('sha1', base32(secret)).update(message).digest();
+        const offset = digest[19] & 0x0f;
+        const binary = ((digest[offset] & 0x7f) << 24) | (digest[offset + 1] << 16) | (digest[offset + 2] << 8) | digest[offset + 3];
+        return String(binary % 1_000_000).padStart(6, '0');
+    };
+    const me = async () => {
+        const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
+        const response = await fetch(`${base}/api/platform/v1/me`, { headers: { authorization: `Bearer ${token}` } });
+        return (await response.json()).user;
+    };
+
+    await page.goto(`${base}/#/p`);
+    await page.locator('.ft-avatar').click();
+    await page.getByRole('menuitem', { name: 'Two-factor authentication' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.locator('[data-testid=totp-start]').click();
+    const secret = await dialog.locator('[data-testid=totp-secret]').inputValue();
+    assert.equal(base32(secret).length, 20);
+    await dialog.locator('[data-testid=totp-code]').fill(code(secret));
+    await dialog.locator('[data-testid=totp-enable]').click();
+    await dialog.waitFor({ state: 'detached', timeout: 8000 });
+    assert.equal((await me()).totp_enabled, true);
+    await shot('two-factor');
+
+    // The next sign-in asks for a code.
+    await page.locator('.ft-avatar').click();
+    await page.getByRole('menuitem', { name: 'Sign out' }).click();
+    await page.waitForURL(/#\/p\/login/);
+    await page.locator('input[autocomplete=username]').fill(`admin-${suffix}@example.com`);
+    await page.locator('input[type=password]').fill('correct-horse-battery');
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.locator('[data-testid=login-totp]').waitFor({ timeout: 8000 });
+    await page.locator('[data-testid=login-totp]').fill(code(secret));
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.waitForURL(/#\/p$/, { timeout: 10000 });
+
+    // Turning it off asks for the password.
+    await page.locator('.ft-avatar').click();
+    await page.getByRole('menuitem', { name: 'Two-factor authentication' }).click();
+    await dialog.locator('[data-testid=totp-password]').fill('correct-horse-battery');
+    await dialog.locator('[data-testid=totp-disable]').click();
+    await dialog.waitFor({ state: 'detached', timeout: 8000 });
+    assert.equal((await me()).totp_enabled, false);
 });
 
 test('collapsing the sidebar keeps two-character labels', async () => {
