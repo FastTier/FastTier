@@ -31,6 +31,7 @@ mod networks;
 mod oidc;
 mod passkey;
 mod scim;
+mod templates;
 mod webhooks;
 pub mod util;
 
@@ -62,6 +63,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0019_device_alerts.sql", include_str!("../../migrations/0019_device_alerts.sql")),
     ("0020_traffic_hourly.sql", include_str!("../../migrations/0020_traffic_hourly.sql")),
     ("0021_legacy_bridge.sql", include_str!("../../migrations/0021_legacy_bridge.sql")),
+    ("0022_node_templates.sql", include_str!("../../migrations/0022_node_templates.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -108,6 +110,7 @@ pub fn router(app: App) -> Router {
     use limits as lim;
     use legacy as lg;
     use networks as n;
+    use templates as tpl;
     use webhooks as w;
     let api = Router::new()
         .route("/health", get(health))
@@ -176,6 +179,9 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/nodes/{id}/rotate", post(d::rotate_node))
         .route("/orgs/{org}/nodes/{id}/networks", post(d::join_node))
         .route("/orgs/{org}/nodes/{id}/networks/{network}", delete(d::leave_node))
+        .route("/orgs/{org}/node-templates", get(tpl::list).post(tpl::create))
+        .route("/orgs/{org}/node-templates/{id}", patch(tpl::patch).delete(tpl::delete))
+        .route("/orgs/{org}/node-templates/{id}/apply", post(tpl::apply))
         .route("/orgs/{org}/terminals", get(d::list_terminals))
         .route("/orgs/{org}/terminals/{id}", patch(d::patch_terminal).delete(d::delete_terminal))
         .route("/orgs/{org}/terminals/{id}/rotate", post(d::rotate_terminal))

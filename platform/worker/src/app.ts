@@ -1937,6 +1937,126 @@ export function createApp(deps: Deps) {
     return c.json({ ok: true });
   });
 
+  // --------------------------------------------------------- node templates
+  const templateConfig = (value: any) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw bad("invalid_request", "config must be an object");
+    const allowed = ["allow_relay", "allow_terminal", "max_terminals", "tags"];
+    for (const key of Object.keys(value)) if (!allowed.includes(key)) throw bad("invalid_request", `unknown config field ${key}`);
+    const flagOf = (key: string) => {
+      if (value[key] === undefined) return true;
+      if (typeof value[key] !== "boolean") throw bad("invalid_request", `${key} must be a boolean`);
+      return value[key] as boolean;
+    };
+    let max_terminals: number | null = null;
+    if (value.max_terminals !== undefined && value.max_terminals !== null) {
+      if (!Number.isInteger(value.max_terminals) || value.max_terminals < 0 || value.max_terminals > 10000) {
+        throw bad("invalid_request", "max_terminals must be between 0 and 10000");
+      }
+      max_terminals = value.max_terminals;
+    }
+    const tags: string[] = [];
+    if (value.tags !== undefined) {
+      if (!Array.isArray(value.tags)) throw bad("invalid_request", "tags must be an array");
+      if (value.tags.length > 20) throw bad("invalid_request", "at most 20 tags");
+      for (const tag of value.tags) {
+        if (typeof tag !== "string" || !tag.trim()) throw bad("invalid_request", "tags must be strings");
+        const clean = tag.trim();
+        if ([...clean].length > 32) throw bad("invalid_request", "a tag must be at most 32 characters");
+        if (!tags.includes(clean)) tags.push(clean);
+      }
+    }
+    return { allow_relay: flagOf("allow_relay"), allow_terminal: flagOf("allow_terminal"), max_terminals, tags };
+  };
+  const templateView = (row: any) => ({
+    id: row.id,
+    org_id: row.org_id,
+    name: row.name,
+    config: json(row.config, {}),
+    created_at: row.created_at,
+  });
+  const getTemplate = async (orgId: string, id: string) => {
+    const row = await one<any>(db, "SELECT * FROM node_templates WHERE id = ? AND org_id = ?", id, orgId);
+    if (!row) throw notFound("template_not_found");
+    return row;
+  };
+
+  api.get("/orgs/:org/node-templates", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"));
+    const rows = await many<any>(db, "SELECT * FROM node_templates WHERE org_id = ? ORDER BY created_at, name", org.id);
+    return c.json({ templates: rows.map(templateView) });
+  });
+
+  api.post("/orgs/:org/node-templates", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const body = await c.req.json().catch(() => ({}));
+    const name = str(body, "name", { required: true, max: 40 })!.trim();
+    if (!name) throw bad("invalid_name");
+    const config = templateConfig(body.config);
+    if (await one(db, "SELECT 1 FROM node_templates WHERE org_id = ? AND name = ?", org.id, name)) throw new HttpError(409, "name_taken");
+    const id = uuid();
+    await exec(db, "INSERT INTO node_templates (id, org_id, name, config, created_at) VALUES (?,?,?,?,?)", id, org.id, name, JSON.stringify(config), now());
+    await audit(org.id, user.id, "node_template.create", "node_template", id, { name });
+    return c.json(templateView((await one(db, "SELECT * FROM node_templates WHERE id = ?", id))!), 201);
+  });
+
+  api.patch("/orgs/:org/node-templates/:id", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const template = await getTemplate(org.id, c.req.param("id"));
+    const body = await c.req.json().catch(() => ({}));
+    const name = str(body, "name", { max: 40 });
+    if (name !== undefined) {
+      const clean = name.trim();
+      if (!clean) throw bad("invalid_name");
+      if (await one(db, "SELECT 1 FROM node_templates WHERE org_id = ? AND name = ? AND id != ?", org.id, clean, template.id)) throw new HttpError(409, "name_taken");
+      await exec(db, "UPDATE node_templates SET name = ? WHERE id = ?", clean, template.id);
+    }
+    if (body.config !== undefined && body.config !== null) {
+      const config = templateConfig(body.config);
+      await exec(db, "UPDATE node_templates SET config = ? WHERE id = ?", JSON.stringify(config), template.id);
+    }
+    await audit(org.id, user.id, "node_template.update", "node_template", template.id);
+    return c.json(templateView((await one(db, "SELECT * FROM node_templates WHERE id = ?", template.id))!));
+  });
+
+  api.delete("/orgs/:org/node-templates/:id", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const template = await getTemplate(org.id, c.req.param("id"));
+    await exec(db, "DELETE FROM node_templates WHERE id = ?", template.id);
+    await audit(org.id, user.id, "node_template.delete", "node_template", template.id);
+    return c.json({ ok: true });
+  });
+
+  api.post("/orgs/:org/node-templates/:id/apply", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const template = await getTemplate(org.id, c.req.param("id"));
+    const body = await c.req.json().catch(() => ({}));
+    if (!Array.isArray(body.node_ids) || !body.node_ids.length || body.node_ids.length > 500) throw bad("invalid_node_ids");
+    const config = json(template.config, {});
+    const tags = JSON.stringify(Array.isArray(config.tags) ? config.tags : []);
+    for (const node of body.node_ids) {
+      if (typeof node !== "string" || !node) throw bad("invalid_node_ids");
+      if (!(await one(db, "SELECT 1 FROM nodes WHERE id = ? AND org_id = ?", node, org.id))) throw notFound("node_not_found");
+    }
+    let applied = 0;
+    for (const node of body.node_ids) {
+      const result = await exec(
+        db,
+        "UPDATE nodes SET allow_relay = ?, allow_terminal = ?, max_terminals = ?, tags = ? WHERE id = ? AND org_id = ?",
+        config.allow_relay === false ? 0 : 1,
+        config.allow_terminal === false ? 0 : 1,
+        config.max_terminals ?? null,
+        tags,
+        node,
+        org.id,
+      );
+      if (!result.meta.changes) throw notFound("node_not_found");
+      applied += result.meta.changes;
+    }
+    await bump(org.id);
+    await audit(org.id, user.id, "node_template.apply", "node_template", template.id, { nodes: applied });
+    return c.json({ applied });
+  });
+
   // ------------------------------------------------------------- terminals
   const terminalView = (t: any) => ({
     id: t.id,

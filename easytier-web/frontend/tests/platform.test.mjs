@@ -303,6 +303,40 @@ test('an admin issues a SCIM token and the provider provisions a user', async ()
     assert.deepEqual([gone.status, gone.data.active], [200, false]);
 });
 
+test('an admin saves node settings as a template and applies it to every node', async () => {
+    const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
+    const call = async (method, path, body) => {
+        const response = await fetch(`${base}/api/platform/v1${path}`, {
+            method,
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        assert.ok(response.ok, `${method} ${path} -> ${response.status}`);
+        return response.status === 204 ? null : response.json();
+    };
+    const org = (await call('GET', '/me')).orgs[0].id;
+    const key = await call('POST', `/orgs/${org}/join-keys`, { label: 'browser-template', max_uses: 1 });
+    await call('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'floor-node' });
+
+    await page.goto(`${base}/#/p/nodes`);
+    await page.reload();
+    await page.locator('[data-testid=node-templates]').waitFor();
+    await page.locator('[data-testid=new-template]').click();
+    const dialog = page.getByRole('dialog');
+    await dialog.locator('[data-testid=template-name]').fill('Office floor');
+    await dialog.locator('[data-testid=template-max-terminals]').locator('input').fill('2');
+    await dialog.locator('[data-testid=template-tags]').fill('office, floor');
+    await dialog.locator('[data-testid=template-save]').click();
+    const row = page.locator('[data-template="Office floor"]');
+    await row.waitFor();
+    await row.locator('[data-testid=apply-template]').click();
+    await page.getByText('Applied to 1 nodes').waitFor();
+    await shot('nodes-templates');
+
+    const node = (await call('GET', `/orgs/${org}/nodes`)).nodes.find((row) => row.name === 'floor-node');
+    assert.deepEqual([node.max_terminals, node.tags], [2, ['office', 'floor']]);
+});
+
 test('the legacy config-server card is offered only by the rust backend', async () => {
     const health = await (await fetch(`${base}/api/platform/v1/health`)).json();
     await page.locator('[data-nav=p-admin]').click();

@@ -1548,6 +1548,58 @@ legacyBridge("legacy config-server bridge", () => {
   });
 });
 
+describe("node templates", () => {
+  const base = () => `/orgs/${state.org}/node-templates`;
+  let template;
+  let nodeA;
+  let nodeB;
+
+  before(async () => {
+    const key = (await ok("POST", `/orgs/${state.org}/join-keys`, { token: state.admin, body: { label: "templates", network_ids: [state.net], max_uses: 2 } }, 201)).key;
+    nodeA = await ok("POST", "/control/v2/enroll", { body: { kind: "node", method: "join_key", join_key: key, name: "tpl-a" } }, 201);
+    nodeB = await ok("POST", "/control/v2/enroll", { body: { kind: "node", method: "join_key", join_key: key, name: "tpl-b" } }, 201);
+  });
+
+  it("validates and stores a template", async () => {
+    assert.equal((await ok("GET", base(), { token: state.bob })).templates.length, 0);
+    await fails("POST", base(), { token: state.bob, body: { name: "edge", config: { wg_port: 1 } } }, 400);
+    await fails("POST", base(), { token: state.bob, body: { name: "edge", config: { max_terminals: -1 } } }, 400);
+    await fails("POST", base(), { token: state.bob, body: { name: "edge", config: { tags: ["ok", 2] } } }, 400);
+    await fails("POST", base(), { token: state.bob, body: { name: "   ", config: {} } }, 400);
+    await fails("GET", base(), { token: state.carol }, 404);
+
+    template = await ok("POST", base(), { token: state.bob, body: { name: "edge", config: { allow_relay: false, max_terminals: 3, tags: ["edge", " edge "] } } }, 201);
+    assert.deepEqual(template.config, { allow_relay: false, allow_terminal: true, max_terminals: 3, tags: ["edge"] });
+    await fails("POST", base(), { token: state.bob, body: { name: "edge", config: {} } }, 409);
+
+    const renamed = await ok("PATCH", `${base()}/${template.id}`, { token: state.bob, body: { name: "edge-v2" } });
+    assert.equal(renamed.name, "edge-v2");
+    assert.deepEqual(renamed.config, template.config);
+  });
+
+  it("applies a template to the named nodes only", async () => {
+    await fails("POST", `${base()}/${template.id}/apply`, { token: state.bob, body: { node_ids: [] } }, 400);
+    await fails("POST", `${base()}/${template.id}/apply`, { token: state.bob, body: { node_ids: [nodeA.device_id, randomUUID()] } }, 404);
+    const untouched = (await ok("GET", `/orgs/${state.org}/nodes`, { token: state.bob })).nodes.find((row) => row.id === nodeA.device_id);
+    assert.deepEqual([untouched.allow_relay, untouched.max_terminals], [true, null], "a rejected batch changes nothing");
+
+    assert.equal((await ok("POST", `${base()}/${template.id}/apply`, { token: state.bob, body: { node_ids: [nodeA.device_id, nodeB.device_id] } })).applied, 2);
+    const nodes = await ok("GET", `/orgs/${state.org}/nodes`, { token: state.bob });
+    for (const id of [nodeA.device_id, nodeB.device_id]) {
+      const row = nodes.nodes.find((node) => node.id === id);
+      assert.deepEqual([row.allow_relay, row.allow_terminal, row.max_terminals, row.tags], [false, true, 3, ["edge"]]);
+    }
+    const logs = await ok("GET", `/orgs/${state.org}/audit`, { token: state.admin });
+    assert.equal(logs.logs[0].action, "node_template.apply");
+  });
+
+  it("deletes a template", async () => {
+    await ok("DELETE", `${base()}/${template.id}`, { token: state.bob });
+    assert.equal((await ok("GET", base(), { token: state.bob })).templates.length, 0);
+    await fails("POST", `${base()}/${template.id}/apply`, { token: state.bob, body: { node_ids: [nodeA.device_id] } }, 404);
+  });
+});
+
 describe("temporary access grants (JIT)", () => {
   const base = () => `/orgs/${state.org}/networks/${state.net}/apps`;
   const app = (extra = {}) => ({

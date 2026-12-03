@@ -84,6 +84,24 @@ its sessions and tokens, while `{status: "active"}` restores it; the caller and
 the last active super administrator cannot be disabled. The console shows the
 three tables, each with a search box, on the platform admin page.
 
+## Node templates
+
+A template stores the policy fields an administrator would otherwise set node by
+node: `allow_relay`, `allow_terminal`, `max_terminals` and `tags`.
+`GET|POST /orgs/{org}/node-templates` lists and creates them,
+`PATCH|DELETE /orgs/{org}/node-templates/{id}` edits or removes one, and
+`POST /orgs/{org}/node-templates/{id}/apply` with `{node_ids: [...]}` copies the
+policy onto the named nodes. Names are unique per organisation; the config
+object refuses unknown fields, caps `max_terminals` at 10000, allows at most 20
+tags of 32 characters and defaults missing flags to `true`.
+
+Applying is all-or-nothing: every id must already belong to the organisation or
+the request fails with `node_not_found` before anything is written. A successful
+apply bumps the organisation revision, records `node_template.apply` in the
+audit log with the number of updated nodes, and the console refreshes the node
+list. The Nodes page lists the templates with their policy and applies them to
+every node in the organisation in one click.
+
 ## Limits, usage and traffic
 
 `GET|PUT /orgs/{org}/limits` manages traffic quotas, bandwidth caps, reset cycles

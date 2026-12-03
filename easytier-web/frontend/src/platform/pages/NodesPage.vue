@@ -4,7 +4,8 @@ import Button from 'primevue/button';
 import Dialog from 'primevue/dialog';
 import InputNumber from 'primevue/inputnumber';
 import InputText from 'primevue/inputtext';
-import { api, type JoinKey, type NodeInfo } from '../api';
+import ToggleSwitch from 'primevue/toggleswitch';
+import { api, type JoinKey, type NodeInfo, type NodeTemplate, type NodeTemplateConfig } from '../api';
 import { can, currentOrg, session } from '../session';
 import { tr } from '../i18n';
 import { copyText, formatTime, useConfirmDelete, useNotify } from '../use';
@@ -13,6 +14,7 @@ const notify = useNotify();
 const confirmDelete = useConfirmDelete();
 const nodes = ref<NodeInfo[]>([]);
 const keys = ref<JoinKey[]>([]);
+const templates = ref<NodeTemplate[]>([]);
 const dialog = ref(false);
 const created = ref('');
 const editing = ref<NodeInfo | null>(null);
@@ -25,6 +27,7 @@ async function load() {
     try {
         nodes.value = (await api.nodes(org.id)).nodes;
         keys.value = can.network() ? (await api.joinKeys(org.id)).keys : [];
+        templates.value = can.network() ? (await api.nodeTemplates(org.id)).templates : [];
     } catch (error) { notify.fail(error); }
 }
 watch(() => currentOrg.value?.id, load, { immediate: true });
@@ -120,6 +123,62 @@ async function rotate() {
 async function copyRotated() {
     if (await copyText(rotated.value)) notify.ok(tr('common.copied'));
 }
+
+const templateDialog = ref(false);
+const editingTemplate = ref<NodeTemplate | null>(null);
+const templateForm = ref({ name: '', allow_relay: true, allow_terminal: true, max_terminals: null as number | null, tags: '' });
+
+const policyText = (config: NodeTemplateConfig) => tr('templates.summary', {
+    relay: config.allow_relay ? tr('templates.on') : tr('templates.off'),
+    terminal: config.allow_terminal ? tr('templates.on') : tr('templates.off'),
+    max: config.max_terminals === null ? tr('templates.unlimited') : String(config.max_terminals),
+    tags: config.tags.length ? config.tags.join(', ') : tr('common.none'),
+});
+
+function openTemplate(template?: NodeTemplate) {
+    editingTemplate.value = template ?? null;
+    templateForm.value = template
+        ? { name: template.name, allow_relay: template.config.allow_relay, allow_terminal: template.config.allow_terminal, max_terminals: template.config.max_terminals, tags: template.config.tags.join(', ') }
+        : { name: '', allow_relay: true, allow_terminal: true, max_terminals: null, tags: '' };
+    templateDialog.value = true;
+}
+
+async function saveTemplate() {
+    const org = currentOrg.value;
+    if (!org) return;
+    const form = templateForm.value;
+    const name = form.name.trim();
+    if (!name) { notify.fail({ code: 'invalid_name' }); return; }
+    const config: NodeTemplateConfig = {
+        allow_relay: form.allow_relay,
+        allow_terminal: form.allow_terminal,
+        max_terminals: form.max_terminals,
+        tags: form.tags.split(',').map(tag => tag.trim()).filter(Boolean),
+    };
+    try {
+        if (editingTemplate.value) await api.updateNodeTemplate(org.id, editingTemplate.value.id, { name, config });
+        else await api.createNodeTemplate(org.id, { name, config });
+        templateDialog.value = false;
+        notify.ok(tr('common.saved'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+function removeTemplate(template: NodeTemplate) {
+    confirmDelete(template.name, async () => {
+        try { await api.deleteNodeTemplate(currentOrg.value!.id, template.id); await load(); } catch (error) { notify.fail(error); }
+    });
+}
+
+async function applyTemplate(template: NodeTemplate) {
+    const org = currentOrg.value;
+    if (!org || !nodes.value.length) return;
+    try {
+        const result = await api.applyNodeTemplate(org.id, template.id, nodes.value.map(node => node.id));
+        notify.ok(tr('templates.applied', { count: result.applied }));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
 </script>
 
 <template>
@@ -154,6 +213,23 @@ async function copyRotated() {
                             <Button icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="remove(node)" />
                         </template>
                         <Button v-if="mayRotate(node)" icon="pi pi-key" text rounded severity="secondary" :aria-label="tr('devices.rotate')" data-testid="rotate-node" @click="openRotate(node)" />
+                    </td>
+                </tr></tbody>
+            </table></div>
+        </section>
+
+        <section v-if="can.network()" class="ft-card" data-testid="node-templates">
+            <div class="ft-row" style="margin-bottom: 10px"><h2 style="margin: 0; flex: 1">{{ tr('templates.title') }}</h2><Button icon="pi pi-plus" :label="tr('templates.new')" size="small" data-testid="new-template" @click="openTemplate()" /></div>
+            <div v-if="!templates.length" class="ft-empty">{{ tr('templates.empty') }}</div>
+            <div v-else class="ft-table-wrap"><table class="ft-table">
+                <thead><tr><th>{{ tr('templates.name') }}</th><th>{{ tr('templates.policy') }}</th><th /></tr></thead>
+                <tbody><tr v-for="template in templates" :key="template.id" :data-template="template.name">
+                    <td>{{ template.name }}</td>
+                    <td class="ft-muted">{{ policyText(template.config) }}</td>
+                    <td style="white-space: nowrap">
+                        <Button size="small" severity="secondary" :label="tr('templates.apply')" data-testid="apply-template" @click="applyTemplate(template)" />
+                        <Button icon="pi pi-pencil" text rounded severity="secondary" :aria-label="tr('templates.edit')" data-testid="edit-template" @click="openTemplate(template)" />
+                        <Button icon="pi pi-trash" text rounded severity="danger" :aria-label="tr('common.delete')" data-testid="delete-template" @click="removeTemplate(template)" />
                     </td>
                 </tr></tbody>
             </table></div>
@@ -216,5 +292,21 @@ async function copyRotated() {
                 </div>
             </template>
         </div>
+    </Dialog>
+
+    <Dialog v-model:visible="templateDialog" modal :header="tr('templates.dialog')" style="width: min(520px, 94vw)">
+        <form class="ft-form" @submit.prevent="saveTemplate">
+            <div class="ft-field"><label>{{ tr('templates.name') }}</label><InputText v-model="templateForm.name" maxlength="40" data-testid="template-name" fluid /></div>
+            <div class="ft-field"><label>{{ tr('templates.max_terminals') }}</label><InputNumber v-model="templateForm.max_terminals" :min="0" :max="10000" :use-grouping="false" data-testid="template-max-terminals" fluid /></div>
+            <div class="ft-field"><label>{{ tr('templates.tags') }}</label><InputText v-model="templateForm.tags" :placeholder="tr('templates.tags_hint')" data-testid="template-tags" fluid /></div>
+            <div class="ft-row" style="gap: 20px">
+                <label class="ft-row" style="gap: 8px"><ToggleSwitch v-model="templateForm.allow_relay" data-testid="template-relay" /> {{ tr('templates.relay') }}</label>
+                <label class="ft-row" style="gap: 8px"><ToggleSwitch v-model="templateForm.allow_terminal" data-testid="template-terminal" /> {{ tr('templates.terminal') }}</label>
+            </div>
+            <div class="ft-row" style="justify-content: flex-end">
+                <Button type="button" :label="tr('common.cancel')" severity="secondary" text @click="templateDialog = false" />
+                <Button type="submit" :label="tr('common.save')" data-testid="template-save" />
+            </div>
+        </form>
     </Dialog>
 </template>

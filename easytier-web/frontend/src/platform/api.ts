@@ -56,6 +56,8 @@ export interface Network { id: string; org_id: string; name: string; cidr: strin
 export interface NetworkMember { id: string; name: string; kind: 'node' | 'terminal'; ip: string }
 export interface DeviceHealth { disk_encrypted?: boolean; firewall?: boolean; os_version?: string; agent_version?: string; uptime?: number }
 export interface NodeInfo { id: string; name: string; status: string; online: boolean; alerted: boolean; last_seen: number | null; os: string; version: string; public_addrs: string[]; tags: string[]; allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; load: number; wg_port: number; owner_user_id: string | null; key_expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
+export interface NodeTemplateConfig { allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; tags: string[] }
+export interface NodeTemplate { id: string; org_id: string; name: string; config: NodeTemplateConfig; created_at: number }
 export interface TerminalInfo { id: string; user_id: string; name: string; protocol: string; node_id: string | null; status: string; alerted: boolean; last_seen: number | null; key_expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
 export interface Member { id: string; email: string | null; username: string | null; display_name: string; role: string; created_at: number }
 export interface Invitation { id: string; code: string; kind: string; target: string | null; role: string; max_uses: number; used_count: number; expires_at: number | null; created_at: number }
@@ -223,6 +225,11 @@ export const api = {
     joinNode: (org: string, id: string, b: { network_id: string; ip?: string }) => post<{ ip: string }>(`${o(org)}/nodes/${id}/networks`, b),
     leaveNode: (org: string, id: string, network: string) => del<{ ok: boolean }>(`${o(org)}/nodes/${id}/networks/${network}`),
     joinKeys: (org: string) => get<{ keys: JoinKey[] }>(`${o(org)}/join-keys`),
+    nodeTemplates: (org: string) => get<{ templates: NodeTemplate[] }>(`${o(org)}/node-templates`),
+    createNodeTemplate: (org: string, b: { name: string; config: NodeTemplateConfig }) => post<NodeTemplate>(`${o(org)}/node-templates`, b),
+    updateNodeTemplate: (org: string, id: string, b: { name?: string; config?: NodeTemplateConfig }) => patch<NodeTemplate>(`${o(org)}/node-templates/${id}`, b),
+    deleteNodeTemplate: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/node-templates/${id}`),
+    applyNodeTemplate: (org: string, id: string, node_ids: string[]) => post<{ applied: number }>(`${o(org)}/node-templates/${id}/apply`, { node_ids }),
     createJoinKey: (org: string, b: { label?: string; network_ids?: string[]; tags?: string[]; max_uses?: number | null; expires_in?: number | null }) =>
         post<{ id: string; key: string }>(`${o(org)}/join-keys`, b),
     deleteJoinKey: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/join-keys/${id}`),
