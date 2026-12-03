@@ -36,12 +36,21 @@ async function load() {
 }
 watch(() => currentOrg.value?.id, load, { immediate: true });
 
-const channels = computed(() => providers.value.find(p => p.id === 'epay')?.channels ?? []);
+const channels = computed(() => providers.value.flatMap(provider => provider.channels.map(channel => ({
+    channel,
+    provider: provider.id,
+    label: tr(`billing.channel_${channel}` as MessageKey),
+}))));
+const selectedChannel = computed(() => channels.value.find(option => option.channel === topup.value.channel) ?? channels.value[0]);
+watch(channels, (options) => {
+    if (options.length && !options.some(option => option.channel === topup.value.channel)) topup.value.channel = options[0].channel;
+}, { immediate: true });
 
 async function startTopup() {
-    if (!currentOrg.value || !topup.value.amount) return;
+    const option = selectedChannel.value;
+    if (!currentOrg.value || !topup.value.amount || !option) return;
     try {
-        const result = await api.topup(currentOrg.value.id, { provider: 'epay', channel: topup.value.channel, cents: Math.round(topup.value.amount * 100) });
+        const result = await api.topup(currentOrg.value.id, { provider: option.provider, channel: option.channel, cents: Math.round(topup.value.amount * 100) });
         topupDialog.value = false;
         window.open(result.pay_url, '_blank', 'noopener');
         await load();
@@ -226,10 +235,7 @@ async function saveAdjust() {
         <form class="ft-form" @submit.prevent="startTopup">
             <div class="ft-field"><label>{{ tr('billing.topup_amount') }}</label><InputNumber v-model="topup.amount" :min="0.01" :max-fraction-digits="2" fluid data-testid="topup-amount" /></div>
             <div class="ft-field"><label>{{ tr('billing.channel') }}</label>
-                <Select v-model="topup.channel" :options="channels" fluid>
-                    <template #value="{ value }">{{ tr(`billing.channel_${value}` as MessageKey) }}</template>
-                    <template #option="{ option }">{{ tr(`billing.channel_${option}` as MessageKey) }}</template>
-                </Select>
+                <Select v-model="topup.channel" :options="channels" option-label="label" option-value="channel" fluid data-testid="topup-channel" />
             </div>
             <div class="ft-row" style="justify-content: flex-end">
                 <Button type="button" :label="tr('common.cancel')" severity="secondary" text @click="topupDialog = false" />

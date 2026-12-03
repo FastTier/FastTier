@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use crate::{App, access::*, p, util::*};
 
 const BILLING: &[&str] = &["owner", "admin", "billing_admin"];
-const SETTINGS: &[&str] = &["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url", "passkey_rp_id", "passkey_rp_name", "passkey_origin"];
-const SECRET_SETTINGS: &[&str] = &["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token", "turnstile_secret"];
+const SETTINGS: &[&str] = &["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url", "passkey_rp_id", "passkey_rp_name", "passkey_origin", "stripe_secret", "stripe_webhook_secret", "stripe_base_url", "stripe_currency"];
+const SECRET_SETTINGS: &[&str] = &["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token", "turnstile_secret", "stripe_secret", "stripe_webhook_secret"];
 const MASK: &str = "********";
 const MAX_MONEY: i64 = 1_000_000_000_000;
 
@@ -266,10 +266,11 @@ pub async fn put_setting(State(app): State<App>, headers: HeaderMap, bytes: Byte
             let parsed: Value = serde_json::from_str(&value).unwrap_or(Value::Null);
             call_domain("pricing.entitlements", json!({ "plans": [parsed] }))?;
         }
-        "public_url" | "epay_url" | "oidc_issuer" | "sms_webhook_url" | "turnstile_verify_url" | "turnstile_script_url" | "passkey_origin" if !is_http_url(&value) => return Err(bad("invalid_request").msg("value must be an http(s) URL")),
+        "public_url" | "epay_url" | "oidc_issuer" | "sms_webhook_url" | "turnstile_verify_url" | "turnstile_script_url" | "passkey_origin" | "stripe_base_url" if !is_http_url(&value) => return Err(bad("invalid_request").msg("value must be an http(s) URL")),
         "mail_provider" if !["capture", "resend"].contains(&value.as_str()) => return Err(bad("invalid_request").msg("value")),
         "sms_provider" if !["capture", "webhook"].contains(&value.as_str()) => return Err(bad("invalid_request").msg("value")),
         "captcha_provider" if !["off", "turnstile"].contains(&value.as_str()) => return Err(bad("invalid_request").msg("value")),
+        "stripe_currency" if value.len() != 3 || !value.bytes().all(|c| c.is_ascii_lowercase()) => return Err(bad("invalid_request").msg("value must be a three-letter currency code")),
         _ => {}
     }
     let secret = SECRET_SETTINGS.contains(&key.as_str());
@@ -515,9 +516,43 @@ async fn epay_config(app: &App) -> Res<Option<Epay>> {
     })
 }
 
+struct Stripe {
+    secret: String,
+    webhook_secret: String,
+    base: String,
+    currency: String,
+    public_url: String,
+}
+
+async fn stripe_config(app: &App) -> Res<Option<Stripe>> {
+    let (secret, webhook, base, currency, public_url) = (
+        setting(app, "stripe_secret").await?,
+        setting(app, "stripe_webhook_secret").await?,
+        setting(app, "stripe_base_url").await?,
+        setting(app, "stripe_currency").await?,
+        setting(app, "public_url").await?,
+    );
+    Ok(match (secret, webhook, public_url) {
+        (Some(secret), Some(webhook), Some(public_url)) if !secret.is_empty() && !webhook.is_empty() && !public_url.is_empty() => Some(Stripe {
+            secret,
+            webhook_secret: webhook,
+            base: base.unwrap_or_else(|| "https://api.stripe.com".into()).trim_end_matches('/').to_string(),
+            currency: currency.unwrap_or_else(|| "cny".into()),
+            public_url: public_url.trim_end_matches('/').to_string(),
+        }),
+        _ => None,
+    })
+}
+
 pub async fn providers(State(app): State<App>, headers: HeaderMap) -> Out {
     ctx(&app, &headers).await?.user()?;
-    let list = if epay_config(&app).await?.is_some() { vec![json!({ "id": "epay", "channels": CHANNELS })] } else { vec![] };
+    let mut list = Vec::new();
+    if epay_config(&app).await?.is_some() {
+        list.push(json!({ "id": "epay", "channels": CHANNELS }));
+    }
+    if stripe_config(&app).await?.is_some() {
+        list.push(json!({ "id": "stripe", "channels": ["card"] }));
+    }
     ok(json!({ "providers": list }))
 }
 
@@ -527,20 +562,26 @@ pub async fn topup(State(app): State<App>, headers: HeaderMap, Path(org): Path<S
     let org_id = s(&a.org, "id").to_string();
     let user_id = s(&a.user, "id").to_string();
     let b = body(&bytes);
-    if str_req(&b, "provider", 32)? != "epay" {
-        return Err(bad("invalid_provider"));
+    let provider = str_req(&b, "provider", 32)?;
+    let amount = cents(&b["cents"], "cents", 1)?;
+    match provider.as_str() {
+        "epay" => topup_epay(&app, &org_id, &user_id, &b, amount).await,
+        "stripe" => topup_stripe(&app, &org_id, &user_id, &b, amount).await,
+        _ => Err(bad("invalid_provider")),
     }
-    let channel = str_opt(&b, "channel", 16)?.unwrap_or_else(|| "alipay".into());
+}
+
+async fn topup_epay(app: &App, org_id: &str, user_id: &str, b: &Value, amount: i64) -> Out {
+    let channel = str_opt(b, "channel", 16)?.unwrap_or_else(|| "alipay".into());
     if !CHANNELS.contains(&channel.as_str()) {
         return Err(bad("invalid_channel"));
     }
-    let amount = cents(&b["cents"], "cents", 1)?;
-    let config = epay_config(&app).await?.ok_or_else(|| bad("provider_unavailable"))?;
+    let config = epay_config(app).await?.ok_or_else(|| bad("provider_unavailable"))?;
     let id = uuid().replace('-', "");
     run(
         &app.pool,
         "INSERT INTO payments (id, org_id, user_id, provider, channel, amount_cents, status, created_at) VALUES (?,?,?,?,?,?,?,?)",
-        p![&id, &org_id, &user_id, "epay", &channel, amount, "pending", now()],
+        p![&id, org_id, user_id, "epay", &channel, amount, "pending", now()],
     )
     .await?;
     let params = json!({
@@ -554,8 +595,54 @@ pub async fn topup(State(app): State<App>, headers: HeaderMap, Path(org): Path<S
     fields.push(("sign".into(), s(&sign, "sign").to_string()));
     fields.push(("sign_type".into(), "MD5".into()));
     let query = fields.iter().map(|(k, v)| format!("{k}={}", percent_encode(v))).collect::<Vec<_>>().join("&");
-    audit(&app, Some(&org_id), Some(&user_id), "billing.topup", "payment", &id, json!({ "cents": amount, "channel": channel })).await?;
+    audit(app, Some(org_id), Some(user_id), "billing.topup", "payment", &id, json!({ "cents": amount, "channel": channel })).await?;
     created(json!({ "payment_id": id, "pay_url": format!("{}/submit.php?{query}", config.url) }))
+}
+
+async fn topup_stripe(app: &App, org_id: &str, user_id: &str, b: &Value, amount: i64) -> Out {
+    let channel = str_opt(b, "channel", 16)?.unwrap_or_else(|| "card".into());
+    if channel != "card" {
+        return Err(bad("invalid_channel"));
+    }
+    let config = stripe_config(app).await?.ok_or_else(|| bad("provider_unavailable"))?;
+    let id = uuid().replace('-', "");
+    run(
+        &app.pool,
+        "INSERT INTO payments (id, org_id, user_id, provider, channel, amount_cents, status, created_at) VALUES (?,?,?,?,?,?,?,?)",
+        p![&id, org_id, user_id, "stripe", "card", amount, "pending", now()],
+    )
+    .await?;
+    let form = [
+        ("mode", "payment".to_string()),
+        ("success_url", format!("{}/#/p/billing?paid=1", config.public_url)),
+        ("cancel_url", format!("{}/#/p/billing", config.public_url)),
+        ("client_reference_id", id.clone()),
+        ("line_items[0][quantity]", "1".to_string()),
+        ("line_items[0][price_data][currency]", config.currency.clone()),
+        ("line_items[0][price_data][unit_amount]", amount.to_string()),
+        ("line_items[0][price_data][product_data][name]", "FastTier top-up".to_string()),
+        ("payment_intent_data[metadata][payment_id]", id.clone()),
+    ];
+    let payload = form.iter().map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value))).collect::<Vec<_>>().join("&");
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().map_err(|_| bad("stripe_unavailable"))?;
+    let url = match client
+        .post(format!("{}/v1/checkout/sessions", config.base))
+        .bearer_auth(&config.secret)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(payload)
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => response.json::<Value>().await.ok().and_then(|value| value["url"].as_str().map(str::to_string)),
+        _ => None,
+    };
+    let Some(url) = url else {
+        run(&app.pool, "UPDATE payments SET status = 'failed' WHERE id = ?", p![&id]).await?;
+        return Err(ApiError::new(StatusCode::BAD_GATEWAY, "stripe_unavailable"));
+    };
+    audit(app, Some(org_id), Some(user_id), "billing.topup", "payment", &id, json!({ "cents": amount, "channel": "card" })).await?;
+    created(json!({ "payment_id": id, "pay_url": url }))
 }
 
 pub async fn payments(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>) -> Out {
@@ -612,4 +699,59 @@ pub async fn epay_notify(State(app): State<App>, axum::extract::Form(params): ax
         crate::webhooks::emit(&app, s(&payment, "org_id"), "payment.paid", json!({ "payment_id": s(&payment, "id"), "amount_cents": i(&payment, "amount_cents"), "provider": "epay", "channel": s(&payment, "channel") }));
     }
     Ok((StatusCode::OK, "success"))
+}
+
+fn constant_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
+}
+
+/// Stripe signs `{t}.{raw body}` with HMAC-SHA256 and sends `t=…,v1=…`;
+/// a completed checkout credits the wallet exactly once.
+pub async fn stripe_webhook(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Out {
+    let Some(config) = stripe_config(&app).await? else { return Err(bad("provider_unavailable")) };
+    let signature = headers.get("stripe-signature").and_then(|value| value.to_str().ok()).unwrap_or_default();
+    let mut timestamp = None;
+    let mut candidates: Vec<String> = Vec::new();
+    for part in signature.split(',') {
+        let Some((key, value)) = part.trim().split_once('=') else { continue };
+        if key == "t" {
+            timestamp = value.parse::<i64>().ok();
+        } else if key == "v1" {
+            candidates.push(value.to_string());
+        }
+    }
+    let Some(timestamp) = timestamp.filter(|t| (now() - t).abs() <= 300) else { return Err(bad("invalid_signature")) };
+    let body = String::from_utf8_lossy(&bytes);
+    let expected = crate::webhooks::hmac_hex(&config.webhook_secret, format!("{timestamp}.{body}").as_bytes());
+    if !candidates.iter().any(|candidate| constant_eq(candidate.as_bytes(), expected.as_bytes())) {
+        return Err(bad("invalid_signature"));
+    }
+    let event: Value = serde_json::from_slice(&bytes).map_err(|_| bad("invalid_event"))?;
+    if event["type"].as_str() != Some("checkout.session.completed") {
+        return ok(json!({ "ok": true, "ignored": true }));
+    }
+    let session = &event["data"]["object"];
+    if session["payment_status"].as_str() != Some("paid") {
+        return ok(json!({ "ok": true, "ignored": true }));
+    }
+    let payment_id = session["client_reference_id"].as_str().unwrap_or_default();
+    let Some(payment) = first(&app.pool, "SELECT * FROM payments WHERE id = ? AND provider = 'stripe'", p![payment_id]).await? else {
+        return Err(not_found("payment_not_found"));
+    };
+    let currency_ok = session["currency"].as_str().is_some_and(|value| value.eq_ignore_ascii_case(&config.currency));
+    if session["amount_total"].as_i64() != Some(i(&payment, "amount_cents")) || !currency_ok {
+        return Err(bad("amount_mismatch"));
+    }
+    let reference: String = session["id"].as_str().unwrap_or_default().chars().take(100).collect();
+    let claimed = run(&app.pool, "UPDATE payments SET status = 'paid', paid_at = ?, provider_ref = ? WHERE id = ? AND status = 'pending'", p![now(), &reference, s(&payment, "id")]).await?;
+    if claimed == 1 {
+        let credited = move_money(&app, s(&payment, "org_id"), i(&payment, "amount_cents"), "topup", s(&payment, "id"), "stripe card").await;
+        if let Err(error) = credited {
+            run(&app.pool, "UPDATE payments SET status = 'pending', paid_at = NULL WHERE id = ?", p![s(&payment, "id")]).await?;
+            return Err(error);
+        }
+        audit(&app, Some(s(&payment, "org_id")), Some(s(&payment, "user_id")), "billing.paid", "payment", s(&payment, "id"), json!({ "cents": i(&payment, "amount_cents") })).await?;
+        crate::webhooks::emit(&app, s(&payment, "org_id"), "payment.paid", json!({ "payment_id": s(&payment, "id"), "amount_cents": i(&payment, "amount_cents"), "provider": "stripe", "channel": "card" }));
+    }
+    ok(json!({ "ok": true }))
 }

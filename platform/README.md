@@ -84,6 +84,33 @@ its sessions and tokens, while `{status: "active"}` restores it; the caller and
 the last active super administrator cannot be disabled. The console shows the
 three tables, each with a search box, on the platform admin page.
 
+## Billing and payments
+
+A tenant wallet is topped up either by a manual adjustment or a redeem code from
+the console, or online through a payment gateway. `GET /billing/providers`
+reports the gateways the super administrator configured together with their
+channels and `POST /orgs/{org}/billing/topup` with `{provider, channel, cents}`
+opens a payment, returning `payment_id` and `pay_url`. Amounts are always minor
+units. The console follows the provider list, so the pay-with selector shows
+Alipay, WeChat Pay and QQ Wallet for 易支付 and a bank card option for Stripe.
+
+EPay is configured with `public_url`, `epay_url`, `epay_pid` and `epay_key`.
+The redirect is signed with MD5 and the gateway reports back to
+`/payments/epay/notify` (GET or form POST); the endpoint answers `success` once
+the amount matches and the payment was still pending.
+
+Stripe is configured with `stripe_secret`, `stripe_webhook_secret` and
+optionally `stripe_base_url` (defaults to `https://api.stripe.com`) and
+`stripe_currency` (a three-letter code, default `cny`). A top-up creates a
+Checkout Session whose `client_reference_id` is the payment id;
+`/payments/stripe/webhook` verifies the `stripe-signature` header (`t` within
+five minutes and any `v1` HMAC-SHA256 of `{t}.{raw body}`), accepts only
+`checkout.session.completed` with `payment_status: "paid"`, and requires
+`amount_total` and `currency` to match the stored payment. A gateway that cannot
+be reached leaves the payment `failed` and answers `502 stripe_unavailable`.
+Both gateways credit the wallet through the same `pending → paid` conditional
+update, so a retried notification is acknowledged without crediting twice.
+
 ## Command line
 
 `easytier-cli platform login --control-url … --org-id … --identifier … --password …`

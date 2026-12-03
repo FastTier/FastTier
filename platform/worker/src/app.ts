@@ -2051,8 +2051,8 @@ export function createApp(deps: Deps) {
   });
 
   // ----------------------------------------------------------------- billing
-  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url", "passkey_rp_id", "passkey_rp_name", "passkey_origin"];
-  const SECRET_SETTINGS = ["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token", "turnstile_secret"];
+  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url", "passkey_rp_id", "passkey_rp_name", "passkey_origin", "stripe_secret", "stripe_webhook_secret", "stripe_base_url", "stripe_currency"];
+  const SECRET_SETTINGS = ["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token", "turnstile_secret", "stripe_secret", "stripe_webhook_secret"];
   const MASK = "********";
   const cents = (value: unknown, key: string, min = 0) => {
     if (!Number.isInteger(value) || (value as number) < min || (value as number) > 10 ** 12) throw bad("invalid_request", `${key} must be an integer >= ${min}`);
@@ -2488,10 +2488,11 @@ export function createApp(deps: Deps) {
     if (key === "registration" && !["open", "closed", "invite_only"].includes(value)) throw bad("invalid_request", "value");
     if (key === "billing_enforce" && !["0", "1"].includes(value)) throw bad("invalid_request", "value");
     if (key === "billing_default_entitlements") call("pricing.entitlements", { plans: [json(value, null)] });
-    if ((key === "public_url" || key === "epay_url" || key === "oidc_issuer" || key === "sms_webhook_url" || key === "turnstile_verify_url" || key === "turnstile_script_url" || key === "passkey_origin") && !/^https?:\/\/[^\s/]+[^\s]*$/.test(value)) throw bad("invalid_request", "value must be an http(s) URL");
+    if ((key === "public_url" || key === "epay_url" || key === "oidc_issuer" || key === "sms_webhook_url" || key === "turnstile_verify_url" || key === "turnstile_script_url" || key === "passkey_origin" || key === "stripe_base_url") && !/^https?:\/\/[^\s/]+[^\s]*$/.test(value)) throw bad("invalid_request", "value must be an http(s) URL");
     if (key === "mail_provider" && !["capture", "resend"].includes(value)) throw bad("invalid_request", "value");
     if (key === "sms_provider" && !["capture", "webhook"].includes(value)) throw bad("invalid_request", "value");
     if (key === "captcha_provider" && !["off", "turnstile"].includes(value)) throw bad("invalid_request", "value");
+    if (key === "stripe_currency" && !/^[a-z]{3}$/.test(value)) throw bad("invalid_request", "value must be a three-letter currency code");
     const secret = SECRET_SETTINGS.includes(key);
     await exec(db, "INSERT INTO settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value);
     await audit(null, user.id, "setting.update", "setting", key, secret ? {} : { value });
@@ -2628,18 +2629,31 @@ export function createApp(deps: Deps) {
     return { url: url.replace(/\/+$/, ""), pid, key, publicUrl: publicUrl.replace(/\/+$/, "") };
   }
 
+  async function stripeConfig() {
+    const [secret, webhookSecret, base, currency, publicUrl] = await Promise.all(
+      ["stripe_secret", "stripe_webhook_secret", "stripe_base_url", "stripe_currency", "public_url"].map(setting),
+    );
+    if (!secret || !webhookSecret || !publicUrl) return null;
+    return {
+      secret,
+      webhookSecret,
+      base: (base || "https://api.stripe.com").replace(/\/+$/, ""),
+      currency: currency || "cny",
+      publicUrl: publicUrl.replace(/\/+$/, ""),
+    };
+  }
+
   api.get("/billing/providers", async (c) => {
     requireUser(c);
-    return c.json({ providers: (await epayConfig()) ? [{ id: "epay", channels: CHANNELS }] : [] });
+    const providers: { id: string; channels: string[] }[] = [];
+    if (await epayConfig()) providers.push({ id: "epay", channels: CHANNELS });
+    if (await stripeConfig()) providers.push({ id: "stripe", channels: ["card"] });
+    return c.json({ providers });
   });
 
-  api.post("/orgs/:org/billing/topup", async (c) => {
-    const { user, org } = await orgAccess(c, c.req.param("org"), BILLING);
-    const body = await c.req.json().catch(() => ({}));
-    if (str(body, "provider", { required: true }) !== "epay") throw bad("invalid_provider");
+  async function topupEpay(c: Context<{ Variables: Vars }>, org: { id: string }, user: { id: string }, body: any, amount: number) {
     const channel = str(body, "channel", { max: 16 }) ?? "alipay";
     if (!CHANNELS.includes(channel)) throw bad("invalid_channel");
-    const amount = cents(body.cents, "cents", 1);
     const config = await epayConfig();
     if (!config) throw bad("provider_unavailable");
     const id = uuid().replaceAll("-", "");
@@ -2658,6 +2672,58 @@ export function createApp(deps: Deps) {
     const query = Object.entries({ ...params, sign, sign_type: "MD5" }).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
     await audit(org.id, user.id, "billing.topup", "payment", id, { cents: amount, channel });
     return c.json({ payment_id: id, pay_url: `${config.url}/submit.php?${query}` }, 201);
+  }
+
+  async function topupStripe(c: Context<{ Variables: Vars }>, org: { id: string }, user: { id: string }, body: any, amount: number) {
+    const channel = str(body, "channel", { max: 16 }) ?? "card";
+    if (channel !== "card") throw bad("invalid_channel");
+    const config = await stripeConfig();
+    if (!config) throw bad("provider_unavailable");
+    const id = uuid().replaceAll("-", "");
+    await exec(
+      db,
+      "INSERT INTO payments (id, org_id, user_id, provider, channel, amount_cents, status, created_at) VALUES (?,?,?,?,?,?,?,?)",
+      id, org.id, user.id, "stripe", "card", amount, "pending", now(),
+    );
+    const form = new URLSearchParams({
+      mode: "payment",
+      success_url: `${config.publicUrl}/#/p/billing?paid=1`,
+      cancel_url: `${config.publicUrl}/#/p/billing`,
+      client_reference_id: id,
+      "line_items[0][quantity]": "1",
+      "line_items[0][price_data][currency]": config.currency,
+      "line_items[0][price_data][unit_amount]": String(amount),
+      "line_items[0][price_data][product_data][name]": "FastTier top-up",
+      "payment_intent_data[metadata][payment_id]": id,
+    });
+    let url: string | null = null;
+    try {
+      const response = await fetch(`${config.base}/v1/checkout/sessions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${config.secret}`, "content-type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+      });
+      if (response.ok) {
+        const session = await response.json().catch(() => null) as any;
+        url = typeof session?.url === "string" ? session.url : null;
+      }
+    } catch { /* a gateway failure is recorded on the payment */ }
+    if (!url) {
+      await exec(db, "UPDATE payments SET status = 'failed' WHERE id = ?", id);
+      throw new HttpError(502, "stripe_unavailable");
+    }
+    await audit(org.id, user.id, "billing.topup", "payment", id, { cents: amount, channel: "card" });
+    return c.json({ payment_id: id, pay_url: url }, 201);
+  }
+
+  api.post("/orgs/:org/billing/topup", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), BILLING);
+    const body = await c.req.json().catch(() => ({}));
+    const provider = str(body, "provider", { required: true })!;
+    const amount = cents(body.cents, "cents", 1);
+    if (provider === "epay") return topupEpay(c, org, user, body, amount);
+    if (provider === "stripe") return topupStripe(c, org, user, body, amount);
+    throw bad("invalid_provider");
   });
 
   api.get("/orgs/:org/billing/payments", async (c) => {
@@ -2699,6 +2765,59 @@ export function createApp(deps: Deps) {
   }
   api.get("/payments/epay/notify", epayNotify);
   api.post("/payments/epay/notify", epayNotify);
+
+  const sameDigest = (left: string, right: string) => left.length === right.length
+    && [...left].reduce((diff, character, index) => diff | (character.charCodeAt(0) ^ right.charCodeAt(index)), 0) === 0;
+
+  /** Stripe signs `{t}.{raw body}` with HMAC-SHA256 and sends `t=…,v1=…`. */
+  api.post("/payments/stripe/webhook", async (c) => {
+    const config = await stripeConfig();
+    if (!config) throw bad("provider_unavailable");
+    const signature = c.req.header("stripe-signature") ?? "";
+    let timestamp: number | null = null;
+    const candidates: string[] = [];
+    for (const part of signature.split(",")) {
+      const [key, value] = part.trim().split("=");
+      if (key === "t" && value) {
+        const parsed = Number(value);
+        timestamp = Number.isInteger(parsed) ? parsed : null;
+      } else if (key === "v1" && value) {
+        candidates.push(value);
+      }
+    }
+    if (timestamp === null || Math.abs(now() - timestamp) > 300) throw bad("invalid_signature");
+    const raw = await c.req.text();
+    const expected = await hmacHex(config.webhookSecret, `${timestamp}.${raw}`);
+    if (!candidates.some((candidate) => sameDigest(candidate, expected))) throw bad("invalid_signature");
+    let event: any;
+    try { event = JSON.parse(raw); } catch { throw bad("invalid_event"); }
+    if (event?.type !== "checkout.session.completed") return c.json({ ok: true, ignored: true });
+    const session = event?.data?.object ?? {};
+    if (session.payment_status !== "paid") return c.json({ ok: true, ignored: true });
+    const payment = await one<any>(
+      db, "SELECT * FROM payments WHERE id = ? AND provider = 'stripe'",
+      typeof session.client_reference_id === "string" ? session.client_reference_id : "",
+    );
+    if (!payment) throw notFound("payment_not_found");
+    if (session.amount_total !== payment.amount_cents || String(session.currency ?? "").toLowerCase() !== config.currency.toLowerCase()) {
+      throw bad("amount_mismatch");
+    }
+    const claimed = await exec(
+      db, "UPDATE payments SET status = 'paid', paid_at = ?, provider_ref = ? WHERE id = ? AND status = 'pending'",
+      now(), String(session.id ?? "").slice(0, 100), payment.id,
+    );
+    if (claimed.meta.changes === 1) {
+      try {
+        await moveMoney(payment.org_id, payment.amount_cents, "topup", payment.id, "stripe card");
+      } catch (error) {
+        await exec(db, "UPDATE payments SET status = 'pending', paid_at = NULL WHERE id = ?", payment.id);
+        throw error;
+      }
+      await audit(payment.org_id, payment.user_id, "billing.paid", "payment", payment.id, { cents: payment.amount_cents });
+      background(c, emitWebhook(payment.org_id, "payment.paid", { payment_id: payment.id, amount_cents: payment.amount_cents, provider: "stripe", channel: "card" }));
+    }
+    return c.json({ ok: true });
+  });
 
   // ----------------------------------------------------------------- limits
   const SCOPE_KINDS = ["org", "network", "node", "terminal", "user"];

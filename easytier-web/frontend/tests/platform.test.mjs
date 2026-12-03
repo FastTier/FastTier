@@ -194,6 +194,54 @@ test('an online payment is started from the billing page and credited by the gat
     await page.locator('[data-testid=ledger]').getByText('Online payment').waitFor();
 });
 
+test('configures stripe in the console and starts a card checkout', async () => {
+    const calls = [];
+    const gateway = createServer((request, response) => {
+        let body = '';
+        request.on('data', chunk => (body += chunk));
+        request.on('end', () => {
+            calls.push(Object.fromEntries(new URLSearchParams(body)));
+            response.writeHead(200, { 'content-type': 'application/json' })
+                .end(JSON.stringify({ id: 'cs_ui', object: 'checkout.session', url: 'https://checkout.stripe.test/cs_ui' }));
+        });
+    });
+    await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${gateway.address().port}`;
+    await page.context().route('https://checkout.stripe.test/**', route => route.fulfill({ body: 'stripe' }));
+    try {
+        await page.locator('[data-nav=p-admin]').click();
+        await page.locator('[data-testid=gw-stripe-secret]').fill('sk_test_ui');
+        await page.locator('[data-testid=gw-stripe-webhook]').fill('whsec_ui');
+        await page.locator('[data-testid=gw-stripe-base]').fill(origin);
+        await page.locator('[data-testid=gw-save]').click();
+        await page.waitForFunction(() => document.querySelector('[data-testid=gw-stripe-secret]')?.value === '********', undefined, { timeout: 5000 });
+        await shot('admin-gateway');
+
+        await page.locator('[data-nav=p-billing]').click();
+        await page.locator('[data-testid=topup]').click();
+        await page.locator('[data-testid=topup-amount]').locator('input').fill('12.50');
+        await page.locator('[data-testid=topup-channel]').click();
+        await page.getByRole('option', { name: 'Bank card', exact: true }).click();
+        await shot('billing-topup');
+        const [popup] = await Promise.all([page.context().waitForEvent('page'), page.locator('[data-testid=topup-go]').click()]);
+        await popup.waitForLoadState().catch(() => undefined);
+        assert.equal(popup.url(), 'https://checkout.stripe.test/cs_ui');
+        await popup.close();
+
+        assert.equal(calls.length, 1, 'one checkout session is opened');
+        assert.equal(calls[0].mode, 'payment');
+        assert.equal(calls[0]['line_items[0][price_data][unit_amount]'], '1250');
+        assert.equal(calls[0]['line_items[0][price_data][currency]'], 'cny');
+        assert.ok(calls[0].client_reference_id, 'the session references the pending payment');
+
+        await page.locator('[data-testid=payments]').getByText('Waiting for payment').waitFor();
+        await page.locator('[data-testid=payments]').getByText('Bank card').waitFor();
+    } finally {
+        await page.context().unroute('https://checkout.stripe.test/**').catch(() => undefined);
+        gateway.close();
+    }
+});
+
 test('a user adds a WireGuard terminal and receives a scannable config', async () => {
     const api = async (method, path, body, token) => {
         const response = await fetch(`${base}/api/platform/v1${path}`, {

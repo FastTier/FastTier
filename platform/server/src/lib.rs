@@ -194,6 +194,7 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/billing/payments", get(bil::payments))
         .route("/billing/providers", get(bil::providers))
         .route("/payments/epay/notify", get(bil::epay_notify).post(bil::epay_notify))
+        .route("/payments/stripe/webhook", post(bil::stripe_webhook))
         .route("/orgs/{org}/audit", get(a::audit_log))
         .route("/control/v2/enroll", post(c::enroll))
         .route("/control/v2/events", get(c::events))

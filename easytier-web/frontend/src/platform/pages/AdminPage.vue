@@ -20,7 +20,7 @@ const codes = ref<RedeemCode[]>([]);
 const enforce = ref(false);
 const registration = ref('open');
 const defaults = ref('{}');
-const gateway = ref({ public_url: '', epay_url: '', epay_pid: '', epay_key: '' });
+const gateway = ref({ public_url: '', epay_url: '', epay_pid: '', epay_key: '', stripe_secret: '', stripe_webhook_secret: '', stripe_base_url: '', stripe_currency: '' });
 const mail = ref({ provider: 'capture', from: '', key: '' });
 const oidc = ref({ issuer: '', client_id: '', secret: '', label: '' });
 const sms = ref({ provider: 'capture', url: '', token: '' });
@@ -68,7 +68,16 @@ async function load() {
         enforce.value = s.settings.billing_enforce === '1';
         registration.value = s.settings.registration ?? 'open';
         defaults.value = s.settings.billing_default_entitlements ?? '{}';
-        gateway.value = { public_url: s.settings.public_url ?? '', epay_url: s.settings.epay_url ?? '', epay_pid: s.settings.epay_pid ?? '', epay_key: s.settings.epay_key ?? '' };
+        gateway.value = {
+            public_url: s.settings.public_url ?? '',
+            epay_url: s.settings.epay_url ?? '',
+            epay_pid: s.settings.epay_pid ?? '',
+            epay_key: s.settings.epay_key ?? '',
+            stripe_secret: s.settings.stripe_secret ?? '',
+            stripe_webhook_secret: s.settings.stripe_webhook_secret ?? '',
+            stripe_base_url: s.settings.stripe_base_url ?? '',
+            stripe_currency: s.settings.stripe_currency ?? '',
+        };
         mail.value = { provider: s.settings.mail_provider ?? 'capture', from: s.settings.mail_from ?? '', key: s.settings.resend_key ?? '' };
         oidc.value = { issuer: s.settings.oidc_issuer ?? '', client_id: s.settings.oidc_client_id ?? '', secret: s.settings.oidc_client_secret ?? '', label: s.settings.oidc_label ?? '' };
         sms.value = { provider: s.settings.sms_provider ?? 'capture', url: s.settings.sms_webhook_url ?? '', token: s.settings.sms_webhook_token ?? '' };
@@ -118,8 +127,9 @@ async function toggleUser(user: AdminUser) {
 
 async function saveGateway() {
     try {
+        const secrets = ['epay_key', 'stripe_secret', 'stripe_webhook_secret'];
         for (const [key, value] of Object.entries(gateway.value)) {
-            if (value && !(key === 'epay_key' && value === MASK)) await api.saveSetting(key, value.trim());
+            if (value && !(secrets.includes(key) && value === MASK)) await api.saveSetting(key, value.trim());
         }
         notify.ok(tr('common.saved'));
         await load();
@@ -273,6 +283,13 @@ function removeCode(code: RedeemCode) {
                     <div class="ft-field" style="flex: 1"><label>{{ tr('platform.epay_pid') }}</label><InputText v-model="gateway.epay_pid" :disabled="!ready" data-testid="gw-pid" /></div>
                     <div class="ft-field" style="flex: 2"><label>{{ tr('platform.epay_key') }}</label><InputText v-model="gateway.epay_key" :disabled="!ready" type="password" autocomplete="new-password" data-testid="gw-key" /></div>
                 </div>
+                <div class="ft-field"><label>{{ tr('platform.stripe_secret') }}</label><InputText v-model="gateway.stripe_secret" :disabled="!ready" type="password" autocomplete="new-password" placeholder="sk_live_…" data-testid="gw-stripe-secret" /></div>
+                <div class="ft-field"><label>{{ tr('platform.stripe_webhook_secret') }}</label><InputText v-model="gateway.stripe_webhook_secret" :disabled="!ready" type="password" autocomplete="new-password" placeholder="whsec_…" data-testid="gw-stripe-webhook" /></div>
+                <div class="ft-row">
+                    <div class="ft-field" style="flex: 2"><label>{{ tr('platform.stripe_base_url') }}</label><InputText v-model="gateway.stripe_base_url" :disabled="!ready" placeholder="https://api.stripe.com" data-testid="gw-stripe-base" /></div>
+                    <div class="ft-field" style="flex: 1"><label>{{ tr('platform.stripe_currency') }}</label><InputText v-model="gateway.stripe_currency" :disabled="!ready" placeholder="cny" maxlength="3" data-testid="gw-stripe-currency" /></div>
+                </div>
+                <small class="ft-muted">{{ tr('platform.stripe_hint') }}</small>
                 <small class="ft-muted">{{ tr('platform.key_kept') }}</small>
                 <div class="ft-row" style="justify-content: flex-end"><Button type="submit" :label="tr('common.save')" data-testid="gw-save" /></div>
             </form>

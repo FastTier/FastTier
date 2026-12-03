@@ -20,7 +20,7 @@ use crate::{App, access::*, p, util::*};
 
 pub const EVENTS: &[&str] = &["member.joined", "node.enrolled", "terminal.enrolled", "plugin.run", "app.grant", "payment.paid"];
 
-fn hmac_hex(secret: &str, message: &[u8]) -> String {
+pub(crate) fn hmac_hex(secret: &str, message: &[u8]) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
     mac.update(message);
     mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()

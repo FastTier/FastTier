@@ -1751,6 +1751,150 @@ describe("payment gateway (epay)", () => {
   });
 });
 
+describe("payment gateway (stripe)", () => {
+  const SECRET = "sk_test_fasttier";
+  const WEBHOOK_SECRET = "whsec_fasttier";
+  const AMOUNT = 2500;
+  const sessions = [];
+  let server;
+  let gateway;
+
+  const setting = (key, value, token = state.admin) => call("PUT", "/admin/settings", { token, body: { key, value } });
+  const balance = async () => (await ok("GET", `/orgs/${state.org}/billing`, { token: state.admin })).balance_cents;
+  const nowSeconds = () => Math.floor(Date.now() / 1000);
+  const eventFor = (payment, over = {}, type = "checkout.session.completed") => ({
+    id: "evt_fasttier",
+    object: "event",
+    type,
+    data: { object: { id: "cs_test_fasttier", object: "checkout.session", client_reference_id: payment.payment_id, amount_total: AMOUNT, currency: "cny", payment_status: "paid", ...over } },
+  });
+  const signed = (event, { secret = WEBHOOK_SECRET, timestamp = nowSeconds() } = {}) => {
+    const raw = typeof event === "string" ? event : JSON.stringify(event);
+    return { raw, header: `t=${timestamp},v1=${createHmac("sha256", secret).update(`${timestamp}.${raw}`).digest("hex")}` };
+  };
+  const webhook = (raw, header) =>
+    fetch(`${P}/payments/stripe/webhook`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(header ? { "stripe-signature": header } : {}) },
+      body: raw,
+    }).then(async (response) => ({ status: response.status, data: await response.json().catch(() => null) }));
+
+  before(async () => {
+    server = createServer((request, response) => {
+      let body = "";
+      request.on("data", (chunk) => (body += chunk));
+      request.on("end", () => {
+        sessions.push({ path: request.url, auth: request.headers.authorization, form: Object.fromEntries(new URLSearchParams(body)) });
+        const id = `cs_test_${sessions.length}`;
+        response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id, object: "checkout.session", url: `https://checkout.stripe.test/${id}` }));
+      });
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    gateway = `http://127.0.0.1:${server.address().port}`;
+  });
+
+  after(() => server.close());
+
+  it("validates the gateway settings before listing the provider", async () => {
+    assert.deepEqual((await ok("GET", "/billing/providers", { token: state.admin })).providers.map((p) => p.id), ["epay"]);
+    assert.equal((await setting("stripe_secret", SECRET, state.bob)).status, 403);
+    assert.equal((await setting("stripe_base_url", "stripe.example.com")).status, 400);
+    assert.equal((await setting("stripe_currency", "CNY")).status, 400);
+    assert.equal((await setting("stripe_currency", "cnyx")).status, 400);
+
+    for (const [key, value] of [["stripe_secret", SECRET], ["stripe_webhook_secret", WEBHOOK_SECRET], ["stripe_base_url", `${gateway}/`]]) {
+      assert.equal((await setting(key, value)).status, 200, key);
+    }
+    const shown = await ok("GET", "/admin/settings", { token: state.admin });
+    assert.equal(shown.settings.stripe_secret, "********", "the API secret is never returned");
+    assert.equal(shown.settings.stripe_webhook_secret, "********");
+    assert.deepEqual((await ok("GET", "/billing/providers", { token: state.admin })).providers.map((p) => [p.id, p.channels]), [
+      ["epay", ["alipay", "wxpay", "qqpay"]],
+      ["stripe", ["card"]],
+    ]);
+  });
+
+  it("opens a Checkout Session for a card top-up", async () => {
+    const topup = (body, token = state.admin) => call("POST", `/orgs/${state.org}/billing/topup`, { token, body });
+    assert.equal((await topup({ provider: "stripe", cents: 2500 }, state.bob)).status, 403);
+    assert.equal((await topup({ provider: "stripe", cents: 2500, channel: "alipay" })).status, 400);
+    assert.equal((await topup({ provider: "stripe", cents: 0 })).status, 400);
+
+    const created = await ok("POST", `/orgs/${state.org}/billing/topup`, { token: state.admin, body: { provider: "stripe", cents: 2500 } }, 201);
+    state.stripePayment = created;
+    assert.equal(created.pay_url, "https://checkout.stripe.test/cs_test_1");
+
+    const [call_] = sessions;
+    assert.equal(call_.path, "/v1/checkout/sessions");
+    assert.equal(call_.auth, `Bearer ${SECRET}`);
+    assert.equal(call_.form.mode, "payment");
+    assert.equal(call_.form.client_reference_id, created.payment_id);
+    assert.equal(call_.form["line_items[0][price_data][currency]"], "cny", "the default currency is cny");
+    assert.equal(call_.form["line_items[0][price_data][unit_amount]"], "2500", "amounts stay in minor units");
+    assert.equal(call_.form.success_url, "https://fasttier.example.com/#/p/billing?paid=1");
+
+    const [payment] = (await ok("GET", `/orgs/${state.org}/billing/payments`, { token: state.admin })).payments;
+    assert.deepEqual([payment.id, payment.provider, payment.channel, payment.status, payment.amount_cents], [created.payment_id, "stripe", "card", "pending", 2500]);
+  });
+
+  it("records a failed payment when the gateway is unreachable", async () => {
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "stripe_base_url", value: "http://127.0.0.1:1" } });
+    const refused = await call("POST", `/orgs/${state.org}/billing/topup`, { token: state.admin, body: { provider: "stripe", cents: 700 } });
+    assert.deepEqual([refused.status, refused.data?.error?.code], [502, "stripe_unavailable"]);
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "stripe_base_url", value: `${gateway}/` } });
+
+    const payments = (await ok("GET", `/orgs/${state.org}/billing/payments`, { token: state.admin })).payments;
+    assert.equal(payments[0].status, "failed");
+    assert.equal(payments[0].amount_cents, 700);
+    assert.equal(payments[1].status, "pending", "the earlier session is untouched");
+  });
+
+  it("verifies the webhook signature and credits the wallet exactly once", async () => {
+    const pending = state.stripePayment;
+    const before = await balance();
+    const good = eventFor(pending);
+
+    for (const [label, delivery] of [
+      ["missing signature", { raw: JSON.stringify(good) }],
+      ["forged digest", signed(good, { secret: "wrong-secret" })],
+      ["stale timestamp", signed(good, { timestamp: nowSeconds() - 3600 })],
+      ["unsigned fields", { raw: JSON.stringify(good), header: `t=${nowSeconds()}` }],
+    ]) {
+      const refused = await webhook(delivery.raw, delivery.header);
+      assert.deepEqual([refused.status, refused.data?.error?.code], [400, "invalid_signature"], label);
+    }
+    assert.equal(await balance(), before, "refused deliveries never credit");
+
+    const unknown = signed(eventFor(pending, { client_reference_id: "missing" }));
+    const missing = await webhook(unknown.raw, unknown.header);
+    assert.deepEqual([missing.status, missing.data?.error?.code], [404, "payment_not_found"]);
+    for (const over of [{ amount_total: 1 }, { currency: "usd" }]) {
+      const mismatched = signed(eventFor(pending, over));
+      const refused = await webhook(mismatched.raw, mismatched.header);
+      assert.deepEqual([refused.status, refused.data?.error?.code], [400, "amount_mismatch"], JSON.stringify(over));
+    }
+    const other = signed(eventFor(pending, {}, "payment_intent.succeeded"));
+    assert.deepEqual((await webhook(other.raw, other.header)).data, { ok: true, ignored: true }, "unrelated events are acknowledged");
+    const unpaid = signed(eventFor(pending, { payment_status: "unpaid" }));
+    assert.deepEqual((await webhook(unpaid.raw, unpaid.header)).data, { ok: true, ignored: true });
+    assert.equal(await balance(), before, "nothing credited yet");
+
+    const paid = signed(good);
+    assert.deepEqual(await webhook(paid.raw, paid.header), { status: 200, data: { ok: true } });
+    assert.equal(await balance(), before + 2500);
+    assert.deepEqual(await webhook(paid.raw, paid.header), { status: 200, data: { ok: true } }, "a replay is acknowledged");
+    assert.equal(await balance(), before + 2500, "and never credited twice");
+
+    const payments = (await ok("GET", `/orgs/${state.org}/billing/payments`, { token: state.admin })).payments;
+    const payment = payments.find((row) => row.id === pending.payment_id);
+    assert.equal(payment.status, "paid");
+    assert.ok(payment.paid_at);
+    assert.ok(payment.paid_at);
+    const ledger = await ok("GET", `/orgs/${state.org}/billing/ledger?limit=1`, { token: state.admin });
+    assert.deepEqual([ledger.entries[0].kind, ledger.entries[0].delta_cents], ["topup", 2500]);
+  });
+});
+
 describe("platform directory", () => {
   it("lists tenants, accounts and orders for the super admin only", async () => {
     for (const path of ["/admin/orgs", "/admin/users", "/admin/orders"]) {
