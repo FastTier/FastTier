@@ -1,8 +1,10 @@
-//! Built-in plugin configs and the records a shared printer publishes.
+//! Built-in plugin configs, the records a shared printer publishes, and the
+//! links that open a remote desktop.
 //!
 //! Every backend validates plugin configs through [`config`], so a console
-//! request is accepted or refused identically, and builds the DNS-SD records
-//! through [`dns_sd`], so both console views show the same strings.
+//! request is accepted or refused identically, and builds derived fields
+//! through [`dns_sd`] and [`desktop`], so both console views show the same
+//! strings.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,13 +18,13 @@ pub struct ConfigRequest {
     pub config: Value,
 }
 
-pub const KINDS: &[&str] = &["wol", "printer"];
+pub const KINDS: &[&str] = &["wol", "printer", "desktop"];
 
 /// The action a plugin runs when the console does not name one.
 pub fn default_action(kind: &str) -> Option<&'static str> {
     match kind {
         "wol" => Some("wake"),
-        "printer" => Some("check"),
+        "printer" | "desktop" => Some("check"),
         _ => None,
     }
 }
@@ -36,6 +38,7 @@ pub fn config(r: &ConfigRequest) -> Result<Value, String> {
     match r.kind.as_str() {
         "wol" => wol(&r.config),
         "printer" => printer(&r.name, &r.config),
+        "desktop" => desktop_config(&r.name, &r.config),
         _ => Err("invalid_kind".into()),
     }
 }
@@ -74,7 +77,7 @@ fn wol(config: &Value) -> Result<Value, String> {
     }))
 }
 
-fn printer(name: &str, config: &Value) -> Result<Value, String> {
+fn host(config: &Value) -> Result<String, String> {
     let host = text(config, "host").map(str::trim).unwrap_or_default();
     if host.is_empty()
         || host.len() > 120
@@ -82,13 +85,11 @@ fn printer(name: &str, config: &Value) -> Result<Value, String> {
     {
         return Err("invalid_host".into());
     }
-    let protocol = text(config, "protocol").unwrap_or("raw");
-    let default_port = match protocol {
-        "raw" => 9100,
-        "ipp" => 631,
-        _ => return Err("invalid_protocol".into()),
-    };
-    let display_name = match text(config, "display_name").map(str::trim) {
+    Ok(host.to_string())
+}
+
+fn display_name(name: &str, config: &Value) -> Result<String, String> {
+    let display = match text(config, "display_name").map(str::trim) {
         None | Some("") => truncate(name.trim(), 63),
         Some(value) => {
             if value.chars().count() > 63 || value.chars().any(char::is_control) {
@@ -97,14 +98,41 @@ fn printer(name: &str, config: &Value) -> Result<Value, String> {
             value.to_string()
         }
     };
-    if display_name.is_empty() {
+    if display.is_empty() {
         return Err("invalid_display_name".into());
     }
+    Ok(display)
+}
+
+fn printer(name: &str, config: &Value) -> Result<Value, String> {
+    let host = host(config)?;
+    let protocol = text(config, "protocol").unwrap_or("raw");
+    let default_port = match protocol {
+        "raw" => 9100,
+        "ipp" => 631,
+        _ => return Err("invalid_protocol".into()),
+    };
     Ok(json!({
         "host": host,
         "protocol": protocol,
         "port": port(config, default_port)?,
-        "display_name": display_name,
+        "display_name": display_name(name, config)?,
+    }))
+}
+
+fn desktop_config(name: &str, config: &Value) -> Result<Value, String> {
+    let host = host(config)?;
+    let protocol = text(config, "protocol").unwrap_or("rdp");
+    let default_port = match protocol {
+        "rdp" => 3389,
+        "vnc" => 5900,
+        _ => return Err("invalid_protocol".into()),
+    };
+    Ok(json!({
+        "host": host,
+        "protocol": protocol,
+        "port": port(config, default_port)?,
+        "display_name": display_name(name, config)?,
     }))
 }
 
@@ -142,6 +170,29 @@ pub fn dns_sd(r: &DnsSdRequest) -> Result<Value, String> {
         "srv": { "target": target, "port": r.port },
         "txt": ["txtvers=1", format!("ty={}", r.name)],
     }))
+}
+
+/// `{ "protocol", "host", "port" }` for a remote desktop.
+#[derive(Deserialize)]
+pub struct DesktopRequest {
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+}
+
+/// The address and the handler URI that opens the desktop.
+pub fn desktop(r: &DesktopRequest) -> Result<Value, String> {
+    let scheme = match r.protocol.as_str() {
+        "rdp" => "rdp",
+        "vnc" => "vnc",
+        _ => return Err("invalid_protocol".into()),
+    };
+    let host = r.host.trim();
+    if host.is_empty() || host.len() > 120 {
+        return Err("invalid_host".into());
+    }
+    let address = if host.contains(':') { format!("[{host}]:{}", r.port) } else { format!("{host}:{}", r.port) };
+    Ok(json!({ "protocol": scheme, "address": address, "uri": format!("{scheme}://{address}") }))
 }
 
 /// Escapes a DNS-SD instance label: `\` and `.` are the only special bytes.
@@ -207,9 +258,28 @@ mod tests {
     }
 
     #[test]
+    fn desktop_defaults_the_port_by_protocol() {
+        let rdp = cfg("desktop", "Workshop PC", json!({ "host": "192.168.1.30" })).unwrap();
+        assert_eq!(rdp, json!({ "host": "192.168.1.30", "protocol": "rdp", "port": 3389, "display_name": "Workshop PC" }));
+        let vnc = cfg("desktop", "Workshop PC", json!({ "host": "pc.lan", "protocol": "vnc", "port": 5901 })).unwrap();
+        assert_eq!(vnc["port"], 5901);
+        assert!(cfg("desktop", "x", json!({ "host": "pc.lan", "protocol": "ssh" })).unwrap_err().starts_with("invalid_protocol"));
+    }
+
+    #[test]
+    fn desktop_links_use_the_registered_scheme() {
+        let rdp = desktop(&DesktopRequest { protocol: "rdp".into(), host: "pc.lan".into(), port: 3389 }).unwrap();
+        assert_eq!(rdp, json!({ "protocol": "rdp", "address": "pc.lan:3389", "uri": "rdp://pc.lan:3389" }));
+        let vnc = desktop(&DesktopRequest { protocol: "vnc".into(), host: "::1".into(), port: 5900 }).unwrap();
+        assert_eq!(vnc["uri"], "vnc://[::1]:5900");
+        assert!(desktop(&DesktopRequest { protocol: "ssh".into(), host: "pc.lan".into(), port: 22 }).is_err());
+    }
+
+    #[test]
     fn actions_match_their_kind() {
         assert!(action_allowed("wol", "wake"));
         assert!(action_allowed("printer", "check"));
+        assert!(action_allowed("desktop", "check"));
         assert!(!action_allowed("printer", "wake"));
         assert!(!action_allowed("wol", "check"));
     }

@@ -671,6 +671,32 @@ describe("plugins (printer)", () => {
   });
 });
 
+describe("plugins (remote desktop)", () => {
+  const base = () => `/orgs/${state.org}/networks/${state.net}/plugins`;
+  const desktop = (extra = {}) => ({ node_id: state.nodeA.device_id, kind: "desktop", name: "workshop-pc", config: { host: "192.168.1.30" }, ...extra });
+
+  it("validates the desktop config", async () => {
+    await fails("POST", base(), { token: state.bob, body: desktop({ config: { host: "pc.lan", protocol: "ssh" } }) }, 400, "invalid_protocol");
+    await fails("POST", base(), { token: state.bob, body: desktop({ config: { host: "" } }) }, 400, "invalid_host");
+  });
+
+  it("queues a check and reports the launch link", async () => {
+    const created = await ok("POST", base(), { token: state.bob, body: desktop() }, 201);
+    const listed = await ok("GET", base(), { token: state.bob });
+    const row = listed.plugins.find((plugin) => plugin.id === created.id);
+    assert.deepEqual(row.config, { host: "192.168.1.30", protocol: "rdp", port: 3389, display_name: "workshop-pc" });
+    assert.deepEqual(row.desktop, { protocol: "rdp", address: "192.168.1.30:3389", uri: "rdp://192.168.1.30:3389" });
+    assert.equal(row.dns_sd, null);
+
+    const job = await ok("POST", `${base()}/${created.id}/run`, { token: state.bob, body: {} });
+    const pending = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    const queued = pending.networks[0].jobs.find((item) => item.id === job.id);
+    assert.deepEqual([queued.kind, queued.action, queued.config.port], ["desktop", "check", 3389]);
+    await ok("POST", `/control/v2/jobs/${job.id}`, { token: state.nodeA.device_token, body: { status: "done", detail: "accepted in 3 ms" } });
+    await ok("DELETE", `${base()}/${created.id}`, { token: state.bob });
+  });
+});
+
 describe("pending approval and device replacement", () => {
   it("only allows pending enrollment when the organization enables it", async () => {
     await fails("POST", "/control/v2/enroll", { body: { kind: "node", method: "pending", org_id: state.org, name: "lab-pc" } }, 403, "pending_disabled");

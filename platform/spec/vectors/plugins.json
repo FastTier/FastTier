@@ -32,5 +32,17 @@
     "input": { "name": "hp", "protocol": "raw", "host": "192.168.1.20", "port": 9100 },
     "expect": { "ok": { "service": "_pdl-datastream._tcp", "instance": "hp", "ptr": "_pdl-datastream._tcp.local.",
       "fqdn": "hp._pdl-datastream._tcp.local.", "srv": { "target": "192.168.1.20", "port": 9100 },
-      "txt": ["txtvers=1", "ty=hp"] } } }
+      "txt": ["txtvers=1", "ty=hp"] } } },
+  { "name": "desktop config defaults to RDP on 3389", "op": "plugins.config",
+    "input": { "kind": "desktop", "name": "Workshop PC", "config": { "host": "192.168.1.30" } },
+    "expect": { "ok": { "host": "192.168.1.30", "protocol": "rdp", "port": 3389, "display_name": "Workshop PC" } } },
+  { "name": "desktop config takes a VNC port", "op": "plugins.config",
+    "input": { "kind": "desktop", "name": "Workshop PC", "config": { "host": "pc.lan", "protocol": "vnc", "port": 5901 } },
+    "expect": { "ok": { "host": "pc.lan", "protocol": "vnc", "port": 5901, "display_name": "Workshop PC" } } },
+  { "name": "desktop link uses the RDP handler", "op": "plugins.desktop",
+    "input": { "protocol": "rdp", "host": "pc.lan", "port": 3389 },
+    "expect": { "ok": { "protocol": "rdp", "address": "pc.lan:3389", "uri": "rdp://pc.lan:3389" } } },
+  { "name": "desktop link brackets an IPv6 address", "op": "plugins.desktop",
+    "input": { "protocol": "vnc", "host": "::1", "port": 5900 },
+    "expect": { "ok": { "protocol": "vnc", "address": "[::1]:5900", "uri": "vnc://[::1]:5900" } } }
 ]

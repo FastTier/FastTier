@@ -105,10 +105,10 @@ impl Applier for ManagerApplier {
                 let port = config["port"].as_u64().unwrap_or(9) as u16;
                 wake_on_lan(mac, broadcast, port).await
             }
-            ("printer", "check") => {
-                let host = config["host"].as_str().context("the printer has no host")?;
-                let port = config["port"].as_u64().unwrap_or(9100) as u16;
-                check_printer(host, port).await
+            ("printer" | "desktop", "check") => {
+                let host = config["host"].as_str().context("the plugin has no host")?;
+                let port = config["port"].as_u64().unwrap_or(if kind == "printer" { 9100 } else { 3389 }) as u16;
+                check_port(host, port).await
             }
             _ => anyhow::bail!("plugin {kind}/{action} is not supported by this node"),
         }
@@ -192,8 +192,9 @@ async fn wake_on_lan(mac: &str, broadcast: &str, port: u16) -> Result<String> {
     Ok(format!("woke {mac} via {target}"))
 }
 
-/// Opens the printer's port from this node, which is what a print job needs.
-async fn check_printer(host: &str, port: u16) -> Result<String> {
+/// Opens the printer's or desktop's port from this node, which is what a
+/// session needs.
+async fn check_port(host: &str, port: u16) -> Result<String> {
     let target = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
     let started = std::time::Instant::now();
     let stream = tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(&target))
@@ -273,7 +274,7 @@ pub fn spawn(options: PlatformOptions, manager: Arc<NativeInstanceManager>) -> J
 
 #[cfg(test)]
 mod tests {
-    use super::{check_printer, wake_on_lan};
+    use super::{check_port, wake_on_lan};
     use std::time::Duration;
 
     #[tokio::test]
@@ -298,13 +299,13 @@ mod tests {
     async fn a_printer_check_needs_an_open_port() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let note = check_printer("127.0.0.1", port).await.unwrap();
+        let note = check_port("127.0.0.1", port).await.unwrap();
         assert!(note.contains("accepted a connection"), "{note}");
 
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_port = closed.local_addr().unwrap().port();
         drop(closed);
-        let error = check_printer("127.0.0.1", closed_port).await.unwrap_err();
+        let error = check_port("127.0.0.1", closed_port).await.unwrap_err();
         assert!(format!("{error:#}").contains("cannot connect") || format!("{error:#}").contains("did not answer"), "{error:#}");
     }
 }

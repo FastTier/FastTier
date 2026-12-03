@@ -403,16 +403,39 @@ test('an admin wakes a machine through the plugins tab', async () => {
     await printerRow.waitFor({ timeout: 8000 });
     await printerRow.getByText('printer.lan:631').waitFor();
     await printerRow.getByText('office-printer._ipp._tcp.local.').waitFor();
-    await shot('plugins');
 
     await printerRow.locator('[data-testid=plugin-check]').click();
-    await page.getByText('Printer check queued for office-printer.').first().waitFor();
+    await page.getByText('Check queued for office-printer.').first().waitFor();
     let printerJobs = [];
     for (let i = 0; i < 40 && printerJobs.length === 0; i++) {
         printerJobs = (await pendingJobs()).filter(job => job.kind === 'printer');
         if (printerJobs.length === 0) await page.waitForTimeout(100);
     }
     assert.deepEqual(printerJobs.map(job => [job.action, job.config.host, job.config.port]), [['check', 'printer.lan', 631]]);
+
+    await page.locator('[data-testid=plugin-kind]').click();
+    await page.getByRole('option', { name: 'Remote desktop' }).click();
+    await page.locator('[data-testid=plugin-name]').fill('workshop-pc');
+    await page.locator('[data-testid=plugin-host]').fill('192.168.1.30');
+    await page.locator('[data-testid=plugin-add]').click();
+    const desktopRow = page.locator('[data-testid=plugin-table] tr', { hasText: 'workshop-pc' });
+    await desktopRow.waitFor({ timeout: 8000 });
+    await desktopRow.getByText('192.168.1.30:3389').waitFor();
+    assert.equal(await desktopRow.locator('[data-testid=plugin-open]').getAttribute('href'), 'rdp://192.168.1.30:3389');
+    await shot('plugins');
+
+    await desktopRow.locator('[data-testid=plugin-check]').click();
+    await page.getByText('Check queued for workshop-pc.').first().waitFor();
+    let desktopJobs = [];
+    for (let i = 0; i < 40 && desktopJobs.length === 0; i++) {
+        desktopJobs = (await pendingJobs()).filter(job => job.kind === 'desktop');
+        if (desktopJobs.length === 0) await page.waitForTimeout(100);
+    }
+    assert.deepEqual(desktopJobs.map(job => [job.action, job.config.protocol, job.config.port]), [['check', 'rdp', 3389]]);
+
+    await desktopRow.locator('button').last().click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
+    await desktopRow.waitFor({ state: 'detached', timeout: 8000 });
 
     await printerRow.locator('button').last().click();
     await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();

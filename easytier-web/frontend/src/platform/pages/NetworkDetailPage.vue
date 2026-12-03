@@ -44,15 +44,21 @@ const apps = ref<GatewayApp[]>([]);
 const appForm = ref({ node_id: '', host: '', scheme: 'http', target_ip: '', target_port: null as number | null, require: 'login', roles: '', emails: '', email_domains: '', label: '' });
 const appRequires = ['public', 'login', 'org', 'rules'];
 const plugins = ref<Plugin[]>([]);
-const pluginForm = ref({ kind: 'wol' as 'wol' | 'printer', node_id: '', name: '', mac: '', host: '', protocol: 'raw' as 'raw' | 'ipp', display_name: '' });
+const pluginForm = ref({
+    kind: 'wol' as 'wol' | 'printer' | 'desktop', node_id: '', name: '', mac: '', host: '',
+    protocol: 'raw' as 'raw' | 'ipp' | 'rdp' | 'vnc', display_name: '',
+});
 const pluginKinds = computed(() => [
     { value: 'wol', label: tr('plugins.kind_wol') },
     { value: 'printer', label: tr('plugins.kind_printer') },
+    { value: 'desktop', label: tr('plugins.kind_desktop') },
 ]);
-const printerProtocols = computed(() => [
-    { value: 'raw', label: tr('plugins.raw') },
-    { value: 'ipp', label: tr('plugins.ipp') },
-]);
+const pluginProtocols = computed(() => pluginForm.value.kind === 'desktop'
+    ? [{ value: 'rdp', label: tr('plugins.rdp') }, { value: 'vnc', label: tr('plugins.vnc') }]
+    : [{ value: 'raw', label: tr('plugins.raw') }, { value: 'ipp', label: tr('plugins.ipp') }]);
+watch(() => pluginForm.value.kind, (kind) => {
+    if (kind !== 'wol') pluginForm.value.protocol = kind === 'desktop' ? 'rdp' : 'raw';
+});
 const pluginReady = computed(() => {
     const f = pluginForm.value;
     if (!f.node_id || !f.name.trim()) return false;
@@ -189,12 +195,18 @@ async function addPlugin() {
 async function runPlugin(item: Plugin) {
     try {
         await api.runPlugin(orgId.value, id.value, item.id);
-        notify.ok(tr(item.kind === 'printer' ? 'plugins.checking' : 'plugins.woken', { name: item.name }));
+        notify.ok(tr(item.kind === 'wol' ? 'plugins.woken' : 'plugins.checking', { name: item.name }));
     } catch (error) { notify.fail(error); }
 }
 
+const PLUGIN_KIND_KEY = { wol: 'plugins.kind_wol', printer: 'plugins.kind_printer', desktop: 'plugins.kind_desktop' } as const;
+
+function pluginKind(item: Plugin) {
+    return tr(PLUGIN_KIND_KEY[item.kind]);
+}
+
 function pluginTarget(item: Plugin) {
-    return item.kind === 'printer' ? `${item.config.host}:${item.config.port}` : item.config.mac ?? '';
+    return item.kind === 'wol' ? item.config.mac ?? '' : `${item.config.host}:${item.config.port}`;
 }
 
 async function togglePlugin(item: Plugin) {
@@ -377,7 +389,7 @@ function removeDns(record: DnsRecord) {
                             <InputText v-if="pluginForm.kind === 'wol'" v-model="pluginForm.mac" data-testid="plugin-mac" :placeholder="tr('plugins.mac')" class="ft-mono" />
                             <template v-else>
                                 <InputText v-model="pluginForm.host" data-testid="plugin-host" :placeholder="tr('plugins.host')" class="ft-mono" />
-                                <Select v-model="pluginForm.protocol" data-testid="plugin-protocol" :options="printerProtocols" option-label="label" option-value="value" :aria-label="tr('plugins.protocol')" />
+                                <Select v-model="pluginForm.protocol" data-testid="plugin-protocol" :options="pluginProtocols" option-label="label" option-value="value" :aria-label="tr('plugins.protocol')" />
                                 <InputText v-model="pluginForm.display_name" data-testid="plugin-display" :placeholder="tr('plugins.display_name')" />
                             </template>
                             <Button icon="pi pi-plus" :label="tr('plugins.new')" data-testid="plugin-add"
@@ -389,7 +401,7 @@ function removeDns(record: DnsRecord) {
                         <thead><tr><th>{{ tr('plugins.name') }}</th><th>{{ tr('plugins.kind') }}</th><th>{{ tr('plugins.node') }}</th><th>{{ tr('plugins.target') }}</th><th>{{ tr('common.status') }}</th><th /></tr></thead>
                         <tbody><tr v-for="item in plugins" :key="item.id">
                             <td>{{ item.name }}</td>
-                            <td>{{ tr(item.kind === 'printer' ? 'plugins.kind_printer' : 'plugins.kind_wol') }}</td>
+                            <td>{{ pluginKind(item) }}</td>
                             <td>{{ nodeName(item.node_id) }}</td>
                             <td class="ft-mono">
                                 <div>{{ pluginTarget(item) }}</div>
@@ -397,8 +409,10 @@ function removeDns(record: DnsRecord) {
                             </td>
                             <td><span class="ft-tag" :class="item.enabled ? 'ok' : 'warn'">{{ tr(item.enabled ? 'common.active' : 'common.disabled') }}</span></td>
                             <td style="white-space: nowrap">
-                                <Button v-if="can.network()" size="small" :label="tr(item.kind === 'printer' ? 'plugins.check' : 'plugins.wake')"
-                                    :data-testid="item.kind === 'printer' ? 'plugin-check' : 'plugin-wake'" :disabled="!item.enabled" @click="runPlugin(item)" />
+                                <a v-if="item.desktop" :href="item.desktop.uri" data-testid="plugin-open" class="ft-mono"
+                                    style="font-size: 12px; margin-right: 8px">{{ tr('plugins.open') }}</a>
+                                <Button v-if="can.network()" size="small" :label="tr(item.kind === 'wol' ? 'plugins.wake' : 'plugins.check')"
+                                    :data-testid="item.kind === 'wol' ? 'plugin-wake' : 'plugin-check'" :disabled="!item.enabled" @click="runPlugin(item)" />
                                 <Button v-if="can.network()" size="small" text :label="tr(item.enabled ? 'common.disable' : 'common.enable')" @click="togglePlugin(item)" />
                                 <Button v-if="can.network()" icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removePlugin(item)" />
                             </td>

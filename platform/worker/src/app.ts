@@ -898,17 +898,22 @@ export function createApp(deps: Deps) {
     }
     return result.ok;
   };
-  const pluginAction = (kind: string) => (kind === "wol" ? "wake" : kind === "printer" ? "check" : null);
+  const pluginAction = (kind: string) => (kind === "wol" ? "wake" : kind === "printer" || kind === "desktop" ? "check" : null);
   const pluginView = (r: any) => {
     const config = json(r.config, {});
     let dnsSd: any = null;
+    let desktop: any = null;
     if (r.kind === "printer" && typeof config.display_name === "string") {
       const record = domain.call<any>("plugins.dns_sd", { name: config.display_name, protocol: config.protocol, host: config.host, port: config.port });
       if (!("error" in record)) dnsSd = record.ok;
     }
+    if (r.kind === "desktop") {
+      const link = domain.call<any>("plugins.desktop", { protocol: config.protocol, host: config.host, port: config.port });
+      if (!("error" in link)) desktop = link.ok;
+    }
     return {
       id: r.id, network_id: r.network_id, node_id: r.node_id, kind: r.kind, name: r.name,
-      config, enabled: !!r.enabled, created_at: r.created_at, dns_sd: dnsSd,
+      config, enabled: !!r.enabled, created_at: r.created_at, dns_sd: dnsSd, desktop,
     };
   };
 
@@ -924,7 +929,7 @@ export function createApp(deps: Deps) {
     const network = await getNetwork(org.id, c.req.param("id"));
     const body = await c.req.json().catch(() => ({}));
     const kind = str(body, "kind", { required: true, max: 32 })!;
-    if (kind !== "wol" && kind !== "printer") throw bad("invalid_kind");
+    if (kind !== "wol" && kind !== "printer" && kind !== "desktop") throw bad("invalid_kind");
     const name = str(body, "name", { required: true, max: 120 })!;
     const nodeId = str(body, "node_id", { required: true, max: 64 })!;
     if (!(await one(db, "SELECT 1 FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.node_id = ? AND x.network_id = ? AND n.org_id = ?", nodeId, network.id, org.id))) {

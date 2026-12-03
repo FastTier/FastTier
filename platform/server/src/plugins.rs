@@ -1,6 +1,6 @@
 //! Plugins: small actions a node runs on the platform's behalf. `wol` wakes a
-//! machine on the node's LAN, `printer` shares a LAN printer and publishes its
-//! DNS-SD records.
+//! machine on the node's LAN, `printer` shares a LAN printer with DNS-SD
+//! records, and `desktop` opens an RDP or VNC session.
 //!
 //! The console queues a job; the node receives it in its network map and posts
 //! the outcome to `/control/v2/jobs/{id}`.
@@ -17,19 +17,26 @@ use crate::{App, access::*, control::device_auth, networks::get_network, p, util
 
 fn view(row: &Value) -> Value {
     let config = json_col(row, "config");
-    let mut dns_sd = Value::Null;
-    if s(row, "kind") == "printer" {
-        if let Some(name) = config["display_name"].as_str() {
-            let request = json!({
-                "name": name, "protocol": config["protocol"], "host": config["host"], "port": config["port"],
-            });
-            dns_sd = call_domain("plugins.dns_sd", request).unwrap_or(Value::Null);
+    let (mut dns_sd, mut desktop) = (Value::Null, Value::Null);
+    match s(row, "kind") {
+        "printer" => {
+            if let Some(name) = config["display_name"].as_str() {
+                let request = json!({
+                    "name": name, "protocol": config["protocol"], "host": config["host"], "port": config["port"],
+                });
+                dns_sd = call_domain("plugins.dns_sd", request).unwrap_or(Value::Null);
+            }
         }
+        "desktop" => {
+            let request = json!({ "protocol": config["protocol"], "host": config["host"], "port": config["port"] });
+            desktop = call_domain("plugins.desktop", request).unwrap_or(Value::Null);
+        }
+        _ => {}
     }
     json!({
         "id": row["id"], "network_id": row["network_id"], "node_id": row["node_id"], "kind": row["kind"],
         "name": row["name"], "config": config, "enabled": i(row, "enabled") != 0,
-        "created_at": row["created_at"], "dns_sd": dns_sd,
+        "created_at": row["created_at"], "dns_sd": dns_sd, "desktop": desktop,
     })
 }
 

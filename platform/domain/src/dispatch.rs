@@ -44,6 +44,7 @@ pub fn dispatch(op: &str, input: &str) -> String {
         }),
         "plugins.config" => run(input, |r: crate::plugins::ConfigRequest| crate::plugins::config(&r)),
         "plugins.dns_sd" => run(input, |r: crate::plugins::DnsSdRequest| crate::plugins::dns_sd(&r)),
+        "plugins.desktop" => run(input, |r: crate::plugins::DesktopRequest| crate::plugins::desktop(&r)),
         "totp.secret" => run(input, |r: crate::totp::SecretRequest| {
             Ok(json!({ "secret": crate::totp::secret_from_seed(&r)? }))
         }),
