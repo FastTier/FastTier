@@ -773,7 +773,7 @@ profile:
   delete_confirm: Delete the profile "{name}"? The machine stays enrolled on the platform.
   save: Save Profile
   activated: Switched to {name}
-  deactivated: Disconnected from the platform
+  deactivated: Disconnected {name}
   deleted: Deleted {name}
   managed_unavailable: Platform profiles need Normal mode, where this app runs the core itself. Switch back to Normal mode to connect this machine.
   runtime:

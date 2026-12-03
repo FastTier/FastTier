@@ -295,11 +295,11 @@ token. Joining returns the address IPAM assigned.
 ## Desktop profiles
 
 The desktop app keeps named profiles in `localStorage` (`gui_profiles`) so one
-machine can move between setups without losing any of them:
+machine can keep several setups, and several of them connected at the same time:
 
 | Mode | What it does |
 |---|---|
-| Local | Runs the networks configured in the app and disconnects from any platform. |
+| Local | Runs the networks configured in the app; it starts no platform link. |
 | Platform node | Enrols the machine with a join key and runs the networks the platform maps to it, through the same instance manager the app already lists. |
 
 A platform profile asks for the control URL, an optional join key and a node
@@ -307,9 +307,10 @@ name. The key is only needed for the first enrolment; the token is stored in
 `fasttier-platform.json` under `profiles/<profile id>/` in the app data
 directory, so two platform profiles never overwrite each other. Activation
 enrols before it returns, which is what surfaces a rejected join key in the
-dialog. The dialog shows whether the link is running and which device,
-organisation and remembered network ports the active profile's stored state
-belongs to.
+dialog. Each profile has its own link: connecting one leaves the others
+running, and disconnecting one removes only that link's instances. The dialog
+shows each profile's state and, for the active one, which device, organisation
+and remembered network ports its stored state belongs to.
 
 Terminals are not a desktop profile: a terminal device gets a WireGuard
 configuration from the console (`GET /control/v2/wg-config`) and connects with a

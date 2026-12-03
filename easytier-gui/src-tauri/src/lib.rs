@@ -650,13 +650,14 @@ struct PlatformLink {
     handle: easytier::platform_link::Handle,
 }
 
-static PLATFORM_LINK: once_cell::sync::Lazy<RwLock<Option<PlatformLink>>> =
-    once_cell::sync::Lazy::new(|| RwLock::new(None));
+/// One platform link per profile, so several organisations can stay connected at once.
+static PLATFORM_LINKS: once_cell::sync::Lazy<RwLock<std::collections::BTreeMap<String, PlatformLink>>> =
+    once_cell::sync::Lazy::new(|| RwLock::new(std::collections::BTreeMap::new()));
 
 #[derive(serde::Serialize)]
 struct PlatformLinkStatus {
-    running: bool,
-    control_url: Option<String>,
+    /// Profile id → control URL of the link running for it.
+    running: std::collections::BTreeMap<String, String>,
     /// Enrolment per profile id, so two platforms can be kept apart.
     enrolled: std::collections::BTreeMap<String, easytier::platform_link::EnrolledState>,
 }
@@ -698,10 +699,13 @@ async fn platform_link_status_now(app: &AppHandle) -> Result<PlatformLinkStatus,
             }
         }
     }
-    let link = PLATFORM_LINK.read().await;
+    let links = PLATFORM_LINKS.read().await;
     Ok(PlatformLinkStatus {
-        running: link.as_ref().is_some_and(|link| link.handle.is_running()),
-        control_url: link.as_ref().map(|link| link.control_url.clone()),
+        running: links
+            .iter()
+            .filter(|(_, link)| link.handle.is_running())
+            .map(|(id, link)| (id.clone(), link.control_url.clone()))
+            .collect(),
         enrolled,
     })
 }
@@ -724,6 +728,7 @@ async fn start_platform_link(
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("The control URL must be http or https".to_string());
     }
+    let profile_id = profile_state_id(&profile_id).ok_or_else(|| "Invalid profile id".to_string())?.to_string();
     let state_dir = platform_state_dir(&app, &profile_id)?;
     let node_name = node_name
         .map(|name| name.trim().to_string())
@@ -751,17 +756,21 @@ async fn start_platform_link(
     easytier::platform_link::enroll(&options)
         .await
         .map_err(|error| format!("{error:#}"))?;
-    if let Some(previous) = PLATFORM_LINK.write().await.take() {
+    // Replace only this profile's link; other profiles keep running.
+    let previous = PLATFORM_LINKS.write().await.remove(&profile_id);
+    if let Some(previous) = previous {
         previous.handle.stop().await;
     }
     let handle = easytier::platform_link::spawn_managed(options, manager);
-    *PLATFORM_LINK.write().await = Some(PlatformLink { control_url, handle });
+    PLATFORM_LINKS.write().await.insert(profile_id, PlatformLink { control_url, handle });
     platform_link_status_now(&app).await
 }
 
 #[tauri::command]
-async fn stop_platform_link(app: AppHandle) -> Result<PlatformLinkStatus, String> {
-    if let Some(link) = PLATFORM_LINK.write().await.take() {
+async fn stop_platform_link(app: AppHandle, profile_id: String) -> Result<PlatformLinkStatus, String> {
+    let profile_id = profile_state_id(&profile_id).ok_or_else(|| "Invalid profile id".to_string())?;
+    let link = PLATFORM_LINKS.write().await.remove(profile_id);
+    if let Some(link) = link {
         link.handle.stop().await;
     }
     platform_link_status_now(&app).await

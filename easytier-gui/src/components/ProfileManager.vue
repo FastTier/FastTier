@@ -46,18 +46,10 @@ const activeEnrolment = computed(() => {
   return active ? linkStatus.value?.enrolled[active.id] ?? null : null
 })
 
-const activeRunning = computed(() => !!activeProfile.value && runtimeOf(linkStatus.value, activeProfile.value) === 'running')
+const activeRunning = computed(() => !!activeProfile.value && runtimeFor(activeProfile.value) === 'running')
 
 function runtimeFor(profile: GuiProfile) {
-  if (profile.mode === 'standalone' || profile.id !== store.value.active) {
-    return null
-  }
-  return runtimeOf(linkStatus.value, profile)
-}
-
-/** Only the active profile can hold the link, and only while it reports running. */
-function isRunning(profile: GuiProfile) {
-  return profile.id === store.value.active && runtimeOf(linkStatus.value, profile) === 'running'
+  return profile.mode === 'managed' ? runtimeOf(linkStatus.value, profile) : null
 }
 
 function severityFor(runtime: 'running' | 'enrolled' | 'stopped' | null) {
@@ -116,7 +108,9 @@ async function activate(profile: GuiProfile) {
     store.value = setActiveProfile(store.value, profile.id)
     saveProfileStore(store.value)
     const status = await applyProfile(profile)
-    linkStatus.value = status ?? await platformLinkStatus()
+    if (status) {
+      linkStatus.value = status
+    }
     toast.add({ severity: 'success', summary: t('web.common.success'), detail: t('profile.activated', { name: profile.name }), life: 3000 })
   }
   catch (error: any) {
@@ -131,11 +125,11 @@ async function activate(profile: GuiProfile) {
   }
 }
 
-async function deactivate() {
-  busyId.value = store.value.active ?? ''
+async function deactivate(profile: GuiProfile) {
+  busyId.value = profile.id
   try {
-    linkStatus.value = await stopPlatformLink()
-    toast.add({ severity: 'success', summary: t('web.common.success'), detail: t('profile.deactivated'), life: 3000 })
+    linkStatus.value = await stopPlatformLink(profile.id)
+    toast.add({ severity: 'success', summary: t('web.common.success'), detail: t('profile.deactivated', { name: profile.name }), life: 3000 })
   }
   catch (error: any) {
     toast.add({ severity: 'error', summary: t('error'), detail: String(error), life: 10000 })
@@ -160,12 +154,11 @@ function remove(profile: GuiProfile) {
       severity: 'danger',
     },
     accept: async () => {
-      const wasActive = store.value.active === profile.id
       store.value = removeProfile(store.value, profile.id)
       saveProfileStore(store.value)
-      if (wasActive && profile.mode !== 'standalone') {
+      if (profile.mode === 'managed') {
         try {
-          linkStatus.value = await stopPlatformLink()
+          linkStatus.value = await stopPlatformLink(profile.id)
         }
         catch {
           // The profile is gone even if stopping the link fails; the status row explains it.
@@ -239,9 +232,9 @@ onUnmounted(() => {
           </div>
           <div class="profile-actions">
             <Button
-              v-if="profile.mode === 'managed' && isRunning(profile)"
+              v-if="runtimeFor(profile) === 'running'"
               :label="t('profile.deactivate')" icon="pi pi-stop" size="small" text data-testid="profile-stop"
-              :loading="busyId === profile.id" @click="deactivate"
+              :loading="busyId === profile.id" @click="deactivate(profile)"
             />
             <Button
               v-else-if="profile.mode === 'managed'" :label="t('profile.connect')" icon="pi pi-play" size="small"

@@ -773,7 +773,7 @@ profile:
   delete_confirm: 删除方案「{name}」？本机仍会保留在平台上的注册状态。
   save: 保存方案
   activated: 已切换到 {name}
-  deactivated: 已断开平台连接
+  deactivated: 已断开 {name}
   deleted: 已删除 {name}
   managed_unavailable: 平台方案需要普通模式（由本应用直接运行内核）。切换回普通模式后才能把本机接入平台。
   runtime:

@@ -10,8 +10,8 @@ export interface EnrolledState {
 }
 
 export interface PlatformLinkStatus {
-  running: boolean
-  control_url: string | null
+  /** Profile id → control URL of the link running for it. */
+  running: Record<string, string>
   /** Enrolment per profile id, so two platforms can be kept apart. */
   enrolled: Record<string, EnrolledState>
 }
@@ -35,22 +35,21 @@ export function startPlatformLink(profile: GuiProfile): Promise<PlatformLinkStat
   })
 }
 
-export function stopPlatformLink(): Promise<PlatformLinkStatus> {
-  return invoke<PlatformLinkStatus>('stop_platform_link')
+export function stopPlatformLink(profileId: string): Promise<PlatformLinkStatus> {
+  return invoke<PlatformLinkStatus>('stop_platform_link', { profileId })
 }
 
-/** Applies a profile; standalone profiles keep every platform link off. */
+/** Applies a profile; profiles run side by side, so a standalone one starts nothing. */
 export async function applyProfile(profile: GuiProfile): Promise<PlatformLinkStatus | null> {
   if (profile.mode === 'standalone') {
-    await stopPlatformLink()
     return null
   }
   return startPlatformLink(profile)
 }
 
 /**
- * A profile is only "running" while the link holds that profile's platform.
- * Its state file still tells us it was enrolled, which is useful after a restart.
+ * A profile is "running" while its own link holds its platform, and "enrolled"
+ * when it has a stored device but is not connected right now.
  */
 export function runtimeOf(status: PlatformLinkStatus | null, profile: GuiProfile | undefined): ProfileRuntime {
   if (!status || !profile) {
@@ -63,8 +62,6 @@ export function runtimeOf(status: PlatformLinkStatus | null, profile: GuiProfile
   if (profile.control_url && normalizeUrl(enrolled.control_url) !== normalizeUrl(profile.control_url)) {
     return 'stopped'
   }
-  if (status.running && status.control_url && normalizeUrl(status.control_url) === normalizeUrl(enrolled.control_url)) {
-    return 'running'
-  }
-  return 'enrolled'
+  const link = status.running[profile.id]
+  return link && normalizeUrl(link) === normalizeUrl(enrolled.control_url) ? 'running' : 'enrolled'
 }
