@@ -18,7 +18,7 @@ pub mod proto;
 #[cfg(feature = "management-rpc")]
 pub mod rpc_service;
 #[cfg(feature = "management")]
-mod platform_link;
+pub mod platform_link;
 #[cfg(feature = "management")]
 pub mod service_manager;
 pub(crate) mod socket;

@@ -30,6 +30,7 @@ import {
   saveVpnTileStoppedInstanceIds,
 } from '~/composables/config'
 import ModeSwitcher from '~/components/ModeSwitcher.vue'
+import ProfileManager from '~/components/ProfileManager.vue'
 import logoUrl from '~/assets/fasttier.svg'
 import { getEasytierVersion, getServiceStatus, getManagementStatus } from '~/composables/backend'
 import { managementWarningDetails, type OperationOutcome } from '~/composables/management_status'
@@ -38,6 +39,7 @@ const { t, locale } = useI18n()
 const confirm = useConfirm()
 const aboutVisible = ref(false)
 const modeDialogVisible = ref(false)
+const profilesVisible = ref(false)
 const currentMode = ref<Mode>({ mode: 'normal' })
 const editingMode = ref<Mode>({ mode: 'normal' })
 const isModeSaving = ref(false)
@@ -451,6 +453,14 @@ const setting_menu_items: Ref<MenuItem[]> = ref([
     },
   },
   {
+    label: () => t('profile.title'),
+    icon: 'pi pi-id-card',
+    command: () => {
+      profilesVisible.value = true
+    },
+    visible: () => type() !== 'android',
+  },
+  {
     label: () => `${t('mode.switch_mode')}: ${t('mode.' + currentMode.value.mode)}`,
     icon: 'pi pi-sync',
     command: openModeDialog,
@@ -558,6 +568,7 @@ const configServerConnectionStatus = computed(() => {
     <Dialog v-model:visible="aboutVisible" modal :header="t('about.title')" :style="{ width: 'min(92vw, 36rem)' }">
       <About />
     </Dialog>
+    <ProfileManager v-model="profilesVisible" :managed-disabled="currentMode.mode !== 'normal'" />
     <Dialog v-model:visible="modeDialogVisible" modal :header="t('mode.switch_mode')" :style="{ width: 'min(94vw, 40rem)' }">
       <Message v-if="showAutostartHint" severity="info" :closable="false" class="mb-4">
         {{ t('mode.autostart_hint') }}

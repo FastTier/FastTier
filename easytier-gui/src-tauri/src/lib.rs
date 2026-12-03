@@ -645,6 +645,128 @@ async fn is_web_client_connected() -> Result<bool, String> {
     }
 }
 
+struct PlatformLink {
+    control_url: String,
+    handle: easytier::platform_link::Handle,
+}
+
+static PLATFORM_LINK: once_cell::sync::Lazy<RwLock<Option<PlatformLink>>> =
+    once_cell::sync::Lazy::new(|| RwLock::new(None));
+
+#[derive(serde::Serialize)]
+struct PlatformLinkStatus {
+    running: bool,
+    control_url: Option<String>,
+    /// Enrolment per profile id, so two platforms can be kept apart.
+    enrolled: std::collections::BTreeMap<String, easytier::platform_link::EnrolledState>,
+}
+
+fn platform_state_root(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map(|dir| dir.join("profiles"))
+        .map_err(|error| format!("Failed to resolve the platform state directory: {error}"))
+}
+
+/// One directory per profile keeps a second platform from overwriting the first enrolment.
+fn platform_state_dir(app: &AppHandle, profile_id: &str) -> Result<std::path::PathBuf, String> {
+    let id = profile_state_id(profile_id).ok_or_else(|| "Invalid profile id".to_string())?;
+    Ok(platform_state_root(app)?.join(id))
+}
+
+/// Profile ids arrive from `localStorage`, so they must never name a path of their own.
+fn profile_state_id(profile_id: &str) -> Option<&str> {
+    let id = profile_id.trim();
+    (!id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .then_some(id)
+}
+
+async fn platform_link_status_now(app: &AppHandle) -> Result<PlatformLinkStatus, String> {
+    let mut enrolled = std::collections::BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(platform_state_root(app)?) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(id) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            match easytier::platform_link::EnrolledState::read(Some(&path)) {
+                Ok(Some(state)) => {
+                    enrolled.insert(id.to_string(), state);
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, profile = id, "reading the platform state failed"),
+            }
+        }
+    }
+    let link = PLATFORM_LINK.read().await;
+    Ok(PlatformLinkStatus {
+        running: link.as_ref().is_some_and(|link| link.handle.is_running()),
+        control_url: link.as_ref().map(|link| link.control_url.clone()),
+        enrolled,
+    })
+}
+
+#[tauri::command]
+async fn platform_link_status(app: AppHandle) -> Result<PlatformLinkStatus, String> {
+    platform_link_status_now(&app).await
+}
+
+#[tauri::command]
+async fn start_platform_link(
+    app: AppHandle,
+    control_url: String,
+    join_key: Option<String>,
+    node_name: Option<String>,
+    profile_id: String,
+) -> Result<PlatformLinkStatus, String> {
+    let control_url = control_url.trim().to_string();
+    let parsed = url::Url::parse(&control_url).map_err(|error| format!("Invalid control URL: {error}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("The control URL must be http or https".to_string());
+    }
+    let state_dir = platform_state_dir(&app, &profile_id)?;
+    let node_name = node_name
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| {
+            std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "fasttier-gui".to_string())
+        });
+    let options = easytier::platform_link::PlatformOptions {
+        control_url: control_url.clone(),
+        join_key: join_key
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty()),
+        node_name,
+        public_host: None,
+        state_dir: Some(state_dir),
+        gateway: None,
+        flags: Default::default(),
+    };
+    // Enrol first so a rejected join key surfaces here instead of in the background.
+    let Some(manager) = INSTANCE_MANAGER.read().await.clone() else {
+        return Err("The platform link is not available in remote mode".to_string());
+    };
+    easytier::platform_link::enroll(&options)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    if let Some(previous) = PLATFORM_LINK.write().await.take() {
+        previous.handle.stop().await;
+    }
+    let handle = easytier::platform_link::spawn_managed(options, manager);
+    *PLATFORM_LINK.write().await = Some(PlatformLink { control_url, handle });
+    platform_link_status_now(&app).await
+}
+
+#[tauri::command]
+async fn stop_platform_link(app: AppHandle) -> Result<PlatformLinkStatus, String> {
+    if let Some(link) = PLATFORM_LINK.write().await.take() {
+        link.handle.stop().await;
+    }
+    platform_link_status_now(&app).await
+}
+
 // 获取日志目录的辅助函数
 fn get_log_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, tauri::Error> {
     if cfg!(target_os = "android") {
@@ -1086,6 +1208,9 @@ pub fn run_gui() -> std::process::ExitCode {
             is_client_running,
             init_web_client,
             is_web_client_connected,
+            platform_link_status,
+            start_platform_link,
+            stop_platform_link,
             get_log_dir_path,
             uses_user_tray,
             update_user_tray,
@@ -1113,4 +1238,18 @@ pub fn run_cli() -> std::process::ExitCode {
         .build()
         .unwrap()
         .block_on(async { easytier::core::main().await })
+}
+
+#[cfg(test)]
+mod profile_id_tests {
+    use super::profile_state_id;
+
+    #[test]
+    fn profile_ids_cannot_escape_the_state_directory() {
+        assert_eq!(profile_state_id(" 3f2a-11_ab "), Some("3f2a-11_ab"));
+        assert_eq!(profile_state_id("profile-1"), Some("profile-1"));
+        for rejected in ["", "  ", "..", "../x", "a/b", "a\\b", "a.b", "профиль", &"a".repeat(65)] {
+            assert_eq!(profile_state_id(rejected), None, "{rejected:?}");
+        }
+    }
 }

@@ -29,6 +29,7 @@ easytier = { workspace = true, default-features = true }
 easytier-core = { workspace = true, default-features = true }
 tokio = { workspace = true, default-features = true, features = ["full"] }
 anyhow.workspace = true
+tracing.workspace = true
 
 once_cell.workspace = true
 dashmap.workspace = true

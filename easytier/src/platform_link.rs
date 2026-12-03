@@ -15,7 +15,7 @@ use fasttier_platform_client::{
 };
 use fasttier_platform_gateway::Gateway;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -63,16 +63,23 @@ pub struct ManagerApplier {
     manager: Arc<NativeInstanceManager>,
     flags: FlagsPatch,
     gateway: Option<Arc<Gateway>>,
+    /// Instances this applier started and has not removed yet.
+    started: Arc<tokio::sync::Mutex<BTreeSet<uuid::Uuid>>>,
 }
 
 impl ManagerApplier {
     pub fn new(manager: Arc<NativeInstanceManager>, flags: FlagsPatch) -> Self {
-        Self { manager, flags, gateway: None }
+        Self { manager, flags, gateway: None, started: Arc::new(tokio::sync::Mutex::new(BTreeSet::new())) }
     }
 
     pub fn with_gateway(mut self, gateway: Arc<Gateway>) -> Self {
         self.gateway = Some(gateway);
         self
+    }
+
+    /// Tracks what is running so a stopping link can remove exactly its own networks.
+    pub fn started(&self) -> Arc<tokio::sync::Mutex<BTreeSet<uuid::Uuid>>> {
+        self.started.clone()
     }
 
     fn start(&self, toml: &str, expected: uuid::Uuid) -> Result<()> {
@@ -88,11 +95,16 @@ impl Applier for ManagerApplier {
     async fn apply(&mut self, plan: &Plan) -> Result<()> {
         let removing: Vec<_> = plan.stop.iter().copied().chain(plan.replace.iter().map(|c| c.instance_id)).collect();
         if !removing.is_empty() {
-            self.manager.delete_network_instances(removing).await?;
+            self.manager.delete_network_instances(removing.clone()).await?;
+            let mut started = self.started.lock().await;
+            for id in removing {
+                started.remove(&id);
+            }
         }
         for compiled in plan.replace.iter().chain(plan.start.iter()) {
             self.start(&compiled.toml, compiled.instance_id)
                 .with_context(|| format!("starting network {}", compiled.network_id))?;
+            self.started.lock().await.insert(compiled.instance_id);
         }
         Ok(())
     }
@@ -149,6 +161,46 @@ fn state_path(state_dir: Option<&Path>) -> PathBuf {
     state_dir.unwrap_or_else(|| Path::new(".")).join(STATE_FILE)
 }
 
+/// What a previous [`run`] left on disk, without the device token.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EnrolledState {
+    pub control_url: String,
+    pub device_id: String,
+    pub org_id: String,
+    /// Networks that have a remembered listener port.
+    pub networks: usize,
+}
+
+impl EnrolledState {
+    /// Reads the enrolment an earlier run persisted, if any.
+    pub fn read(state_dir: Option<&Path>) -> Result<Option<Self>> {
+        Ok(State::load(&state_path(state_dir))?.map(|state| Self {
+            control_url: state.control_url,
+            device_id: state.device_id,
+            org_id: state.org_id,
+            networks: state.ports.len(),
+        }))
+    }
+}
+
+/// Enrols now if the state file is missing, so a caller can report a bad join key
+/// instead of discovering it in a background task later.
+pub async fn enroll(options: &PlatformOptions) -> Result<()> {
+    let path = state_path(options.state_dir.as_deref());
+    if let Some(existing) = State::load(&path)? {
+        anyhow::ensure!(
+            existing.control_url.trim_end_matches('/') == options.control_url.trim_end_matches('/'),
+            "{} belongs to another platform ({}); remove it to enrol elsewhere",
+            path.display(),
+            existing.control_url
+        );
+        return Ok(());
+    }
+    let join_key = options.join_key.as_deref().context("a join key is required for the first start")?;
+    enroll_node(&options.control_url, &options.node_name, EnrollMethod::JoinKey { join_key: join_key.to_string() }, &path).await?;
+    Ok(())
+}
+
 /// Enrols if needed and runs until `stop` resolves.
 pub async fn run(
     options: PlatformOptions,
@@ -173,12 +225,21 @@ pub async fn run(
     };
     let mut runner_options = Options::new(path);
     runner_options.public_host = options.public_host;
-    let mut applier = ManagerApplier::new(manager, options.flags);
+    let mut applier = ManagerApplier::new(manager.clone(), options.flags);
+    let started = applier.started();
     if let Some(gateway) = options.gateway {
         applier = applier.with_gateway(start_gateway(gateway, &state.control_url).await?);
     }
     let mut runner = Runner::new(state, runner_options, applier)?;
-    runner.run(stop).await
+    let result = runner.run(stop).await;
+    // Leaving the platform must not leave tunnels behind, so only this link's own networks are removed.
+    let leaving: Vec<_> = started.lock().await.iter().copied().collect();
+    if !leaving.is_empty() {
+        if let Err(error) = manager.delete_network_instances(leaving).await {
+            tracing::warn!(%error, "removing the platform networks on shutdown failed");
+        }
+    }
+    result
 }
 
 /// Sends the standard magic packet: six `0xff` bytes, then the MAC sixteen times.
@@ -296,17 +357,118 @@ async fn start_gateway(options: GatewayOptions, control_url: &str) -> Result<Arc
 
 /// Runs [`run`] in the background; the task ends with the process or when the platform rejects this device.
 pub fn spawn(options: PlatformOptions, manager: Arc<NativeInstanceManager>) -> JoinHandle<()> {
+    spawn_stoppable(options, manager, std::future::pending())
+}
+
+fn spawn_stoppable(
+    options: PlatformOptions,
+    manager: Arc<NativeInstanceManager>,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
-        if let Err(error) = run(options, manager, std::future::pending()).await {
+        if let Err(error) = run(options, manager, stop).await {
             tracing::error!(error = %format_args!("{error:#}"), "platform link stopped");
         }
     })
+}
+
+/// A running platform link that can be asked to leave and remove its networks.
+pub struct Handle {
+    handle: JoinHandle<()>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Handle {
+    /// Stops the link and waits until its networks are gone.
+    pub async fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let _ = self.handle.await;
+    }
+
+    /// True while the link has not exited on its own.
+    pub fn is_running(&self) -> bool {
+        !self.handle.is_finished()
+    }
+}
+
+/// Like [`spawn`], but the caller can take the machine off the platform again.
+pub fn spawn_managed(options: PlatformOptions, manager: Arc<NativeInstanceManager>) -> Handle {
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let handle = spawn_stoppable(options, manager, async move {
+        let _ = stopped.await;
+    });
+    Handle { handle, stop: Some(stop) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{check_port, usbip_args, wake_on_lan};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn enrolling_reuses_stored_state_without_a_join_key() {
+        let dir = std::env::temp_dir().join(format!("fasttier-enroll-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(super::STATE_FILE),
+            br#"{"control_url":"https://platform.invalid","device_id":"dev_1","device_token":"t","org_id":"org_1"}"#,
+        )
+        .unwrap();
+        let options = super::PlatformOptions {
+            control_url: "https://platform.invalid".to_string(),
+            join_key: None,
+            node_name: "desk".to_string(),
+            public_host: None,
+            state_dir: Some(dir.clone()),
+            gateway: None,
+            flags: Default::default(),
+        };
+        // No network access: an existing enrolment must short-circuit before any request.
+        super::enroll(&options).await.unwrap();
+
+        let fresh = dir.join("fresh");
+        let missing_key = super::PlatformOptions { state_dir: Some(fresh), ..options };
+        let error = super::enroll(&missing_key).await.unwrap_err();
+        assert!(format!("{error:#}").contains("join key"), "{error:#}");
+
+        let elsewhere = super::PlatformOptions {
+            control_url: "https://elsewhere.invalid".to_string(),
+            join_key: Some("ftk_x".to_string()),
+            node_name: "desk".to_string(),
+            public_host: None,
+            state_dir: Some(dir.clone()),
+            gateway: None,
+            flags: Default::default(),
+        };
+        let error = super::enroll(&elsewhere).await.unwrap_err();
+        assert!(format!("{error:#}").contains("another platform"), "{error:#}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn enrolment_summary_hides_the_device_token() {
+        let dir = std::env::temp_dir().join(format!("fasttier-link-{}", uuid::Uuid::new_v4()));
+        assert!(super::EnrolledState::read(Some(&dir)).unwrap().is_none());
+
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(super::STATE_FILE),
+            br#"{"control_url":"https://platform.invalid","device_id":"dev_1","device_token":"secret-token","org_id":"org_1","ports":{"net-a":11010}}"#,
+        )
+        .unwrap();
+
+        let summary = super::EnrolledState::read(Some(&dir)).unwrap().unwrap();
+        assert_eq!(summary.control_url, "https://platform.invalid");
+        assert_eq!(summary.device_id, "dev_1");
+        assert_eq!(summary.org_id, "org_1");
+        assert_eq!(summary.networks, 1);
+        assert!(!serde_json::to_string(&summary).unwrap().contains("secret-token"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[tokio::test]
     async fn magic_packets_repeat_the_address_sixteen_times() {

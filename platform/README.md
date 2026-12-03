@@ -292,6 +292,34 @@ again — through `POST /control/v2/networks/{id}/join` and
 `DELETE /control/v2/networks/{id}/leave`, both authenticated with the device
 token. Joining returns the address IPAM assigned.
 
+## Desktop profiles
+
+The desktop app keeps named profiles in `localStorage` (`gui_profiles`) so one
+machine can move between setups without losing any of them:
+
+| Mode | What it does |
+|---|---|
+| Local | Runs the networks configured in the app and disconnects from any platform. |
+| Platform node | Enrols the machine with a join key and runs the networks the platform maps to it, through the same instance manager the app already lists. |
+
+A platform profile asks for the control URL, an optional join key and a node
+name. The key is only needed for the first enrolment; the token is stored in
+`fasttier-platform.json` under `profiles/<profile id>/` in the app data
+directory, so two platform profiles never overwrite each other. Activation
+enrols before it returns, which is what surfaces a rejected join key in the
+dialog. The dialog shows whether the link is running and which device,
+organisation and remembered network ports the active profile's stored state
+belongs to.
+
+Terminals are not a desktop profile: a terminal device gets a WireGuard
+configuration from the console (`GET /control/v2/wg-config`) and connects with a
+WireGuard client, so it never drives this machine's instance manager.
+
+The app exposes three commands for this: `platform_link_status`,
+`start_platform_link` (control URL, join key, node name, profile id) and
+`stop_platform_link`. Stopping is graceful: the link removes only the instances
+it started, so locally configured networks are untouched.
+
 ## Plugins
 
 A plugin belongs to one network and one node. The console queues an action, the

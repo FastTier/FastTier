@@ -744,6 +744,55 @@ web:
     theme: Theme
     logout: Logout
 
+profile:
+  title: Profiles
+  new: New Profile
+  empty: No profiles yet. Create one to keep a local setup and a platform enrolment apart.
+  name: Profile Name
+  mode_label: How This Machine Connects
+  mode:
+    standalone: Local
+    managed: Platform Node
+  mode_hint:
+    standalone: Runs the networks configured on this machine and leaves any FastTier platform.
+    managed: Enrols this machine on the platform and runs the networks the platform assigns to it.
+  control_url: Platform URL
+  control_url_placeholder: "https://platform.example.com"
+  control_url_hint: The address of the FastTier platform, including http:// or https://.
+  join_key: Join Key
+  join_key_placeholder: "ftk_..."
+  join_key_hint: Only needed the first time this machine enrols; keep it to re-enrol after a reinstall.
+  node_name: Node Name
+  node_name_placeholder: Shown on the platform; defaults to the computer name
+  active: Active
+  connect: Connect
+  activate: Activate
+  deactivate: Disconnect
+  edit: Edit profile
+  delete: Delete Profile
+  delete_confirm: Delete the profile "{name}"? The machine stays enrolled on the platform.
+  save: Save Profile
+  activated: Switched to {name}
+  deactivated: Disconnected from the platform
+  deleted: Deleted {name}
+  managed_unavailable: Platform profiles need Normal mode, where this app runs the core itself. Switch back to Normal mode to connect this machine.
+  runtime:
+    running: Connected
+    enrolled: Enrolled
+    stopped: Not connected
+  link:
+    title: Platform Link
+    control_url: Platform
+    device: Device
+    org: Organisation
+    networks: Networks
+  error:
+    name_empty: Give the profile a name.
+    name_too_long: Keep the name under 40 characters.
+    name_duplicate: Another profile already uses this name.
+    control_url_empty: A platform URL is required for this mode.
+    control_url_invalid: Use a full http:// or https:// address.
+
 mode:
   title: Mode
   switch_mode: Switch Mode

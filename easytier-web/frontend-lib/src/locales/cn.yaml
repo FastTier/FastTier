@@ -744,6 +744,55 @@ web:
     theme: 主题
     logout: 退出登录
 
+profile:
+  title: 配置方案
+  new: 新建配置方案
+  empty: 还没有配置方案。新建一个，把本地组网和平台纳管分开保存。
+  name: 方案名称
+  mode_label: 本机接入方式
+  mode:
+    standalone: 本地组网
+    managed: 平台节点
+  mode_hint:
+    standalone: 运行本机配置的网络，并断开与 FastTier 平台的连接。
+    managed: 将本机注册到平台，运行平台分配给它的网络。
+  control_url: 平台地址
+  control_url_placeholder: "https://platform.example.com"
+  control_url_hint: FastTier 平台的地址，需要包含 http:// 或 https://。
+  join_key: 加入密钥
+  join_key_placeholder: "ftk_..."
+  join_key_hint: 仅在首次注册时需要；保留它可以在重装后重新注册。
+  node_name: 节点名称
+  node_name_placeholder: 平台上显示的名称，默认使用计算机名
+  active: 当前使用
+  connect: 连接
+  activate: 启用
+  deactivate: 断开
+  edit: 编辑方案
+  delete: 删除方案
+  delete_confirm: 删除方案「{name}」？本机仍会保留在平台上的注册状态。
+  save: 保存方案
+  activated: 已切换到 {name}
+  deactivated: 已断开平台连接
+  deleted: 已删除 {name}
+  managed_unavailable: 平台方案需要普通模式（由本应用直接运行内核）。切换回普通模式后才能把本机接入平台。
+  runtime:
+    running: 已连接
+    enrolled: 已注册
+    stopped: 未连接
+  link:
+    title: 平台连接
+    control_url: 平台
+    device: 设备
+    org: 组织
+    networks: 网络数
+  error:
+    name_empty: 请填写方案名称。
+    name_too_long: 方案名称不能超过 40 个字符。
+    name_duplicate: 已有同名方案。
+    control_url_empty: 该模式需要填写平台地址。
+    control_url_invalid: 请填写完整的 http:// 或 https:// 地址。
+
 mode:
   title: 模式
   switch_mode: 切换模式
