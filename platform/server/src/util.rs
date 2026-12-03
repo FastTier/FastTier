@@ -258,7 +258,11 @@ pub fn call_domain(op: &str, input: Value) -> Res<Value> {
 // --------------------------------------------------------------- crypto
 
 pub fn sha256_hex(text: &str) -> String {
-    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    sha256_bytes(text.as_bytes())
+}
+
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn random_token(bytes: usize) -> String {

@@ -360,6 +360,30 @@ test('an admin remaps an overlapping subnet onto a translated range', async () =
     assert.equal(route.mapped_cidr, '10.210.70.0/24');
 });
 
+test('a user drops a file for the organisation and downloads it', async () => {
+    await page.goto(`${base}/#/p/files`);
+    await page.reload();
+    await page.locator('[data-testid=file-input]').waitFor();
+    await page.locator('[data-testid=file-input]').setInputFiles({ name: 'hello.txt', mimeType: 'text/plain', buffer: Buffer.from('hello taildrop') });
+    await page.locator('[data-testid=file-upload]').click();
+    const row = page.locator('[data-file="hello.txt"]');
+    await row.waitFor();
+    await row.getByText('Everyone in the organisation').waitFor();
+    await page.waitForTimeout(400);
+    await shot('files');
+
+    const [download] = await Promise.all([page.waitForEvent('download'), row.locator('[data-testid=file-download]').click()]);
+    assert.equal(download.suggestedFilename(), 'hello.txt');
+
+    const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
+    const org = (await (await fetch(`${base}/api/platform/v1/me`, { headers: { authorization: `Bearer ${token}` } })).json()).orgs[0].id;
+    const files = (await (await fetch(`${base}/api/platform/v1/orgs/${org}/files`, { headers: { authorization: `Bearer ${token}` } })).json()).files;
+    const file = files.find((entry) => entry.name === 'hello.txt');
+    assert.equal(file.size, 14);
+    const content = await (await fetch(`${base}/api/platform/v1/orgs/${org}/files/${file.id}`, { headers: { authorization: `Bearer ${token}` } })).text();
+    assert.equal(content, 'hello taildrop');
+});
+
 test('the legacy config-server card is offered only by the rust backend', async () => {
     const health = await (await fetch(`${base}/api/platform/v1/health`)).json();
     await page.locator('[data-nav=p-admin]').click();

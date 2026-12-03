@@ -58,6 +58,7 @@ export interface DeviceHealth { disk_encrypted?: boolean; firewall?: boolean; os
 export interface NodeInfo { id: string; name: string; status: string; online: boolean; alerted: boolean; last_seen: number | null; os: string; version: string; public_addrs: string[]; tags: string[]; allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; load: number; wg_port: number; owner_user_id: string | null; key_expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
 export interface NodeTemplateConfig { allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; tags: string[] }
 export interface NodeTemplate { id: string; org_id: string; name: string; config: NodeTemplateConfig; created_at: number }
+export interface FileDrop { id: string; name: string; size: number; sha256: string; content_type: string; target_kind: string; target_id: string | null; uploader_user_id: string; downloads: number; created_at: number; expires_at: number }
 export interface TerminalInfo { id: string; user_id: string; name: string; protocol: string; node_id: string | null; status: string; alerted: boolean; last_seen: number | null; key_expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
 export interface Member { id: string; email: string | null; username: string | null; display_name: string; role: string; created_at: number }
 export interface Invitation { id: string; code: string; kind: string; target: string | null; role: string; max_uses: number; used_count: number; expires_at: number | null; created_at: number }
@@ -230,6 +231,35 @@ export const api = {
     updateNodeTemplate: (org: string, id: string, b: { name?: string; config?: NodeTemplateConfig }) => patch<NodeTemplate>(`${o(org)}/node-templates/${id}`, b),
     deleteNodeTemplate: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/node-templates/${id}`),
     applyNodeTemplate: (org: string, id: string, node_ids: string[]) => post<{ applied: number }>(`${o(org)}/node-templates/${id}/apply`, { node_ids }),
+    files: (org: string) => get<{ files: FileDrop[] }>(`${o(org)}/files`),
+    uploadFile: async (org: string, file: File, to: string) => {
+        const token = tokenStore.get();
+        const response = await fetch(`${getApiBase()}/api/platform/v1${o(org)}/files?${new URLSearchParams({ name: file.name, to })}`, {
+            method: 'POST',
+            headers: { 'content-type': file.type || 'application/octet-stream', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+            body: file,
+        });
+        const data = await response.json().catch(() => null);
+        if (!response.ok) throw new ApiError(response.status, data?.error?.code ?? `http_${response.status}`, data?.error?.message);
+        return data as FileDrop;
+    },
+    downloadFile: async (org: string, file: FileDrop) => {
+        const token = tokenStore.get();
+        const response = await fetch(`${getApiBase()}/api/platform/v1${o(org)}/files/${file.id}`, {
+            headers: token ? { authorization: `Bearer ${token}` } : {},
+        });
+        if (!response.ok) {
+            const data = await response.json().catch(() => null);
+            throw new ApiError(response.status, data?.error?.code ?? `http_${response.status}`, data?.error?.message);
+        }
+        const url = URL.createObjectURL(await response.blob());
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = file.name;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    },
+    deleteFile: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/files/${id}`),
     createJoinKey: (org: string, b: { label?: string; network_ids?: string[]; tags?: string[]; max_uses?: number | null; expires_in?: number | null }) =>
         post<{ id: string; key: string }>(`${o(org)}/join-keys`, b),
     deleteJoinKey: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/join-keys/${id}`),

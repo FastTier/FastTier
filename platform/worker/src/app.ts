@@ -2076,6 +2076,133 @@ export function createApp(deps: Deps) {
     return c.json({ applied });
   });
 
+  // ------------------------------------------------------------------ files
+  const FILE_CHUNK = 64 * 1024;
+  const FILE_MAX = 8 * 1024 * 1024;
+  const FILE_QUOTA = 256 * 1024 * 1024;
+  const FILE_TTL = 7 * 86400;
+  const fileView = (row: any) => ({
+    id: row.id,
+    name: row.name,
+    size: row.size,
+    sha256: row.sha256,
+    content_type: row.content_type,
+    target_kind: row.target_kind,
+    target_id: row.target_id,
+    uploader_user_id: row.uploader_user_id,
+    downloads: row.downloads,
+    created_at: row.created_at,
+    expires_at: row.expires_at,
+  });
+  const fileName = (raw: string | undefined) => {
+    const name = (raw ?? "").trim();
+    if (!name || [...name].length > 255 || /[/\\\u0000-\u001f\u007f-\u009f]/.test(name)) throw bad("invalid_name");
+    return name;
+  };
+  const fileTarget = async (orgId: string, raw: string | undefined) => {
+    const text = raw ?? "";
+    const colon = text.indexOf(":");
+    const kind = colon === -1 ? text : text.slice(0, colon);
+    const id = colon === -1 ? null : text.slice(colon + 1);
+    if (kind === "org" && id === null) return { kind, id };
+    if (!id) throw bad("invalid_target");
+    if (kind === "user") {
+      if (!(await one(db, "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?", orgId, id))) throw bad("invalid_target");
+    } else if (kind === "node") {
+      if (!(await one(db, "SELECT 1 FROM nodes WHERE id = ? AND org_id = ?", id, orgId))) throw bad("invalid_target");
+    } else if (kind === "terminal") {
+      if (!(await one(db, "SELECT 1 FROM terminals WHERE id = ? AND org_id = ?", id, orgId))) throw bad("invalid_target");
+    } else {
+      throw bad("invalid_target");
+    }
+    return { kind, id };
+  };
+  const canSeeFile = async (row: any, userId: string) => {
+    if (row.uploader_user_id === userId) return true;
+    if (row.target_kind === "org") return true;
+    if (row.target_kind === "user") return row.target_id === userId;
+    if (row.target_kind === "node") return !!(await one(db, "SELECT 1 FROM nodes WHERE id = ? AND owner_user_id = ?", row.target_id, userId));
+    if (row.target_kind === "terminal") return !!(await one(db, "SELECT 1 FROM terminals WHERE id = ? AND user_id = ?", row.target_id, userId));
+    return false;
+  };
+
+  api.get("/orgs/:org/files", async (c) => {
+    const { user, org, role } = await orgAccess(c, c.req.param("org"));
+    await exec(db, "DELETE FROM files WHERE org_id = ? AND expires_at <= ?", org.id, now());
+    const rows = NETWORK.includes(role)
+      ? await many<any>(db, "SELECT * FROM files WHERE org_id = ? AND expires_at > ? ORDER BY created_at DESC", org.id, now())
+      : await many<any>(
+          db,
+          "SELECT * FROM files WHERE org_id = ? AND expires_at > ? AND (uploader_user_id = ? OR target_kind = 'org' OR (target_kind = 'user' AND target_id = ?) OR (target_kind = 'node' AND target_id IN (SELECT id FROM nodes WHERE owner_user_id = ?)) OR (target_kind = 'terminal' AND target_id IN (SELECT id FROM terminals WHERE user_id = ?))) ORDER BY created_at DESC",
+          org.id, now(), user.id, user.id, user.id, user.id,
+        );
+    return c.json({ files: rows.map(fileView) });
+  });
+
+  api.post("/orgs/:org/files", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"));
+    const name = fileName(c.req.query("name"));
+    const target = await fileTarget(org.id, c.req.query("to"));
+    const bytes = new Uint8Array(await c.req.arrayBuffer());
+    if (bytes.length > FILE_MAX) throw bad("file_too_large", `a file may be at most ${FILE_MAX} bytes`);
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    const sha = [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    const expected = (c.req.query("sha256") ?? "").trim();
+    if (expected && expected.toLowerCase() !== sha) throw bad("hash_mismatch");
+    await exec(db, "DELETE FROM files WHERE org_id = ? AND expires_at <= ?", org.id, now());
+    const used = Number((await one<any>(db, "SELECT COALESCE(SUM(size), 0) AS total FROM files WHERE org_id = ? AND expires_at > ?", org.id, now()))?.total ?? 0);
+    if (used + bytes.length > FILE_QUOTA) throw bad("file_quota_exceeded", "the organisation's file quota is full");
+    const contentType = (c.req.header("content-type") ?? "").slice(0, 128) || "application/octet-stream";
+    const id = uuid();
+    const at = now();
+    const statements = [
+      db.prepare(
+        "INSERT INTO files (id, org_id, uploader_user_id, name, size, sha256, content_type, target_kind, target_id, downloads, created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+      ).bind(id, org.id, user.id, name, bytes.length, sha, contentType, target.kind, target.id, 0, at, at + FILE_TTL),
+    ];
+    for (let index = 0; index * FILE_CHUNK < bytes.length; index++) {
+      statements.push(db.prepare("INSERT INTO file_chunks (file_id, idx, data) VALUES (?,?,?)").bind(id, index, bytes.slice(index * FILE_CHUNK, (index + 1) * FILE_CHUNK)));
+    }
+    await db.batch(statements);
+    await audit(org.id, user.id, "file.upload", "file", id, { name, size: bytes.length, target_kind: target.kind, target_id: target.id });
+    return c.json(fileView((await one(db, "SELECT * FROM files WHERE id = ?", id))!), 201);
+  });
+
+  api.get("/orgs/:org/files/:id", async (c) => {
+    const { user, org, role } = await orgAccess(c, c.req.param("org"));
+    const row = await one<any>(db, "SELECT * FROM files WHERE id = ? AND org_id = ? AND expires_at > ?", c.req.param("id"), org.id, now());
+    if (!row) throw notFound("file_not_found");
+    if (!NETWORK.includes(role) && !(await canSeeFile(row, user.id))) throw notFound("file_not_found");
+    const chunks = await many<any>(db, "SELECT data FROM file_chunks WHERE file_id = ? ORDER BY idx", row.id);
+    const parts = chunks.map((chunk) => (chunk.data instanceof ArrayBuffer ? new Uint8Array(chunk.data) : (chunk.data as Uint8Array)));
+    const body = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+    let offset = 0;
+    for (const part of parts) {
+      body.set(part, offset);
+      offset += part.length;
+    }
+    await exec(db, "UPDATE files SET downloads = downloads + 1 WHERE id = ?", row.id);
+    return new Response(body, {
+      status: 200,
+      headers: {
+        "content-type": row.content_type,
+        "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(row.name).replace(/[!'()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)}`,
+        "content-length": String(body.length),
+        "x-file-sha256": row.sha256,
+      },
+    });
+  });
+
+  api.delete("/orgs/:org/files/:id", async (c) => {
+    const { user, org, role } = await orgAccess(c, c.req.param("org"));
+    const row = await one<any>(db, "SELECT * FROM files WHERE id = ? AND org_id = ?", c.req.param("id"), org.id);
+    if (!row) throw notFound("file_not_found");
+    if (row.uploader_user_id !== user.id && !NETWORK.includes(role)) throw forbidden();
+    await exec(db, "DELETE FROM files WHERE id = ?", row.id);
+    await audit(org.id, user.id, "file.delete", "file", row.id, { name: row.name });
+    return c.json({ ok: true });
+  });
+
   // ------------------------------------------------------------- terminals
   const terminalView = (t: any) => ({
     id: t.id,

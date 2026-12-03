@@ -6,6 +6,7 @@ import NetworksPage from './pages/NetworksPage.vue';
 import NetworkDetailPage from './pages/NetworkDetailPage.vue';
 import NodesPage from './pages/NodesPage.vue';
 import TerminalsPage from './pages/TerminalsPage.vue';
+import FilesPage from './pages/FilesPage.vue';
 import MembersPage from './pages/MembersPage.vue';
 import UsagePage from './pages/UsagePage.vue';
 import BillingPage from './pages/BillingPage.vue';
@@ -34,6 +35,7 @@ export const platformRoutes: RouteRecordRaw[] = [
             { path: 'networks/:id', name: 'p-network', component: NetworkDetailPage },
             { path: 'nodes', name: 'p-nodes', component: NodesPage },
             { path: 'terminals', name: 'p-terminals', component: TerminalsPage },
+            { path: 'files', name: 'p-files', component: FilesPage },
             { path: 'members', name: 'p-members', component: MembersPage },
             { path: 'usage', name: 'p-usage', component: UsagePage },
             { path: 'billing', name: 'p-billing', component: BillingPage },

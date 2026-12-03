@@ -1620,6 +1620,66 @@ describe("node templates", () => {
   });
 });
 
+describe("file drop", () => {
+  const base = () => `/orgs/${state.org}/files`;
+  const upload = (query, bytes, token = state.bob) =>
+    fetch(`${P}${base()}?${new URLSearchParams(query)}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream" },
+      body: bytes,
+    });
+
+  it("uploads a file for the organisation and downloads it back", async () => {
+    const bytes = randomBytes(150 * 1024);
+    const sha = createHash("sha256").update(bytes).digest("hex");
+    const response = await upload({ name: "quarterly report.bin", to: "org", sha256: sha }, bytes);
+    assert.equal(response.status, 201, await response.clone().text());
+    const file = await response.json();
+    assert.deepEqual([file.name, file.size, file.sha256, file.target_kind, file.target_id], ["quarterly report.bin", bytes.length, sha, "org", null]);
+
+    const listed = await ok("GET", base(), { token: state.admin });
+    assert.ok(listed.files.some((row) => row.id === file.id));
+    const download = await fetch(`${P}${base()}/${file.id}`, { headers: { authorization: `Bearer ${state.admin}` } });
+    assert.equal(download.status, 200);
+    assert.equal(download.headers.get("x-file-sha256"), sha);
+    assert.match(download.headers.get("content-disposition"), /^attachment; filename\*=UTF-8''/);
+    assert.equal(createHash("sha256").update(Buffer.from(await download.arrayBuffer())).digest("hex"), sha);
+
+    const after = (await ok("GET", base(), { token: state.admin })).files.find((row) => row.id === file.id);
+    assert.equal(after.downloads, 1);
+    await fails("GET", base(), { token: state.carol }, 404, "org_not_found");
+    await ok("DELETE", `${base()}/${file.id}`, { token: state.admin });
+    await fails("GET", `${base()}/${file.id}`, { token: state.admin }, 404, "file_not_found");
+  });
+
+  it("validates names, targets, hashes and the size cap", async () => {
+    const bytes = randomBytes(1024);
+    assert.equal((await upload({ name: "", to: "org" }, bytes)).status, 400);
+    assert.equal((await upload({ name: "../escape", to: "org" }, bytes)).status, 400);
+    assert.equal((await upload({ name: "ok.bin", to: `user:${state.carolId}` }, bytes)).status, 400);
+    assert.equal((await upload({ name: "ok.bin", to: "team" }, bytes)).status, 400);
+    assert.equal((await upload({ name: "ok.bin", to: "org", sha256: "0".repeat(64) }, bytes)).status, 400);
+    assert.equal((await upload({ name: "big.bin", to: "org" }, Buffer.alloc(8 * 1024 * 1024 + 1))).status, 400);
+  });
+
+  it("delivers a user-addressed file only to that member", async () => {
+    const dave = await ok("POST", "/auth/login", { body: { identifier: "dave", password: "dave-password-1" } });
+    const invite = await ok("POST", `/orgs/${state.org}/invitations`, { token: state.admin, body: { kind: "code", max_uses: 1 } }, 201);
+    const frank = await ok("POST", "/auth/register", { body: { username: "frank", password: "frank-password", invite_code: invite.code } }, 201);
+
+    const response = await upload({ name: "note.txt", to: `user:${dave.user.id}` }, randomBytes(4096), state.admin);
+    assert.equal(response.status, 201);
+    const file = await response.json();
+    assert.equal(file.target_kind, "user");
+    assert.ok((await ok("GET", base(), { token: dave.token })).files.some((row) => row.id === file.id), "the recipient sees it");
+    assert.ok((await ok("GET", base(), { token: state.admin })).files.some((row) => row.id === file.id), "the uploader sees it");
+    assert.equal((await ok("GET", base(), { token: frank.token })).files.some((row) => row.id === file.id), false);
+    await fails("GET", `${base()}/${file.id}`, { token: frank.token }, 404, "file_not_found");
+    await fails("DELETE", `${base()}/${file.id}`, { token: frank.token }, 403, "forbidden");
+    await ok("DELETE", `${base()}/${file.id}`, { token: state.admin });
+  });
+});
+
 describe("temporary access grants (JIT)", () => {
   const base = () => `/orgs/${state.org}/networks/${state.net}/apps`;
   const app = (extra = {}) => ({

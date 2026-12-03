@@ -119,6 +119,26 @@ audit log with the number of updated nodes, and the console refreshes the node
 list. The Nodes page lists the templates with their policy and applies them to
 every node in the organisation in one click.
 
+## File drop
+
+Members hand files to each other through a small mailbox, Taildrop style.
+`POST /orgs/{org}/files?name=…&to=…` takes the raw bytes as the request body
+(`content-type` is kept), and `to` is `org`, `user:<id>`, `node:<id>` or
+`terminal:<id>`; the target must belong to the organisation. An optional
+`sha256` query parameter is checked against the computed digest, which the
+response and later downloads report as `x-file-sha256`. Files are limited to
+8 MB each and 256 MB per organisation.
+
+`GET /orgs/{org}/files` lists the files the caller may see: their own uploads,
+files addressed to the whole organisation, and files addressed to them or to a
+node/terminal they own. Admins (`owner`, `admin`, `network_admin`) see
+everything. `GET /orgs/{org}/files/{id}` streams the content with an attachment
+filename and counts the download; `DELETE` removes it, which the uploader and
+admins may do. Content lives in 64 KiB `file_chunks` rows so both backends share
+the same tables, and files expire after seven days (purged lazily on the next
+list or upload). The console gains a Files page with an upload form, recipient
+picker and download/delete actions.
+
 ## Limits, usage and traffic
 
 `GET|PUT /orgs/{org}/limits` manages traffic quotas, bandwidth caps, reset cycles

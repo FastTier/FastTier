@@ -4,6 +4,7 @@
 
 use axum::{
     Json, Router,
+    extract::DefaultBodyLimit,
     routing::{delete, get, patch, post},
 };
 use serde_json::{Value, json};
@@ -22,6 +23,7 @@ mod branding;
 mod control;
 mod devices;
 mod directory;
+mod files;
 mod gateway;
 pub mod import;
 mod legacy;
@@ -65,6 +67,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0021_legacy_bridge.sql", include_str!("../../migrations/0021_legacy_bridge.sql")),
     ("0022_node_templates.sql", include_str!("../../migrations/0022_node_templates.sql")),
     ("0023_route_mapped_cidr.sql", include_str!("../../migrations/0023_route_mapped_cidr.sql")),
+    ("0024_files.sql", include_str!("../../migrations/0024_files.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -106,6 +109,7 @@ pub fn router(app: App) -> Router {
     use billing as bil;
     use control as c;
     use devices as d;
+    use files as fl;
     use gateway as g;
     use plugins as pl;
     use limits as lim;
@@ -183,6 +187,8 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/node-templates", get(tpl::list).post(tpl::create))
         .route("/orgs/{org}/node-templates/{id}", patch(tpl::patch).delete(tpl::delete))
         .route("/orgs/{org}/node-templates/{id}/apply", post(tpl::apply))
+        .route("/orgs/{org}/files", get(fl::list).post(fl::upload))
+        .route("/orgs/{org}/files/{id}", get(fl::download).delete(fl::delete))
         .route("/orgs/{org}/terminals", get(d::list_terminals))
         .route("/orgs/{org}/terminals/{id}", patch(d::patch_terminal).delete(d::delete_terminal))
         .route("/orgs/{org}/terminals/{id}/rotate", post(d::rotate_terminal))
@@ -227,6 +233,8 @@ pub fn router(app: App) -> Router {
         .route("/control/v2/report", post(c::report))
         .route("/legacy/validate-token", post(lg::validate))
         .route("/legacy/webhook/node-connected", post(lg::node_connected))
-        .route("/legacy/webhook/node-disconnected", post(lg::node_disconnected));
+        .route("/legacy/webhook/node-disconnected", post(lg::node_disconnected))
+        // Dropped files are the largest request bodies the API accepts.
+        .layer(DefaultBodyLimit::max(crate::files::MAX_FILE as usize + 1024 * 1024));
     Router::new().nest("/api/platform/v1", api).with_state(app)
 }
