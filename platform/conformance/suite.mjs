@@ -1215,6 +1215,26 @@ describe("a node joins and leaves a network on its own", () => {
   });
 });
 
+describe("api specification", () => {
+  it("documents every device endpoint and matches real responses", async () => {
+    const spec = await ok("GET", "/openapi.json");
+    assert.match(spec.openapi, /^3\./);
+    assert.equal(spec.components.securitySchemes.deviceToken.scheme, "bearer");
+    for (const path of [
+      "/control/v2/enroll", "/control/v2/map", "/control/v2/events", "/control/v2/report",
+      "/control/v2/jobs/{id}", "/control/v2/networks/{id}/join", "/control/v2/networks/{id}/leave", "/control/v2/wg-config",
+    ]) {
+      assert.ok(spec.paths[path], `the spec documents ${path}`);
+    }
+
+    const map = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    for (const field of spec.components.schemas.MapResponse.required) assert.ok(field in map, `the map carries ${field}`);
+    const report = await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: {} });
+    for (const field of spec.components.schemas.ReportResponse.required) assert.ok(field in report, `the report carries ${field}`);
+    assert.ok(spec.components.schemas.LimitVerdict.properties.action.enum.includes(report.limit.action));
+  });
+});
+
 describe("device keys expire and can be rotated", () => {
   let node;
   let rotated;

@@ -214,6 +214,15 @@ they sign in through SSO or after a password reset. `PATCH` supports `active`,
 `DELETE` revoke the account's sessions and API tokens, and `DELETE` keeps the
 record with `active: false` so the provider can re-enable it.
 
+## API specification
+
+`GET /api/platform/v1/openapi.json` serves the control protocol v2 as an
+OpenAPI 3.1 document — enrolment, map, events, reports, job results, a node's
+own join/leave and terminal WireGuard configs, with the request and response
+schemas. It needs no credential, so a device implementation or an SDK
+generator can start from it. The file lives at `platform/spec/control-v2.json`
+and both backends serve the same copy.
+
 ## Legacy config server
 
 The Rust backend keeps an existing `easytier-web` config server in service. Set

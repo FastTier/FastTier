@@ -3,6 +3,7 @@ import { streamSSE } from "hono/streaming";
 import { hashPassword, randomToken, sha256Hex, verifyPassword } from "./crypto";
 import { exec, many, one, type D1Like } from "./db";
 import type { Domain } from "./domain";
+import controlSpec from "../../spec/control-v2.json";
 
 export interface Deps {
   db: D1Like;
@@ -284,6 +285,7 @@ export function createApp(deps: Deps) {
 
   // ---------------------------------------------------------------- health
   api.get("/health", (c) => c.json({ status: "ok", backend: deps.backend }));
+  api.get("/openapi.json", (c) => c.json(controlSpec));
 
   // ------------------------------------------------------------------ auth
   api.post("/auth/register", async (c) => {

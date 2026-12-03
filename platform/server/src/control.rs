@@ -558,6 +558,17 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
     ok(response)
 }
 
+/// The machine-readable control protocol specification, served by both backends.
+pub async fn openapi() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        axum::http::StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        include_str!("../../spec/control-v2.json"),
+    )
+        .into_response()
+}
+
 pub async fn report(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Out {
     let device = device_auth(&app, &headers).await?;
     let b = body(&bytes);

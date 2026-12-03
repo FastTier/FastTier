@@ -1,0 +1,311 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "FastTier control protocol v2",
+    "version": "2.0.0",
+    "description": "The device-facing API used by easytier-core agents and WireGuard terminals. Management endpoints under /orgs, /admin and /billing are documented separately. Every device request authenticates with the device token issued by POST /control/v2/enroll; write requests may carry an Idempotency-Key so a retry after a lost response replays the first answer."
+  },
+  "servers": [{ "url": "/api/platform/v1" }],
+  "security": [{ "deviceToken": [] }],
+  "paths": {
+    "/control/v2/enroll": {
+      "post": {
+        "summary": "Enrol a node or a terminal",
+        "operationId": "enroll",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EnrollRequest" } } }
+        },
+        "responses": {
+          "201": {
+            "description": "The new device. The plaintext device token is shown only here.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EnrollResponse" } } }
+          },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/control/v2/map": {
+      "get": {
+        "summary": "Fetch the network map for the authenticated device",
+        "operationId": "map",
+        "parameters": [
+          { "name": "since", "in": "query", "schema": { "type": "integer", "minimum": 0 }, "description": "Answer changed=false while the organisation revision has not moved." },
+          { "name": "wait", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 25 }, "description": "Long-poll for up to this many seconds." }
+        ],
+        "responses": {
+          "200": { "description": "The map", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MapResponse" } } } },
+          "401": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/control/v2/events": {
+      "get": {
+        "summary": "Server-sent events carrying the organisation revision",
+        "operationId": "events",
+        "responses": {
+          "200": { "description": "text/event-stream; each event carries a revision number", "content": { "text/event-stream": { "schema": { "type": "string" } } } },
+          "401": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/control/v2/report": {
+      "post": {
+        "summary": "Heartbeat, health snapshot and traffic counters",
+        "operationId": "report",
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Report" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "The current revision and limit verdict",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReportResponse" } } }
+          },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/control/v2/jobs/{id}": {
+      "post": {
+        "summary": "Report the outcome of a plugin action",
+        "operationId": "finishJob",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "$ref": "#/components/parameters/IdempotencyKey" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/JobResult" } } }
+        },
+        "responses": {
+          "200": { "description": "Recorded", "content": { "application/json": { "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } }, "required": ["ok"] } } } },
+          "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/control/v2/networks/{id}/join": {
+      "post": {
+        "summary": "Add this node to one of its organisation's networks",
+        "operationId": "joinNetwork",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "$ref": "#/components/parameters/IdempotencyKey" }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "type": "object", "properties": { "ip": { "type": "string", "description": "Request a specific address; omitted picks one." } } }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "The assigned address", "content": { "application/json": { "schema": { "type": "object", "properties": { "ip": { "type": "string" } }, "required": ["ip"] } } } },
+          "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/control/v2/networks/{id}/leave": {
+      "delete": {
+        "summary": "Remove this node from a network",
+        "operationId": "leaveNetwork",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "$ref": "#/components/parameters/IdempotencyKey" }
+        ],
+        "responses": {
+          "200": { "description": "Removed", "content": { "application/json": { "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } }, "required": ["ok"] } } } },
+          "404": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/control/v2/wg-config": {
+      "post": {
+        "summary": "Render a WireGuard client configuration for a terminal",
+        "operationId": "wgConfig",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "type": "object", "properties": { "private_key": { "type": "string" } }, "required": ["private_key"] }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "The rendered config", "content": { "application/json": { "schema": { "type": "object", "properties": { "config": { "type": "string" } }, "required": ["config"] } } } },
+          "403": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error", "description": "No node is online to serve the terminal." }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "deviceToken": { "type": "http", "scheme": "bearer", "description": "The device token issued at enrolment." }
+    },
+    "parameters": {
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": false,
+        "schema": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "description": "8-128 printable ASCII characters. The first response is replayed for 24 hours."
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "An error with a stable machine-readable code",
+        "content": {
+          "application/json": {
+            "schema": { "type": "object", "properties": { "error": { "$ref": "#/components/schemas/ErrorBody" } }, "required": ["error"] }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "ErrorBody": {
+        "type": "object",
+        "properties": { "code": { "type": "string" }, "message": { "type": "string" } },
+        "required": ["code", "message"]
+      },
+      "EnrollRequest": {
+        "type": "object",
+        "properties": {
+          "kind": { "type": "string", "enum": ["node", "terminal"] },
+          "method": { "type": "string", "enum": ["join_key", "user_login", "pending", "replace"] },
+          "name": { "type": "string", "maxLength": 100 },
+          "public_key": { "type": "string", "description": "The WireGuard public key; mutually exclusive with generate_key." },
+          "generate_key": { "type": "boolean", "description": "Terminals only: let the platform create the WireGuard key pair." },
+          "join_key": { "type": "string", "description": "Required by method=join_key." },
+          "identifier": { "type": "string", "description": "E-mail, username or phone for method=user_login or replace." },
+          "password": { "type": "string" },
+          "org_id": { "type": "string", "description": "Required by user_login, pending and replace." },
+          "device_id": { "type": "string", "description": "The offline device to take over for method=replace." },
+          "hardware_id": { "type": "string", "maxLength": 256 },
+          "os": { "type": "string", "maxLength": 256 },
+          "version": { "type": "string", "maxLength": 256 },
+          "network_ids": { "type": "array", "items": { "type": "string" }, "description": "Terminals only: the networks to join; omitted joins all." }
+        },
+        "required": ["kind", "method"]
+      },
+      "EnrollResponse": {
+        "type": "object",
+        "properties": {
+          "device_id": { "type": "string" },
+          "kind": { "type": "string", "enum": ["node", "terminal"] },
+          "org_id": { "type": "string" },
+          "status": { "type": "string", "enum": ["active", "pending", "disabled"] },
+          "device_token": { "type": "string", "description": "Shown only in this response." },
+          "key_expires_at": { "type": ["integer", "null"], "description": "When the token must be rotated, or null." },
+          "expires_at": { "type": ["integer", "null"], "description": "When a temporary device is removed, or null." },
+          "wg_config": { "type": ["string", "null"] },
+          "wg_private_key": { "type": "string", "description": "Only when generate_key was true." }
+        },
+        "required": ["device_id", "kind", "org_id", "status", "device_token"]
+      },
+      "MapResponse": {
+        "type": "object",
+        "properties": {
+          "changed": { "type": "boolean" },
+          "revision": { "type": "integer" },
+          "kind": { "type": "string", "enum": ["node", "terminal"] },
+          "device": { "$ref": "#/components/schemas/Device" },
+          "networks": { "type": "array", "items": { "$ref": "#/components/schemas/Network" } },
+          "limit": { "$ref": "#/components/schemas/LimitVerdict" },
+          "node": { "type": ["object", "null"], "description": "Terminals only: the node serving the WireGuard portal." }
+        },
+        "required": ["changed", "revision", "kind", "device", "networks", "limit"]
+      },
+      "Device": {
+        "type": "object",
+        "properties": { "id": { "type": "string" }, "name": { "type": "string" }, "org_id": { "type": "string" } },
+        "required": ["id", "name", "org_id"]
+      },
+      "Network": {
+        "type": "object",
+        "description": "One network the device belongs to. Peers, routes, DNS, ACL, forwards, plugins, jobs, published apps and portal terminals are included for the device's role.",
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "cidr": { "type": "string" },
+          "ip": { "type": "string", "description": "The device's address in this network." },
+          "peers": { "type": "array", "items": { "type": "object" } },
+          "routes": { "type": "array", "items": { "type": "object" } },
+          "dns": { "type": "object" },
+          "acl": { "type": "object" },
+          "forwards": { "type": "array", "items": { "type": "object" } },
+          "plugins": { "type": "array", "items": { "type": "object" } },
+          "jobs": { "type": "array", "items": { "type": "object" } },
+          "apps": { "type": "array", "items": { "type": "object" } },
+          "terminals": { "type": "array", "items": { "type": "object" } }
+        },
+        "required": ["id", "name", "cidr"],
+        "additionalProperties": true
+      },
+      "LimitVerdict": {
+        "type": "object",
+        "properties": {
+          "action": { "type": "string", "enum": ["allow", "throttle", "block"] },
+          "up_bps": { "type": ["integer", "null"] },
+          "down_bps": { "type": ["integer", "null"] },
+          "reasons": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["action"]
+      },
+      "Report": {
+        "type": "object",
+        "properties": {
+          "load": { "type": "number", "minimum": 0, "maximum": 1 },
+          "public_addrs": { "type": "array", "items": { "type": "string" } },
+          "version": { "type": "string" },
+          "os": { "type": "string" },
+          "lat": { "type": "number" },
+          "lon": { "type": "number" },
+          "public_key": { "type": "string" },
+          "wg_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+          "health": { "$ref": "#/components/schemas/Health" },
+          "usage": { "$ref": "#/components/schemas/Usage" }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "properties": {
+          "disk_encrypted": { "type": "boolean" },
+          "firewall": { "type": "boolean" },
+          "os_version": { "type": "string", "maxLength": 64 },
+          "agent_version": { "type": "string", "maxLength": 64 },
+          "uptime": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "Usage": {
+        "type": "object",
+        "properties": {
+          "up": { "type": "integer", "minimum": 0 },
+          "down": { "type": "integer", "minimum": 0 },
+          "networks": { "type": "object", "additionalProperties": { "type": "object", "properties": { "up": { "type": "integer" }, "down": { "type": "integer" } } } },
+          "terminals": { "type": "object", "additionalProperties": { "type": "object", "properties": { "up": { "type": "integer" }, "down": { "type": "integer" } } } }
+        }
+      },
+      "ReportResponse": {
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" }, "revision": { "type": "integer" }, "limit": { "$ref": "#/components/schemas/LimitVerdict" } },
+        "required": ["ok", "revision", "limit"]
+      },
+      "JobResult": {
+        "type": "object",
+        "properties": { "status": { "type": "string", "enum": ["done", "failed"] }, "detail": { "type": "string", "maxLength": 500 } },
+        "required": ["status"]
+      }
+    }
+  }
+}

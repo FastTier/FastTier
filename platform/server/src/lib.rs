@@ -122,6 +122,7 @@ pub fn router(app: App) -> Router {
     use webhooks as w;
     let api = Router::new()
         .route("/health", get(health))
+        .route("/openapi.json", get(c::openapi))
         .route("/branding", get(branding::branding))
         .route("/auth/register", post(a::register))
         .route("/auth/login", post(a::login))
