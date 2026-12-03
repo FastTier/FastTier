@@ -130,6 +130,7 @@ const o = (org: string) => `/orgs/${org}`;
 
 export const api = {
     health: () => get<{ status: string; backend: string }>('/health'),
+    branding: () => get<{ name: string; logo_url: string }>('/branding'),
     register: (b: { email?: string; username?: string; password: string; invite_code?: string; captcha_token?: string }) => post<{ token: string; user: User }>('/auth/register', b),
     login: (identifier: string, password: string, totp?: string, captchaToken?: string) => post<{ token: string; user: User }>('/auth/login', { identifier, password, ...(totp ? { totp } : {}), ...(captchaToken ? { captcha_token: captchaToken } : {}) }),
     captchaMeta: () => get<{ enabled: boolean; site_key: string; script_url: string }>('/auth/captcha'),

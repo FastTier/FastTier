@@ -23,6 +23,7 @@ import DialogService from 'primevue/dialogservice';
 import ToastService from 'primevue/toastservice';
 import { platformRoutes, installPlatformGuard } from './platform/routes';
 import { initAppearance } from './platform/theme';
+import { loadBranding } from './platform/branding';
 
 const routes = [
     ...platformRoutes,
@@ -114,4 +115,5 @@ app.use(EasytierFrontendLib, { skipPrimeVue: true })
 
 initThemeMode()
 initAppearance()
+void loadBranding()
 app.mount('#app')

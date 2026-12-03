@@ -12,6 +12,7 @@ import TotpDialog from './TotpDialog.vue';
 import TokensDialog from './TokensDialog.vue';
 import PasskeysDialog from './PasskeysDialog.vue';
 import { appearance, THEME_MODES } from '../theme';
+import { brand, brandName } from '../branding';
 import { can, currentOrg, selectOrg, session, signOut } from '../session';
 import { locale, setLocale, tr, type MessageKey } from '../i18n';
 
@@ -98,8 +99,8 @@ const initial = computed(() => Array.from(session.user?.display_name || '?')[0]?
 
         <aside class="ft-sidebar" aria-label="Primary">
             <div class="ft-brand">
-                <img :src="Icon" alt="" />
-                <div><strong>{{ tr('app.name') }}</strong><small>{{ tr('app.tagline') }}</small></div>
+                <img :src="brand.logo_url || Icon" alt="" />
+                <div><strong>{{ brandName() }}</strong><small>{{ tr('app.tagline') }}</small></div>
             </div>
             <nav class="ft-nav">
                 <router-link v-for="item in visibleNav" :key="item.name" :to="{ name: item.name }" class="ft-nav-item"

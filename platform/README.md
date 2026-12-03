@@ -111,6 +111,15 @@ be reached leaves the payment `failed` and answers `502 stripe_unavailable`.
 Both gateways credit the wallet through the same `pending → paid` conditional
 update, so a retried notification is acknowledged without crediting twice.
 
+## White-label branding
+
+`brand_name` (up to 40 characters) and `brand_logo_url` (an http(s) URL) rename
+the console. `GET /branding` is public and answers `{name, logo_url}`, falling
+back to `FastTier` and an empty logo, so the sign-in page can render before any
+session exists. The sidebar and the sign-in card use that identity, and the
+browser title follows it; leaving the logo empty keeps the built-in icon. Both
+settings are managed on the platform admin page and are never masked.
+
 ## Command line
 
 `easytier-cli platform login --control-url … --org-id … --identifier … --password …`

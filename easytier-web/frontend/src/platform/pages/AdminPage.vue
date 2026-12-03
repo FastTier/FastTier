@@ -11,6 +11,7 @@ import ToggleSwitch from 'primevue/toggleswitch';
 import { api, type AddonPayload, type AdminOrder, type AdminOrg, type AdminUser, type MailMessage, type PlanPayload, type Product, type RedeemCode, type SmsMessage } from '../api';
 import { can, session } from '../session';
 import { tr, type MessageKey } from '../i18n';
+import { loadBranding } from '../branding';
 import { formatTime, money, useConfirmDelete, useNotify } from '../use';
 
 const notify = useNotify();
@@ -28,6 +29,7 @@ const captcha = ref({ provider: 'off', site_key: '', secret: '', verify_url: '',
 const passkey = ref({ rp_id: '', rp_name: '', origin: '' });
 const alerts = ref({ seconds: 0 });
 const patrolSummary = ref('');
+const identity = ref({ name: '', logo: '' });
 const smsMessages = ref<SmsMessage[]>([]);
 const messages = ref<MailMessage[]>([]);
 const orgRows = ref<AdminOrg[]>([]);
@@ -96,6 +98,7 @@ async function load() {
             origin: s.settings.passkey_origin ?? '',
         };
         alerts.value = { seconds: Number(s.settings.alert_offline_seconds ?? 0) || 0 };
+        identity.value = { name: s.settings.brand_name ?? '', logo: s.settings.brand_logo_url ?? '' };
     } catch (error) { notify.fail(error); } finally { ready.value = true; }
     void loadDirectory();
 }
@@ -212,6 +215,16 @@ async function scanAlerts() {
         patrolSummary.value = tr('alerts.summary', { offline, recovered });
         notify.ok(tr('alerts.scanned'));
         await load();
+    } catch (error) { notify.fail(error); }
+}
+
+async function saveBranding() {
+    try {
+        if (identity.value.name.trim()) await api.saveSetting('brand_name', identity.value.name.trim());
+        if (identity.value.logo.trim()) await api.saveSetting('brand_logo_url', identity.value.logo.trim());
+        notify.ok(tr('common.saved'));
+        await load();
+        await loadBranding();
     } catch (error) { notify.fail(error); }
 }
 
@@ -400,6 +413,16 @@ function removeCode(code: RedeemCode) {
                     <Button type="button" :label="tr('alerts.scan')" severity="secondary" :disabled="!alerts.seconds" data-testid="alerts-scan" @click="scanAlerts" />
                     <Button type="submit" :label="tr('common.save')" data-testid="alerts-save" />
                 </div>
+            </form>
+        </section>
+
+        <section class="ft-card">
+            <h2>{{ tr('brand.title') }}</h2>
+            <form class="ft-form" style="max-width: 560px" @submit.prevent="saveBranding">
+                <div class="ft-field"><label>{{ tr('brand.name') }}</label><InputText v-model="identity.name" maxlength="40" placeholder="FastTier" data-testid="brand-name" /></div>
+                <div class="ft-field"><label>{{ tr('brand.logo') }}</label><InputText v-model="identity.logo" placeholder="https://cdn.example.com/logo.svg" data-testid="brand-logo" /></div>
+                <small class="ft-muted">{{ tr('brand.hint') }}</small>
+                <div class="ft-row" style="justify-content: flex-end"><Button type="submit" :label="tr('common.save')" data-testid="brand-save" /></div>
             </form>
         </section>
 

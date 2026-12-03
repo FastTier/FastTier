@@ -1346,6 +1346,25 @@ describe("device alerts", () => {
   });
 });
 
+describe("white-label branding", () => {
+  it("serves the built-in identity until the super admin sets one", async () => {
+    assert.deepEqual(await ok("GET", "/branding"), { name: "FastTier", logo_url: "" });
+    await fails("PUT", "/admin/settings", { token: state.bob, body: { key: "brand_name", value: "Acme" } }, 403);
+    await fails("PUT", "/admin/settings", { token: state.admin, body: { key: "brand_name", value: "x".repeat(41) } }, 400);
+    await fails("PUT", "/admin/settings", { token: state.admin, body: { key: "brand_logo_url", value: "logo.svg" } }, 400);
+    await fails("PUT", "/admin/settings", { token: state.admin, body: { key: "brand_logo_url", value: "javascript:alert(1)" } }, 400);
+
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "brand_name", value: "Acme Cloud" } });
+    assert.deepEqual(await ok("GET", "/branding"), { name: "Acme Cloud", logo_url: "" });
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "brand_logo_url", value: "https://cdn.example.com/logo.svg" } });
+    assert.deepEqual(await ok("GET", "/branding"), { name: "Acme Cloud", logo_url: "https://cdn.example.com/logo.svg" });
+
+    const settings = await ok("GET", "/admin/settings", { token: state.admin });
+    assert.deepEqual([settings.settings.brand_name, settings.settings.brand_logo_url], ["Acme Cloud", "https://cdn.example.com/logo.svg"]);
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "brand_name", value: "FastTier" } });
+  });
+});
+
 describe("temporary access grants (JIT)", () => {
   const base = () => `/orgs/${state.org}/networks/${state.net}/apps`;
   const app = (extra = {}) => ({

@@ -11,6 +11,7 @@ import { refreshSession, startSession } from '../session';
 import { assertPasskey, passkeysSupported } from '../webauthn';
 import { locale, setLocale, tr } from '../i18n';
 import { appearance, THEME_MODES } from '../theme';
+import { brand, brandName } from '../branding';
 import { useNotify } from '../use';
 
 const props = defineProps<{ registering: boolean }>();
@@ -191,10 +192,10 @@ function cycleMode() {
         </div>
         <form class="ft-card" @submit.prevent="recovery === 'forgot' ? sendCode() : recovery === 'reset' ? resetPassword() : submit()">
             <div class="ft-auth-brand">
-                <img :src="Icon" alt="" />
+                <img :src="brand.logo_url || Icon" alt="" />
                 <div>
-                    <strong style="font-size: 20px">{{ tr('app.name') }}</strong>
-                    <div class="ft-muted" style="font-size: 12px">{{ tr(recovery !== 'off' ? 'auth.forgot_title' : registering ? 'auth.title_register' : 'auth.title_login') }}</div>
+                    <strong style="font-size: 20px">{{ brandName() }}</strong>
+                    <div class="ft-muted" style="font-size: 12px">{{ tr(recovery !== 'off' ? 'auth.forgot_title' : registering ? 'auth.title_register' : 'auth.title_login', { brand: brandName() }) }}</div>
                 </div>
             </div>
             <div class="ft-form">

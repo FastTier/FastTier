@@ -2053,7 +2053,7 @@ export function createApp(deps: Deps) {
   });
 
   // ----------------------------------------------------------------- billing
-  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url", "passkey_rp_id", "passkey_rp_name", "passkey_origin", "stripe_secret", "stripe_webhook_secret", "stripe_base_url", "stripe_currency", "alert_offline_seconds"];
+  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url", "passkey_rp_id", "passkey_rp_name", "passkey_origin", "stripe_secret", "stripe_webhook_secret", "stripe_base_url", "stripe_currency", "alert_offline_seconds", "brand_name", "brand_logo_url"];
   const SECRET_SETTINGS = ["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token", "turnstile_secret", "stripe_secret", "stripe_webhook_secret"];
   const MASK = "********";
   const cents = (value: unknown, key: string, min = 0) => {
@@ -2496,10 +2496,18 @@ export function createApp(deps: Deps) {
     if (key === "captcha_provider" && !["off", "turnstile"].includes(value)) throw bad("invalid_request", "value");
     if (key === "stripe_currency" && !/^[a-z]{3}$/.test(value)) throw bad("invalid_request", "value must be a three-letter currency code");
     if (key === "alert_offline_seconds" && (!/^\d+$/.test(value) || Number(value) > 86400)) throw bad("invalid_request", "value must be seconds between 0 and 86400");
+    if (key === "brand_name" && [...value].length > 40) throw bad("invalid_request", "value must be at most 40 characters");
+    if (key === "brand_logo_url" && !/^https?:\/\/[^\s/]+[^\s]*$/.test(value)) throw bad("invalid_request", "value must be an http(s) URL");
     const secret = SECRET_SETTINGS.includes(key);
     await exec(db, "INSERT INTO settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value);
     await audit(null, user.id, "setting.update", "setting", key, secret ? {} : { value });
     return c.json({ key, value: secret ? MASK : value });
+  });
+
+  /** Public: the login page and the shell read this before any session exists. */
+  api.get("/branding", async (c) => {
+    const name = (await setting("brand_name"))?.trim() ?? "";
+    return c.json({ name: name || "FastTier", logo_url: (await setting("brand_logo_url")) ?? "" });
   });
 
   /** Offline alerts are off at 0; the sweep is idempotent and run by cron or an admin. */

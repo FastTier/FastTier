@@ -254,6 +254,15 @@ test('an admin turns on offline alerts and scans the devices', async () => {
     await shot('admin-alerts');
 });
 
+test('an admin rebrands the console with a custom name', async () => {
+    await page.locator('[data-nav=p-admin]').click();
+    await page.locator('[data-testid=brand-name]').fill('Acme Console');
+    await page.locator('[data-testid=brand-save]').click();
+    await page.locator('.ft-brand strong').getByText('Acme Console').waitFor();
+    assert.equal(await page.title(), 'Acme Console');
+    await shot('admin-branding');
+});
+
 test('a user adds a WireGuard terminal and receives a scannable config', async () => {
     const api = async (method, path, body, token) => {
         const response = await fetch(`${base}/api/platform/v1${path}`, {

@@ -18,6 +18,7 @@ mod account;
 mod alerts;
 mod auth_orgs;
 mod billing;
+mod branding;
 mod control;
 mod devices;
 mod directory;
@@ -104,6 +105,7 @@ pub fn router(app: App) -> Router {
     use webhooks as w;
     let api = Router::new()
         .route("/health", get(health))
+        .route("/branding", get(branding::branding))
         .route("/auth/register", post(a::register))
         .route("/auth/login", post(a::login))
         .route("/auth/captcha", get(a::captcha_meta))
