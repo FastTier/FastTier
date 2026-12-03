@@ -693,6 +693,33 @@ browser never decides on its own, and the widget resets after a failed
 attempt. Password recovery, invitations and single sign-on keep their own
 protections and are not gated by the captcha.
 
+## Access policy
+
+Every network has one policy document:
+
+```
+GET /orgs/{org}/networks/{id}/acl
+PUT /orgs/{org}/networks/{id}/acl   {default_action, rules}
+POST /orgs/{org}/networks/{id}/acl/test   {subject, target, now}
+```
+
+A rule names an action (`allow`/`deny`), an integer priority (larger first), a
+source and destination selector (`any`, `cidr`, `user`, `group`, `tag`,
+`member`), optional port ranges and protocols, and an optional weekly schedule
+with a timezone offset. `POST …/acl/test` evaluates one subject/target pair with
+the same domain code the console uses, so an administrator can try a decision
+before relying on it; the endpoint answers the matching rule id and action.
+
+The control map publishes the same document as each network's `acl`, so a node
+or a future data-plane compiler sees exactly what the platform stores. The node
+agent does not translate it into the core's packet ACL yet: core rules match IPs,
+ports and protocols, while a platform rule may name users, groups, tags or a
+schedule, and the map carries no member→address or tag resolution to turn those
+into packet matches. Until that resolution exists, treat the network ACL as a
+tested policy definition rather than an enforcement point. Per-application
+access — the zero-trust path — is enforced by the gateway, which checks the
+application policy and live grants on every request.
+
 ## Access gateway
 
 An application published on a network is served by the node named as its
