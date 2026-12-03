@@ -19,7 +19,7 @@ const dialog = ref(false);
 const created = ref('');
 const editing = ref<NodeInfo | null>(null);
 const wgPort = ref<number | null>(51820);
-const form = ref<{ label: string; max_uses: number | null; days: number | null }>({ label: '', max_uses: null, days: null });
+const form = ref<{ label: string; max_uses: number | null; days: number | null; device_days: number | null }>({ label: '', max_uses: null, days: null, device_days: null });
 
 async function load() {
     const org = currentOrg.value;
@@ -80,6 +80,7 @@ async function createKey() {
             label: form.value.label.trim() || undefined,
             max_uses: form.value.max_uses,
             expires_in: form.value.days ? form.value.days * 86400 : null,
+            device_ttl: form.value.device_days ? form.value.device_days * 86400 : null,
         });
         created.value = result.key;
         await load();
@@ -88,7 +89,7 @@ async function createKey() {
 
 function openDialog() {
     created.value = '';
-    form.value = { label: '', max_uses: null, days: null };
+    form.value = { label: '', max_uses: null, days: null, device_days: null };
     dialog.value = true;
 }
 
@@ -197,6 +198,7 @@ async function applyTemplate(template: NodeTemplate) {
                     <td>
                         <span class="ft-tag" :class="stateOf(node)[0]">{{ tr(stateOf(node)[1]) }}</span>
                         <span v-if="node.alerted" class="ft-tag bad" style="margin-left: 6px">{{ tr('alerts.alerted') }}</span>
+                        <span v-if="node.expires_at" class="ft-tag warn" style="margin-left: 6px" :title="formatTime(node.expires_at)" data-testid="node-temporary">{{ tr('devices.temporary') }}</span>
                         <div v-for="warning in node.warnings" :key="warning" style="margin-top: 4px"><span class="ft-tag bad">{{ warningText(warning) }}</span></div>
                     </td>
                     <td>{{ node.os || tr('common.none') }}</td>
@@ -239,10 +241,11 @@ async function applyTemplate(template: NodeTemplate) {
             <div class="ft-row" style="margin-bottom: 10px"><h2 style="margin: 0; flex: 1">{{ tr('nodes.keys') }}</h2><Button icon="pi pi-plus" :label="tr('nodes.key_new')" size="small" data-testid="new-key" @click="openDialog" /></div>
             <div v-if="!keys.length" class="ft-empty">{{ tr('common.empty') }}</div>
             <div v-else class="ft-table-wrap"><table class="ft-table">
-                <thead><tr><th>{{ tr('nodes.key_label') }}</th><th>{{ tr('nodes.key_uses') }}</th><th>{{ tr('members.expires') }}</th><th /></tr></thead>
+                <thead><tr><th>{{ tr('nodes.key_label') }}</th><th>{{ tr('nodes.key_uses') }}</th><th>{{ tr('nodes.key_device_ttl') }}</th><th>{{ tr('members.expires') }}</th><th /></tr></thead>
                 <tbody><tr v-for="key in keys" :key="key.id">
                     <td>{{ key.label || tr('common.none') }}</td>
                     <td>{{ key.used_count }} / {{ key.max_uses ?? '∞' }}</td>
+                    <td class="ft-muted">{{ key.device_ttl ? `${Math.round(key.device_ttl / 86400)} d` : tr('common.none') }}</td>
                     <td class="ft-muted">{{ key.expires_at ? formatTime(key.expires_at) : tr('common.none') }}</td>
                     <td><Button icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removeKey(key)" /></td>
                 </tr></tbody>
@@ -270,6 +273,7 @@ async function applyTemplate(template: NodeTemplate) {
             <div class="ft-field"><label>{{ tr('nodes.key_label') }}</label><InputText v-model="form.label" fluid /></div>
             <div class="ft-field"><label>{{ tr('nodes.key_max') }}</label><InputNumber v-model="form.max_uses" :min="1" fluid /></div>
             <div class="ft-field"><label>{{ tr('nodes.key_days') }}</label><InputNumber v-model="form.days" :min="1" fluid /></div>
+            <div class="ft-field"><label>{{ tr('nodes.key_device_days') }}</label><InputNumber v-model="form.device_days" :min="1" :max="30" data-testid="join-key-device-days" fluid /></div>
             <div class="ft-row" style="justify-content: flex-end">
                 <Button type="button" :label="tr('common.cancel')" severity="secondary" text @click="dialog = false" />
                 <Button type="submit" :label="tr('common.create')" />

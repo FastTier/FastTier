@@ -160,7 +160,7 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
                     return Err(forbidden("self_enroll_disabled"));
                 }
                 if kind == "terminal" {
-                    let count = i(&first(&app.pool, "SELECT COUNT(*) AS n FROM terminals WHERE org_id = ? AND user_id = ?", p![s(&org, "id"), s(&user, "id")]).await?.unwrap(), "n");
+                    let count = i(&first(&app.pool, "SELECT COUNT(*) AS n FROM terminals WHERE org_id = ? AND user_id = ? AND (expires_at IS NULL OR expires_at > ?)", p![s(&org, "id"), s(&user, "id"), now()]).await?.unwrap(), "n");
                     if count >= i(&org, "max_terminals_per_user") {
                         return Err(forbidden("terminal_quota_exceeded"));
                     }
@@ -183,6 +183,11 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
     let org_id = s(&org, "id").to_string();
     let key_days = i(&org, "device_key_days");
     let key_expires_at = (key_days > 0).then(|| now() + key_days * 86_400);
+    let device_expires_at = join_key
+        .as_ref()
+        .and_then(|key| key["device_ttl"].as_i64())
+        .filter(|ttl| (1..=crate::devices::MAX_DEVICE_TTL).contains(ttl))
+        .map(|ttl| now() + ttl);
 
     if method == "replace" {
         let owner = owner.as_ref().unwrap();
@@ -207,14 +212,15 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
         return ok(json!({ "device_id": device_id, "kind": kind, "org_id": org_id, "status": target["status"], "device_token": token, "key_expires_at": key_expires_at }));
     }
 
+    crate::devices::sweep_expired(&app).await?;
     crate::billing::enforce_quota(&app, &org_id, if kind == "node" { "nodes" } else { "terminals" }).await?;
     let id = uuid();
     if kind == "node" {
         let tags = join_key.as_ref().map(|k| s(k, "tags").to_string()).unwrap_or_else(|| "[]".into());
         run(
             &app.pool,
-            "INSERT INTO nodes (id, org_id, owner_user_id, name, token_hash, public_key, hardware_id, status, os, version, tags, key_expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            p![&id, &org_id, owner.as_ref().map(|u| s(u, "id").to_string()), &name, &token_hash, &public_key, str_opt(&b, "hardware_id", 256)?.unwrap_or_default(), status, str_opt(&b, "os", 256)?.unwrap_or_default(), str_opt(&b, "version", 256)?.unwrap_or_default(), tags, key_expires_at, now()],
+            "INSERT INTO nodes (id, org_id, owner_user_id, name, token_hash, public_key, hardware_id, status, os, version, tags, key_expires_at, expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            p![&id, &org_id, owner.as_ref().map(|u| s(u, "id").to_string()), &name, &token_hash, &public_key, str_opt(&b, "hardware_id", 256)?.unwrap_or_default(), status, str_opt(&b, "os", 256)?.unwrap_or_default(), str_opt(&b, "version", 256)?.unwrap_or_default(), tags, key_expires_at, device_expires_at, now()],
         )
         .await?;
         if let Some(key) = &join_key {
@@ -229,8 +235,8 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
         let owner = owner.as_ref().unwrap();
         run(
             &app.pool,
-            "INSERT INTO terminals (id, user_id, org_id, name, token_hash, public_key, protocol, status, key_expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            p![&id, s(owner, "id"), &org_id, &name, &token_hash, &public_key, "wireguard", status, key_expires_at, now()],
+            "INSERT INTO terminals (id, user_id, org_id, name, token_hash, public_key, protocol, status, key_expires_at, expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            p![&id, s(owner, "id"), &org_id, &name, &token_hash, &public_key, "wireguard", status, key_expires_at, Option::<i64>::None, now()],
         )
         .await?;
         let requested = b["network_ids"].is_array().then(|| string_list(&b["network_ids"]));
@@ -247,7 +253,7 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
         let event = if kind == "node" { "node.enrolled" } else { "terminal.enrolled" };
         crate::webhooks::emit(&app, &org_id, event, json!({ "device_id": &id, "name": &name, "status": status }));
     }
-    let mut issued = json!({ "device_id": id, "kind": kind, "org_id": org_id, "status": status, "device_token": token, "key_expires_at": key_expires_at });
+    let mut issued = json!({ "device_id": id, "kind": kind, "org_id": org_id, "status": status, "device_token": token, "key_expires_at": key_expires_at, "expires_at": device_expires_at });
     if let Some(private_key) = wg_private_key {
         issued["wg_config"] = if status == "active" { render_wg_config(&app, &json!({ "id": id, "org_id": org_id, "node_id": null }), &private_key).await?.map_or(Value::Null, Value::String) } else { Value::Null };
         issued["wg_private_key"] = json!(private_key);
@@ -363,13 +369,27 @@ pub(crate) async fn device_auth(app: &App, headers: &HeaderMap) -> Res<Device> {
     let hash = sha256_hex(&token);
     if let Some(row) = first(&app.pool, "SELECT * FROM nodes WHERE token_hash = ?", p![&hash]).await? {
         ensure_key_alive(&row)?;
+        ensure_not_expired(app, "nodes", "node", &row).await?;
         return Ok(Device { kind: "node", row });
     }
     if let Some(row) = first(&app.pool, "SELECT * FROM terminals WHERE token_hash = ?", p![&hash]).await? {
         ensure_key_alive(&row)?;
+        ensure_not_expired(app, "terminals", "terminal", &row).await?;
         return Ok(Device { kind: "terminal", row });
     }
     Err(unauthorized("unauthorized"))
+}
+
+/// A temporary device whose lifetime ran out is removed and its token refused.
+async fn ensure_not_expired(app: &App, table: &str, kind: &str, row: &Value) -> Res<()> {
+    if !row["expires_at"].as_i64().is_some_and(|expires| expires <= now()) {
+        return Ok(());
+    }
+    let org_id = s(row, "org_id").to_string();
+    run(&app.pool, &format!("DELETE FROM {table} WHERE id = ?"), p![s(row, "id")]).await?;
+    bump(app, &org_id).await?;
+    audit(app, Some(&org_id), None, "device.expire", kind, s(row, "id"), json!({ "reason": "temporary" })).await?;
+    Err(unauthorized("device_expired"))
 }
 
 /// A device whose key lifetime ran out must enrol or be rotated again.
@@ -383,8 +403,8 @@ fn ensure_key_alive(row: &Value) -> Res<()> {
 async fn schedule_terminal(app: &App, terminal: &Value) -> Res<Option<String>> {
     let nodes = all(
         &app.pool,
-        "SELECT n.*, (SELECT COUNT(*) FROM terminals t WHERE t.node_id = n.id) AS terminals FROM nodes n WHERE n.org_id = ? AND n.status = 'active'",
-        p![s(terminal, "org_id")],
+        "SELECT n.*, (SELECT COUNT(*) FROM terminals t WHERE t.node_id = n.id) AS terminals FROM nodes n WHERE n.org_id = ? AND n.status = 'active' AND (n.expires_at IS NULL OR n.expires_at > ?)",
+        p![s(terminal, "org_id"), now()],
     )
     .await?;
     let current = terminal["node_id"].as_str();
@@ -461,16 +481,16 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
             entry["network_secret"] = network["network_secret"].clone();
             let peers = all(
                 &app.pool,
-                "SELECT n.id, n.name, n.public_addrs, x.ip FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.network_id = ? AND n.id != ? AND n.status = 'active'",
-                p![&nid, s(d, "id")],
+                "SELECT n.id, n.name, n.public_addrs, x.ip FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.network_id = ? AND n.id != ? AND n.status = 'active' AND (n.expires_at IS NULL OR n.expires_at > ?)",
+                p![&nid, s(d, "id"), now()],
             )
             .await?;
             entry["peers"] = json!(peers.iter().map(|p| json!({ "id": p["id"], "name": p["name"], "ip": p["ip"], "endpoints": json_col(p, "public_addrs") })).collect::<Vec<_>>());
             entry["terminals"] = json!(
                 all(
                     &app.pool,
-                    "SELECT t.id, t.name, t.public_key, x.ip FROM terminal_networks x JOIN terminals t ON t.id = x.terminal_id WHERE x.network_id = ? AND t.node_id = ? AND t.status = 'active'",
-                    p![&nid, s(d, "id")],
+                    "SELECT t.id, t.name, t.public_key, x.ip FROM terminal_networks x JOIN terminals t ON t.id = x.terminal_id WHERE x.network_id = ? AND t.node_id = ? AND t.status = 'active' AND (t.expires_at IS NULL OR t.expires_at > ?)",
+                    p![&nid, s(d, "id"), now()],
                 )
                 .await?
             );

@@ -1333,7 +1333,7 @@ describe("device alerts", () => {
     await fails("PUT", "/admin/settings", { token: state.admin, body: { key: "alert_offline_seconds", value: "90000" } }, 400);
     await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "alert_offline_seconds", value: "0" } });
     const off = await patrol();
-    assert.deepEqual([off.status, off.data], [200, { threshold_seconds: 0, offline: { node: 0, terminal: 0 }, recovered: { node: 0, terminal: 0 } }]);
+    assert.deepEqual([off.status, off.data], [200, { threshold_seconds: 0, offline: { node: 0, terminal: 0 }, recovered: { node: 0, terminal: 0 }, expired: { node: 0, terminal: 0 } }]);
   });
 
   it("raises one offline alert and clears it when the node reports back", async () => {
@@ -2031,6 +2031,52 @@ describe("device idempotency", () => {
     await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: {}, headers: { "idempotency-key": shared } });
     await ok("POST", "/control/v2/report", { token: state.nodeB.device_token, body: {}, headers: { "idempotency-key": shared } });
     await ok("POST", "/control/v2/report", { token: state.nodeB.device_token, body: {} });
+  });
+});
+
+describe("temporary devices", () => {
+  it("gives a join-key node a lifetime and removes it when it runs out", async () => {
+    await fails("POST", `/orgs/${state.org}/join-keys`, { token: state.bob, body: { device_ttl: 31 * 86400 } }, 400);
+    const key = await ok("POST", `/orgs/${state.org}/join-keys`, {
+      token: state.bob,
+      body: { label: "contractor", network_ids: [state.net], max_uses: 1, device_ttl: 2 },
+    }, 201);
+    const listed = await ok("GET", `/orgs/${state.org}/join-keys`, { token: state.bob });
+    assert.equal(listed.keys.find((k) => k.id === key.id).device_ttl, 2, "the lifetime is shown with the key");
+
+    const enrolled = await ok("POST", "/control/v2/enroll", {
+      body: { kind: "node", method: "join_key", join_key: key.key, name: "temp-node" },
+    }, 201);
+    assert.equal(enrolled.status, "active");
+    assert.ok(enrolled.expires_at > Math.floor(Date.now() / 1000), "a temporary device carries a deadline");
+    await ok("POST", "/control/v2/report", { token: enrolled.device_token, body: {} });
+
+    await new Promise((resolve) => setTimeout(resolve, 3100));
+    await fails("POST", "/control/v2/report", { token: enrolled.device_token, body: {} }, 401, "device_expired");
+    const nodes = await ok("GET", `/orgs/${state.org}/nodes`, { token: state.bob });
+    assert.ok(!nodes.nodes.some((n) => n.id === enrolled.device_id), "the expired device is swept from the list");
+    await fails("GET", "/control/v2/map", { token: enrolled.device_token }, 401);
+  });
+
+  it("lets a manager set and clear a lifetime on an existing device", async () => {
+    const terminal = await ok("POST", "/control/v2/enroll", {
+      body: { kind: "terminal", method: "user_login", identifier: "bob@example.com", password: "battery-staple", org_id: state.org, name: "temp-laptop" },
+    }, 201);
+    await fails("PATCH", `/orgs/${state.org}/terminals/${terminal.device_id}`, { token: state.bob, body: { expires_in: -5 } }, 400);
+
+    const cleared = await ok("PATCH", `/orgs/${state.org}/terminals/${terminal.device_id}`, { token: state.bob, body: { expires_in: 0 } });
+    assert.equal(cleared.expires_at, null, "zero clears the lifetime");
+    const patched = await ok("PATCH", `/orgs/${state.org}/terminals/${terminal.device_id}`, { token: state.bob, body: { expires_in: 2 } });
+    assert.ok(patched.expires_at > 0);
+    assert.equal(patched.expires_at, (await ok("GET", `/orgs/${state.org}/terminals`, { token: state.bob })).terminals.find((t) => t.id === terminal.device_id).expires_at);
+
+    const patrol = await ok("POST", "/admin/alerts/patrol", { token: state.admin });
+    assert.ok(patrol.expired && typeof patrol.expired.node === "number" && typeof patrol.expired.terminal === "number", "the patrol reports what it swept");
+
+    await new Promise((resolve) => setTimeout(resolve, 3100));
+    await fails("POST", "/control/v2/report", { token: terminal.device_token, body: {} }, 401, "device_expired");
+    const terminals = await ok("GET", `/orgs/${state.org}/terminals`, { token: state.bob });
+    assert.ok(!terminals.terminals.some((t) => t.id === terminal.device_id));
   });
 });
 

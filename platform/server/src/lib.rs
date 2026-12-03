@@ -70,6 +70,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0023_route_mapped_cidr.sql", include_str!("../../migrations/0023_route_mapped_cidr.sql")),
     ("0024_files.sql", include_str!("../../migrations/0024_files.sql")),
     ("0025_device_nonces.sql", include_str!("../../migrations/0025_device_nonces.sql")),
+    ("0026_temporary_devices.sql", include_str!("../../migrations/0026_temporary_devices.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,

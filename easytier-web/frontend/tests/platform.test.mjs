@@ -77,10 +77,16 @@ test('adds a DNS record and evaluates an access rule', async () => {
 test('creates a join key and an invitation', async () => {
     await page.locator('[data-nav=p-nodes]').click();
     await page.locator('[data-testid=new-key]').click();
+    await page.getByRole('dialog').locator('.ft-field', { hasText: 'Label' }).locator('input').fill('contractors');
+    await page.getByRole('dialog').locator('[data-testid=join-key-device-days] input').fill('2');
     await page.getByRole('dialog').getByRole('button', { name: 'Create' }).click();
     const key = await page.locator('[data-testid=join-key-value]').inputValue();
     assert.ok(key.length >= 16, 'join key is shown once');
     await page.keyboard.press('Escape');
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    const row = page.locator('tbody tr', { hasText: 'contractors' });
+    await row.waitFor();
+    assert.match(await row.innerText(), /2 d/, 'the key shows how long its devices live');
 
     await page.locator('[data-nav=p-members]').click();
     await page.locator('[data-testid=new-invite]').click();

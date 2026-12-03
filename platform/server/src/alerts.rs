@@ -23,6 +23,8 @@ pub async fn threshold(app: &App) -> Res<i64> {
 pub async fn patrol(State(app): State<App>, headers: HeaderMap) -> Out {
     let c = ctx(&app, &headers).await?;
     require_super(&c)?;
+    // Temporary devices are removed before the patrol looks at what is online.
+    let (expired_nodes, expired_terminals) = crate::devices::sweep_expired(&app).await?;
     // Housekeeping: the dashboard reads at most a week, so a month is plenty.
     run(&app.pool, "DELETE FROM traffic_hourly WHERE hour < ?", p![now() - 30 * 86400]).await?;
     let seconds = threshold(&app).await?;
@@ -67,5 +69,8 @@ pub async fn patrol(State(app): State<App>, headers: HeaderMap) -> Out {
         offline.insert(kind.to_string(), json!(down));
         recovered.insert(kind.to_string(), json!(up));
     }
-    ok(json!({ "threshold_seconds": seconds, "offline": offline, "recovered": recovered }))
+    ok(json!({
+        "threshold_seconds": seconds, "offline": offline, "recovered": recovered,
+        "expired": { "node": expired_nodes, "terminal": expired_terminals },
+    }))
 }

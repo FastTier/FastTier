@@ -7,12 +7,55 @@ use serde_json::{Value, json};
 
 use crate::{App, access::*, control::join_device, networks::get_network, p, util::*};
 
+/// Longest lifetime a join key may give a temporary device: thirty days.
+pub const MAX_DEVICE_TTL: i64 = 30 * 86_400;
+
+/// Removes devices whose temporary lifetime ran out, releasing their addresses.
+/// Returns the number of nodes and terminals removed.
+pub(crate) async fn sweep_expired(app: &App) -> Res<(u64, u64)> {
+    let at = now();
+    let mut expired = (0, 0);
+    for (index, (table, kind)) in [("nodes", "node"), ("terminals", "terminal")].into_iter().enumerate() {
+        let rows = all(&app.pool, &format!("SELECT id, org_id FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= ?"), p![at]).await?;
+        let mut orgs: Vec<String> = vec![];
+        for row in &rows {
+            let org_id = s(row, "org_id").to_string();
+            audit(app, Some(&org_id), None, "device.expire", kind, s(row, "id"), json!({ "reason": "temporary" })).await?;
+            if !orgs.contains(&org_id) {
+                orgs.push(org_id);
+            }
+        }
+        let removed = run(&app.pool, &format!("DELETE FROM {table} WHERE expires_at IS NOT NULL AND expires_at <= ?"), p![at]).await?;
+        for org_id in orgs {
+            bump(app, &org_id).await?;
+        }
+        if index == 0 {
+            expired.0 = removed;
+        } else {
+            expired.1 = removed;
+        }
+    }
+    Ok(expired)
+}
+
+/// `null` or `0` clears a device lifetime; a positive number of seconds sets it.
+fn expiry(value: &Value) -> Res<P> {
+    match value {
+        Value::Null => Ok(P::N),
+        v => match v.as_i64() {
+            Some(0) => Ok(P::N),
+            Some(secs) if (1..=MAX_DEVICE_TTL).contains(&secs) => Ok(P::I(now() + secs)),
+            _ => Err(bad("invalid_request").msg("expires_in")),
+        },
+    }
+}
+
 pub async fn list_keys(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>) -> Out {
     let c = ctx(&app, &headers).await?;
     let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
     let rows = all(
         &app.pool,
-        "SELECT id, label, network_ids, tags, max_uses, used_count, expires_at, created_at FROM join_keys WHERE org_id = ? ORDER BY created_at DESC",
+        "SELECT id, label, network_ids, tags, max_uses, used_count, expires_at, device_ttl, created_at FROM join_keys WHERE org_id = ? ORDER BY created_at DESC",
         p![s(&a.org, "id")],
     )
     .await?;
@@ -42,14 +85,19 @@ pub async fn create_key(State(app): State<App>, headers: HeaderMap, Path(org): P
         Some(secs) => P::I(now() + secs),
         None => P::N,
     };
+    let device_ttl = match b["device_ttl"].as_i64().filter(|n| *n != 0) {
+        Some(secs) if (1..=MAX_DEVICE_TTL).contains(&secs) => P::I(secs),
+        Some(_) => return Err(bad("invalid_request").msg("device_ttl")),
+        None => P::N,
+    };
     let key = format!("ftk_{}", random_token(24));
     let id = uuid();
     run(
         &app.pool,
-        "INSERT INTO join_keys (id, org_id, key_hash, label, network_ids, tags, max_uses, expires_at, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO join_keys (id, org_id, key_hash, label, network_ids, tags, max_uses, expires_at, device_ttl, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         vec![
             id.clone().into(), org_id.clone().into(), sha256_hex(&key).into(), str_opt(&b, "label", 256)?.unwrap_or_default().into(),
-            json!(network_ids).to_string().into(), json!(tags).to_string().into(), max_uses, expires_at, s(&a.user, "id").into(), now().into(),
+            json!(network_ids).to_string().into(), json!(tags).to_string().into(), max_uses, expires_at, device_ttl, s(&a.user, "id").into(), now().into(),
         ],
     )
     .await?;
@@ -79,7 +127,7 @@ pub fn node_view(n: &Value) -> Value {
         "public_addrs": json_col(n, "public_addrs"), "tags": json_col(n, "tags"),
         "allow_relay": i(n, "allow_relay") != 0, "allow_terminal": i(n, "allow_terminal") != 0,
         "max_terminals": n["max_terminals"], "load": n["load"], "wg_port": n["wg_port"],
-        "key_expires_at": n["key_expires_at"],
+        "key_expires_at": n["key_expires_at"], "expires_at": n["expires_at"],
         "health": health, "health_at": n["health_at"], "warnings": health_warnings(&health),
     })
 }
@@ -110,6 +158,7 @@ async fn get_node(app: &App, org_id: &str, id: &str) -> Res<Value> {
 pub async fn list_nodes(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>) -> Out {
     let c = ctx(&app, &headers).await?;
     let a = org_access(&app, &c, &org, None).await?;
+    sweep_expired(&app).await?;
     let rows = all(&app.pool, "SELECT * FROM nodes WHERE org_id = ? ORDER BY created_at", p![s(&a.org, "id")]).await?;
     ok(json!({ "nodes": rows.iter().map(node_view).collect::<Vec<_>>() }))
 }
@@ -155,6 +204,10 @@ pub async fn patch_node(State(app): State<App>, headers: HeaderMap, Path((org, i
         let tags: Vec<String> = tags.iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).collect();
         sets.push("tags = ?");
         values.push(json!(tags).to_string().into());
+    }
+    if b.get("expires_in").is_some() {
+        values.push(expiry(&b["expires_in"])?);
+        sets.push("expires_at = ?");
     }
     if !sets.is_empty() {
         values.push(id.clone().into());
@@ -238,7 +291,7 @@ fn terminal_view(t: &Value) -> Value {
         "id": t["id"], "user_id": t["user_id"], "org_id": t["org_id"], "name": t["name"], "protocol": t["protocol"],
         "node_id": t["node_id"], "status": t["status"], "last_seen": t["last_seen"],
         "alerted": !t["alert_at"].is_null(),
-        "key_expires_at": t["key_expires_at"],
+        "key_expires_at": t["key_expires_at"], "expires_at": t["expires_at"],
         "health": health, "health_at": t["health_at"], "warnings": health_warnings(&health),
     })
 }
@@ -247,6 +300,7 @@ pub async fn list_terminals(State(app): State<App>, headers: HeaderMap, Path(org
     let c = ctx(&app, &headers).await?;
     let a = org_access(&app, &c, &org, None).await?;
     let org_id = s(&a.org, "id").to_string();
+    sweep_expired(&app).await?;
     let rows = if NETWORK.contains(&a.role.as_str()) {
         all(&app.pool, "SELECT * FROM terminals WHERE org_id = ? ORDER BY created_at", p![&org_id]).await?
     } else {
@@ -299,6 +353,13 @@ pub async fn patch_terminal(State(app): State<App>, headers: HeaderMap, Path((or
             }
         }
         sets.push("node_id = ?");
+    }
+    if b.get("expires_in").is_some() {
+        if !manager {
+            return Err(forbidden("forbidden"));
+        }
+        values.push(expiry(&b["expires_in"])?);
+        sets.push("expires_at = ?");
     }
     if !sets.is_empty() {
         values.push(id.clone().into());

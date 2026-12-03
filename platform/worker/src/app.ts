@@ -126,6 +126,31 @@ export function createApp(deps: Deps) {
     return result.ok;
   };
 
+  /** Longest lifetime a join key may give a temporary device: thirty days. */
+  const MAX_DEVICE_TTL = 30 * 86400;
+
+  /** Removes devices whose temporary lifetime ran out; returns counts by kind. */
+  async function sweepExpired(): Promise<{ node: number; terminal: number }> {
+    const at = now();
+    const out = { node: 0, terminal: 0 };
+    for (const [table, kind] of [["nodes", "node"], ["terminals", "terminal"]] as const) {
+      const rows = await many<any>(db, `SELECT id, org_id FROM ${table} WHERE expires_at IS NOT NULL AND expires_at <= ?`, at);
+      for (const row of rows) await audit(row.org_id, null, "device.expire", kind, row.id, { reason: "temporary" });
+      const res = await exec(db, `DELETE FROM ${table} WHERE expires_at IS NOT NULL AND expires_at <= ?`, at);
+      for (const orgId of [...new Set(rows.map((row) => row.org_id))]) await bump(orgId);
+      out[kind] = res.meta.changes;
+    }
+    return out;
+  }
+
+  /** `null` or `0` clears a device lifetime; a positive number of seconds sets it. */
+  const expiryValue = (value: unknown): number | null => {
+    if (value === undefined || value === null || value === 0) return null;
+    const secs = Number(value);
+    if (!Number.isInteger(secs) || secs < 1 || secs > MAX_DEVICE_TTL) throw bad("invalid_request", "expires_in");
+    return now() + secs;
+  };
+
   /**
    * Runs a device write once per `Idempotency-Key`, replaying the first
    * response for a day. A retried report must not credit usage twice and a
@@ -1824,7 +1849,7 @@ export function createApp(deps: Deps) {
   // ------------------------------------------------------------- join keys
   api.get("/orgs/:org/join-keys", async (c) => {
     const { org } = await orgAccess(c, c.req.param("org"), NETWORK);
-    const rows = await many(db, "SELECT id, label, network_ids, tags, max_uses, used_count, expires_at, created_at FROM join_keys WHERE org_id = ? ORDER BY created_at DESC", org.id);
+    const rows = await many(db, "SELECT id, label, network_ids, tags, max_uses, used_count, expires_at, device_ttl, created_at FROM join_keys WHERE org_id = ? ORDER BY created_at DESC", org.id);
     return c.json({ keys: rows.map((r) => ({ ...r, network_ids: json(r.network_ids), tags: json(r.tags) })) });
   });
 
@@ -1837,13 +1862,15 @@ export function createApp(deps: Deps) {
     const maxUses = body.max_uses === undefined || body.max_uses === null ? null : Number(body.max_uses);
     if (maxUses !== null && (!Number.isInteger(maxUses) || maxUses < 1)) throw bad("invalid_request", "max_uses");
     const expiresIn = body.expires_in === undefined || body.expires_in === null ? null : Number(body.expires_in);
+    const deviceTtl = body.device_ttl === undefined || body.device_ttl === null || body.device_ttl === 0 ? null : Number(body.device_ttl);
+    if (deviceTtl !== null && (!Number.isInteger(deviceTtl) || deviceTtl < 1 || deviceTtl > MAX_DEVICE_TTL)) throw bad("invalid_request", "device_ttl");
     const key = `ftk_${randomToken(24)}`;
     const id = uuid();
     await exec(
       db,
-      "INSERT INTO join_keys (id, org_id, key_hash, label, network_ids, tags, max_uses, expires_at, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+      "INSERT INTO join_keys (id, org_id, key_hash, label, network_ids, tags, max_uses, expires_at, device_ttl, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
       id, org.id, await sha256Hex(key), str(body, "label") ?? "", JSON.stringify(networkIds), JSON.stringify(tags), maxUses,
-      expiresIn ? now() + expiresIn : null, user.id, now(),
+      expiresIn ? now() + expiresIn : null, deviceTtl, user.id, now(),
     );
     await audit(org.id, user.id, "joinkey.create", "join_key", id);
     return c.json({ id, key }, 201);
@@ -1891,6 +1918,7 @@ export function createApp(deps: Deps) {
     wg_port: n.wg_port,
     load: n.load,
     key_expires_at: n.key_expires_at,
+    expires_at: n.expires_at,
     health: parseHealth(n.health),
     health_at: n.health_at,
     warnings: healthWarnings(parseHealth(n.health)),
@@ -1898,6 +1926,7 @@ export function createApp(deps: Deps) {
 
   api.get("/orgs/:org/nodes", async (c) => {
     const { org } = await orgAccess(c, c.req.param("org"));
+    await sweepExpired();
     const rows = await many(db, "SELECT * FROM nodes WHERE org_id = ? ORDER BY created_at", org.id);
     return c.json({ nodes: rows.map(nodeView) });
   });
@@ -1937,6 +1966,10 @@ export function createApp(deps: Deps) {
       values.push(body.wg_port);
     }
     if (Array.isArray(body.tags)) (sets.push("tags = ?"), values.push(JSON.stringify(body.tags.map(String))));
+    if (body.expires_in !== undefined) {
+      sets.push("expires_at = ?");
+      values.push(expiryValue(body.expires_in));
+    }
     if (sets.length) {
       await exec(db, `UPDATE nodes SET ${sets.join(", ")} WHERE id = ?`, ...values, node.id);
       await bump(org.id);
@@ -2250,6 +2283,7 @@ export function createApp(deps: Deps) {
     last_seen: t.last_seen,
     alerted: t.alert_at !== null && t.alert_at !== undefined,
     key_expires_at: t.key_expires_at,
+    expires_at: t.expires_at,
     health: parseHealth(t.health),
     health_at: t.health_at,
     warnings: healthWarnings(parseHealth(t.health)),
@@ -2257,6 +2291,7 @@ export function createApp(deps: Deps) {
 
   api.get("/orgs/:org/terminals", async (c) => {
     const { user, org, role } = await orgAccess(c, c.req.param("org"));
+    await sweepExpired();
     const all = NETWORK.includes(role);
     const rows = all
       ? await many(db, "SELECT * FROM terminals WHERE org_id = ? ORDER BY created_at", org.id)
@@ -2287,6 +2322,11 @@ export function createApp(deps: Deps) {
       if (body.node_id !== null) await getNode(org.id, String(body.node_id));
       sets.push("node_id = ?");
       values.push(body.node_id);
+    }
+    if (body.expires_in !== undefined) {
+      if (!manager) throw forbidden();
+      sets.push("expires_at = ?");
+      values.push(expiryValue(body.expires_in));
     }
     if (sets.length) {
       await exec(db, `UPDATE terminals SET ${sets.join(", ")} WHERE id = ?`, ...values, terminal.id);
@@ -2820,6 +2860,8 @@ export function createApp(deps: Deps) {
 
   api.post("/admin/alerts/patrol", async (c) => {
     requireSuper(c);
+    // Temporary devices are removed before the patrol looks at what is online.
+    const expired = await sweepExpired();
     // Housekeeping: the dashboard reads at most a week, so a month is plenty.
     await exec(db, "DELETE FROM traffic_hourly WHERE hour < ?", now() - 30 * 86400);
     const seconds = await alertThreshold();
@@ -2851,7 +2893,7 @@ export function createApp(deps: Deps) {
         }
       }
     }
-    return c.json({ threshold_seconds: seconds, offline, recovered });
+    return c.json({ threshold_seconds: seconds, offline, recovered, expired });
   });
 
   // ------------------------------------------------------------------- scim
@@ -3596,7 +3638,7 @@ export function createApp(deps: Deps) {
         const privileged = NETWORK.includes(member.role as Role);
         if (kind === "node" && !org.self_enroll && !privileged) throw forbidden("self_enroll_disabled");
         if (kind === "terminal") {
-          const count = (await one<{ n: number }>(db, "SELECT COUNT(*) AS n FROM terminals WHERE org_id = ? AND user_id = ?", org.id, owner.id))!.n;
+          const count = (await one<{ n: number }>(db, "SELECT COUNT(*) AS n FROM terminals WHERE org_id = ? AND user_id = ? AND (expires_at IS NULL OR expires_at > ?)", org.id, owner.id, now()))!.n;
           if (count >= org.max_terminals_per_user) throw forbidden("terminal_quota_exceeded");
         }
       }
@@ -3612,6 +3654,8 @@ export function createApp(deps: Deps) {
 
     const keyDays = Number(org.device_key_days ?? 0);
     const keyExpiresAt = keyDays > 0 ? now() + keyDays * 86_400 : null;
+    const ttl = Number(joinKey?.device_ttl ?? 0);
+    const deviceExpiresAt = Number.isInteger(ttl) && ttl >= 1 && ttl <= MAX_DEVICE_TTL ? now() + ttl : null;
 
     if (method === "replace") {
       const deviceId = str(body, "device_id", { required: true })!;
@@ -3629,13 +3673,14 @@ export function createApp(deps: Deps) {
     }
 
     const id = uuid();
+    await sweepExpired();
     await enforceQuota(org.id, kind === "node" ? "nodes" : "terminals");
     if (kind === "node") {
       await exec(
         db,
-        "INSERT INTO nodes (id, org_id, owner_user_id, name, token_hash, public_key, hardware_id, status, os, version, tags, key_expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO nodes (id, org_id, owner_user_id, name, token_hash, public_key, hardware_id, status, os, version, tags, key_expires_at, expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         id, org.id, owner?.id ?? null, name, tokenHash, publicKey, str(body, "hardware_id") ?? "", status,
-        str(body, "os") ?? "", str(body, "version") ?? "", joinKey?.tags ?? "[]", keyExpiresAt, now(),
+        str(body, "os") ?? "", str(body, "version") ?? "", joinKey?.tags ?? "[]", keyExpiresAt, deviceExpiresAt, now(),
       );
       if (joinKey) await exec(db, "UPDATE join_keys SET used_count = used_count + 1 WHERE id = ?", joinKey.id);
       for (const networkId of networkIds ?? []) {
@@ -3645,8 +3690,8 @@ export function createApp(deps: Deps) {
     } else {
       await exec(
         db,
-        "INSERT INTO terminals (id, user_id, org_id, name, token_hash, public_key, protocol, status, key_expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        id, owner!.id, org.id, name, tokenHash, publicKey, "wireguard", status, keyExpiresAt, now(),
+        "INSERT INTO terminals (id, user_id, org_id, name, token_hash, public_key, protocol, status, key_expires_at, expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        id, owner!.id, org.id, name, tokenHash, publicKey, "wireguard", status, keyExpiresAt, null, now(),
       );
       const requested: string[] | null = Array.isArray(body.network_ids) ? body.network_ids.map(String) : null;
       const networks = await many<any>(db, "SELECT * FROM networks WHERE org_id = ?", org.id);
@@ -3660,7 +3705,7 @@ export function createApp(deps: Deps) {
     if (status === "active") {
       background(c, emitWebhook(org.id, kind === "node" ? "node.enrolled" : "terminal.enrolled", { device_id: id, name, status }));
     }
-    const issued: Record<string, unknown> = { device_id: id, kind, org_id: org.id, status, device_token: token, key_expires_at: keyExpiresAt };
+    const issued: Record<string, unknown> = { device_id: id, kind, org_id: org.id, status, device_token: token, key_expires_at: keyExpiresAt, expires_at: deviceExpiresAt };
     if (wgPrivateKey) {
       issued.wg_private_key = wgPrivateKey;
       issued.wg_config = status === "active" ? await renderWgConfig({ id, org_id: org.id, node_id: null }, wgPrivateKey) : null;
@@ -3736,11 +3781,23 @@ export function createApp(deps: Deps) {
     const node = await one<any>(db, "SELECT * FROM nodes WHERE token_hash = ?", hash);
     if (node) {
       if (node.key_expires_at && node.key_expires_at <= now()) throw new HttpError(401, "device_key_expired");
+      if (node.expires_at && node.expires_at <= now()) {
+        await exec(db, "DELETE FROM nodes WHERE id = ?", node.id);
+        await bump(node.org_id);
+        await audit(node.org_id, null, "device.expire", "node", node.id, { reason: "temporary" });
+        throw new HttpError(401, "device_expired");
+      }
       return { kind: "node" as const, device: node };
     }
     const terminal = await one<any>(db, "SELECT * FROM terminals WHERE token_hash = ?", hash);
     if (terminal) {
       if (terminal.key_expires_at && terminal.key_expires_at <= now()) throw new HttpError(401, "device_key_expired");
+      if (terminal.expires_at && terminal.expires_at <= now()) {
+        await exec(db, "DELETE FROM terminals WHERE id = ?", terminal.id);
+        await bump(terminal.org_id);
+        await audit(terminal.org_id, null, "device.expire", "terminal", terminal.id, { reason: "temporary" });
+        throw new HttpError(401, "device_expired");
+      }
       return { kind: "terminal" as const, device: terminal };
     }
     throw new HttpError(401, "unauthorized");
@@ -3749,8 +3806,8 @@ export function createApp(deps: Deps) {
   async function scheduleTerminal(terminal: any): Promise<string | null> {
     const nodes = await many<any>(
       db,
-      "SELECT n.*, (SELECT COUNT(*) FROM terminals t WHERE t.node_id = n.id) AS terminals FROM nodes n WHERE n.org_id = ? AND n.status = 'active'",
-      terminal.org_id,
+      "SELECT n.*, (SELECT COUNT(*) FROM terminals t WHERE t.node_id = n.id) AS terminals FROM nodes n WHERE n.org_id = ? AND n.status = 'active' AND (n.expires_at IS NULL OR n.expires_at > ?)",
+      terminal.org_id, now(),
     );
     if (terminal.node_id) {
       const current = nodes.find((n) => n.id === terminal.node_id);
@@ -3852,14 +3909,14 @@ export function createApp(deps: Deps) {
         entry.peers = (
           await many<any>(
             db,
-            "SELECT n.id, n.name, n.public_addrs, x.ip FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.network_id = ? AND n.id != ? AND n.status = 'active'",
-            network.id, device.id,
+            "SELECT n.id, n.name, n.public_addrs, x.ip FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.network_id = ? AND n.id != ? AND n.status = 'active' AND (n.expires_at IS NULL OR n.expires_at > ?)",
+            network.id, device.id, now(),
           )
         ).map((p) => ({ id: p.id, name: p.name, ip: p.ip, endpoints: json(p.public_addrs) }));
         entry.terminals = await many(
           db,
-          "SELECT t.id, t.name, t.public_key, x.ip FROM terminal_networks x JOIN terminals t ON t.id = x.terminal_id WHERE x.network_id = ? AND t.node_id = ? AND t.status = 'active'",
-          network.id, device.id,
+          "SELECT t.id, t.name, t.public_key, x.ip FROM terminal_networks x JOIN terminals t ON t.id = x.terminal_id WHERE x.network_id = ? AND t.node_id = ? AND t.status = 'active' AND (t.expires_at IS NULL OR t.expires_at > ?)",
+          network.id, device.id, now(),
         );
         entry.forwards = await many(
           db,

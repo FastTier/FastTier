@@ -55,11 +55,11 @@ export interface Org { id: string; slug: string; name: string; hidden: boolean; 
 export interface Network { id: string; org_id: string; name: string; cidr: string; topology: string; discovery: boolean; created_at: number; members?: NetworkMember[] }
 export interface NetworkMember { id: string; name: string; kind: 'node' | 'terminal'; ip: string }
 export interface DeviceHealth { disk_encrypted?: boolean; firewall?: boolean; os_version?: string; agent_version?: string; uptime?: number }
-export interface NodeInfo { id: string; name: string; status: string; online: boolean; alerted: boolean; last_seen: number | null; os: string; version: string; public_addrs: string[]; tags: string[]; allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; load: number; wg_port: number; owner_user_id: string | null; key_expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
+export interface NodeInfo { id: string; name: string; status: string; online: boolean; alerted: boolean; last_seen: number | null; os: string; version: string; public_addrs: string[]; tags: string[]; allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; load: number; wg_port: number; owner_user_id: string | null; key_expires_at: number | null; expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
 export interface NodeTemplateConfig { allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; tags: string[] }
 export interface NodeTemplate { id: string; org_id: string; name: string; config: NodeTemplateConfig; created_at: number }
 export interface FileDrop { id: string; name: string; size: number; sha256: string; content_type: string; target_kind: string; target_id: string | null; uploader_user_id: string; downloads: number; created_at: number; expires_at: number }
-export interface TerminalInfo { id: string; user_id: string; name: string; protocol: string; node_id: string | null; status: string; alerted: boolean; last_seen: number | null; key_expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
+export interface TerminalInfo { id: string; user_id: string; name: string; protocol: string; node_id: string | null; status: string; alerted: boolean; last_seen: number | null; key_expires_at: number | null; expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
 export interface Member { id: string; email: string | null; username: string | null; display_name: string; role: string; created_at: number }
 export interface Invitation { id: string; code: string; kind: string; target: string | null; role: string; max_uses: number; used_count: number; expires_at: number | null; created_at: number }
 export interface Route { id: string; cidr: string; mapped_cidr: string | null; kind: string; via_node_id: string; backup_node_id: string | null; approved: boolean; enabled: boolean }
@@ -102,7 +102,7 @@ export interface DnsSd { service: string; instance: string; ptr: string; fqdn: s
 export interface DesktopLink { protocol: 'rdp' | 'vnc'; address: string; uri: string }
 export interface Plugin { id: string; network_id: string; node_id: string; kind: 'wol' | 'printer' | 'desktop' | 'usb'; name: string; config: PluginConfig; enabled: boolean; created_at: number; dns_sd: DnsSd | null; desktop: DesktopLink | null }
 export interface DnsRecord { id: string; name: string; type: string; value: string; ttl: number }
-export interface JoinKey { id: string; label: string; network_ids: string[]; tags: string[]; max_uses: number | null; used_count: number; expires_at: number | null; created_at: number }
+export interface JoinKey { id: string; label: string; network_ids: string[]; tags: string[]; max_uses: number | null; used_count: number; expires_at: number | null; device_ttl: number | null; created_at: number }
 export interface AuditLog { id: string; actor_user_id: string | null; action: string; target_kind: string; target_id: string; detail: Record<string, unknown>; created_at: number }
 export type ResetCycle = { kind: 'never' } | { kind: 'daily' } | { kind: 'weekly'; weekday: number } | { kind: 'monthly'; day: number };
 export type OnExceed = { kind: 'block' } | { kind: 'throttle'; rate_bps: number };
@@ -260,7 +260,7 @@ export const api = {
         setTimeout(() => URL.revokeObjectURL(url), 1000);
     },
     deleteFile: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/files/${id}`),
-    createJoinKey: (org: string, b: { label?: string; network_ids?: string[]; tags?: string[]; max_uses?: number | null; expires_in?: number | null }) =>
+    createJoinKey: (org: string, b: { label?: string; network_ids?: string[]; tags?: string[]; max_uses?: number | null; expires_in?: number | null; device_ttl?: number | null }) =>
         post<{ id: string; key: string }>(`${o(org)}/join-keys`, b),
     deleteJoinKey: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/join-keys/${id}`),
 

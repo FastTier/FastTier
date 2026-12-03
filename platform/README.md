@@ -342,6 +342,18 @@ still running answers 409 `idempotency_in_progress`, and a malformed key
 answers 400 `invalid_idempotency_key`. Requests without a key behave as before.
 The Rust client tags those four calls with a fresh key.
 
+## Temporary devices
+
+A join key may carry `device_ttl` (seconds, 1–2592000) so every node enrolled
+with it lives for that long; managers can also set `expires_in` on any node or
+terminal through its `PATCH` endpoint (`0` or `null` clears it again). An
+expired device answers 401 `device_expired` on its next control request and is
+deleted, releasing its addresses and slots; device lists and the network map
+stop showing it immediately, and `POST /admin/alerts/patrol` sweeps expired
+rows and reports `expired: {node, terminal}` counts. The console shows the
+lifetime on the join key and tags temporary devices in the node and terminal
+lists.
+
 ## Device alerts
 
 `alert_offline_seconds` (0–86400, default 0) turns on the offline patrol. Every
