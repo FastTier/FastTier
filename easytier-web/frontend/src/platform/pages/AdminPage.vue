@@ -8,7 +8,7 @@ import InputText from 'primevue/inputtext';
 import Select from 'primevue/select';
 import Textarea from 'primevue/textarea';
 import ToggleSwitch from 'primevue/toggleswitch';
-import { api, type AddonPayload, type MailMessage, type PlanPayload, type Product, type RedeemCode } from '../api';
+import { api, type AddonPayload, type MailMessage, type PlanPayload, type Product, type RedeemCode, type SmsMessage } from '../api';
 import { can } from '../session';
 import { tr, type MessageKey } from '../i18n';
 import { formatTime, money, useConfirmDelete, useNotify } from '../use';
@@ -23,6 +23,8 @@ const defaults = ref('{}');
 const gateway = ref({ public_url: '', epay_url: '', epay_pid: '', epay_key: '' });
 const mail = ref({ provider: 'capture', from: '', key: '' });
 const oidc = ref({ issuer: '', client_id: '', secret: '', label: '' });
+const sms = ref({ provider: 'capture', url: '', token: '' });
+const smsMessages = ref<SmsMessage[]>([]);
 const messages = ref<MailMessage[]>([]);
 const ready = ref(false);
 const MASK = '********';
@@ -53,14 +55,15 @@ const created = ref('');
 async function load() {
     if (!can.platform()) return;
     try {
-        const [p, s, c, m] = await Promise.all([api.adminProducts(), api.settings(), api.redeemCodes(), api.mail()]);
-        products.value = p.products; codes.value = c.codes; messages.value = m.messages;
+        const [p, s, c, m, x] = await Promise.all([api.adminProducts(), api.settings(), api.redeemCodes(), api.mail(), api.sms()]);
+        products.value = p.products; codes.value = c.codes; messages.value = m.messages; smsMessages.value = x.messages;
         enforce.value = s.settings.billing_enforce === '1';
         registration.value = s.settings.registration ?? 'open';
         defaults.value = s.settings.billing_default_entitlements ?? '{}';
         gateway.value = { public_url: s.settings.public_url ?? '', epay_url: s.settings.epay_url ?? '', epay_pid: s.settings.epay_pid ?? '', epay_key: s.settings.epay_key ?? '' };
         mail.value = { provider: s.settings.mail_provider ?? 'capture', from: s.settings.mail_from ?? '', key: s.settings.resend_key ?? '' };
         oidc.value = { issuer: s.settings.oidc_issuer ?? '', client_id: s.settings.oidc_client_id ?? '', secret: s.settings.oidc_client_secret ?? '', label: s.settings.oidc_label ?? '' };
+        sms.value = { provider: s.settings.sms_provider ?? 'capture', url: s.settings.sms_webhook_url ?? '', token: s.settings.sms_webhook_token ?? '' };
     } catch (error) { notify.fail(error); } finally { ready.value = true; }
 }
 onMounted(load);
@@ -95,6 +98,16 @@ async function saveOidc() {
         if (oidc.value.client_id) await api.saveSetting('oidc_client_id', oidc.value.client_id.trim());
         if (oidc.value.label) await api.saveSetting('oidc_label', oidc.value.label.trim());
         if (oidc.value.secret && oidc.value.secret !== MASK) await api.saveSetting('oidc_client_secret', oidc.value.secret.trim());
+        notify.ok(tr('common.saved'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+async function saveSms() {
+    try {
+        await api.saveSetting('sms_provider', sms.value.provider);
+        if (sms.value.url) await api.saveSetting('sms_webhook_url', sms.value.url.trim());
+        if (sms.value.token && sms.value.token !== MASK) await api.saveSetting('sms_webhook_token', sms.value.token.trim());
         notify.ok(tr('common.saved'));
         await load();
     } catch (error) { notify.fail(error); }
@@ -224,6 +237,22 @@ function removeCode(code: RedeemCode) {
         </section>
 
         <section class="ft-card">
+            <h2>{{ tr('sms.title') }}</h2>
+            <form class="ft-form" style="max-width: 560px" @submit.prevent="saveSms">
+                <div class="ft-field"><label>{{ tr('sms.provider') }}</label>
+                    <Select v-model="sms.provider" :options="['capture', 'webhook']" fluid data-testid="sms-provider">
+                        <template #value="{ value }">{{ tr(`sms.${value}` as MessageKey) }}</template>
+                        <template #option="{ option }">{{ tr(`sms.${option}` as MessageKey) }}</template>
+                    </Select>
+                </div>
+                <div class="ft-field"><label>{{ tr('sms.url') }}</label><InputText v-model="sms.url" placeholder="https://sms.example.com/send" data-testid="sms-url" /></div>
+                <div class="ft-field"><label>{{ tr('sms.token') }}</label><InputText v-model="sms.token" type="password" autocomplete="new-password" data-testid="sms-token" /></div>
+                <small class="ft-muted">{{ tr('sms.hint') }}</small>
+                <div class="ft-row" style="justify-content: flex-end"><Button type="submit" :label="tr('common.save')" data-testid="sms-save" /></div>
+            </form>
+        </section>
+
+        <section class="ft-card">
             <div class="ft-row" style="justify-content: space-between; margin-bottom: 12px">
                 <h2 style="margin: 0">{{ tr('platform.products') }}</h2>
                 <Button icon="pi pi-plus" :label="tr('platform.new_product')" size="small" data-testid="new-product" @click="productDialog = true" />
@@ -266,6 +295,20 @@ function removeCode(code: RedeemCode) {
                 <tbody><tr v-for="item in messages" :key="item.id">
                     <td class="ft-mono">{{ item.to }}</td><td>{{ item.subject }}</td>
                     <td><span class="ft-tag">{{ tr(`mail.${item.provider}` as MessageKey) }}</span></td>
+                    <td class="ft-muted">{{ item.error }}</td>
+                    <td class="ft-muted">{{ formatTime(item.created_at) }}</td>
+                </tr></tbody>
+            </table></div>
+        </section>
+
+        <section class="ft-card">
+            <h2>{{ tr('sms.outbox') }}</h2>
+            <div v-if="!smsMessages.length" class="ft-empty">{{ tr('sms.none') }}</div>
+            <div v-else class="ft-table-wrap"><table class="ft-table" data-testid="sms-outbox">
+                <thead><tr><th>{{ tr('sms.to') }}</th><th>{{ tr('sms.text') }}</th><th>{{ tr('sms.provider') }}</th><th>{{ tr('mail.error') }}</th><th>{{ tr('common.time') }}</th></tr></thead>
+                <tbody><tr v-for="item in smsMessages" :key="item.id">
+                    <td class="ft-mono">{{ item.to }}</td><td>{{ item.body.length > 80 ? `${item.body.slice(0, 80)}…` : item.body }}</td>
+                    <td><span class="ft-tag">{{ tr(`sms.${item.provider}` as MessageKey) }}</span></td>
                     <td class="ft-muted">{{ item.error }}</td>
                     <td class="ft-muted">{{ formatTime(item.created_at) }}</td>
                 </tr></tbody>

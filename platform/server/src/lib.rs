@@ -50,6 +50,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0014_device_health.sql", include_str!("../../migrations/0014_device_health.sql")),
     ("0015_password_reset.sql", include_str!("../../migrations/0015_password_reset.sql")),
     ("0016_oidc.sql", include_str!("../../migrations/0016_oidc.sql")),
+    ("0017_sms.sql", include_str!("../../migrations/0017_sms.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -163,6 +164,7 @@ pub fn router(app: App) -> Router {
         .route("/billing/products", get(bil::public_products))
         .route("/admin/products", get(bil::admin_products).post(bil::create_product))
         .route("/admin/mail", get(account::list_mail))
+        .route("/admin/sms", get(account::list_sms))
         .route("/admin/products/{id}", patch(bil::patch_product))
         .route("/admin/settings", get(bil::get_settings).put(bil::put_setting))
         .route("/admin/orgs/{org}/wallet", post(bil::adjust_wallet))

@@ -89,6 +89,11 @@ function validEmail(value: string): boolean {
     && !domain.includes("..") && !/\s/.test(value);
 }
 
+/** Optional `+`, then 6–20 digits, matching the Rust backend. */
+function validPhone(value: string): boolean {
+  return /^\d{6,20}$/.test(value.startsWith("+") ? value.slice(1) : value);
+}
+
 const b64url = (data: string | Uint8Array | ArrayBuffer): string => {
   const bytes = typeof data === "string" ? new TextEncoder().encode(data)
     : data instanceof Uint8Array ? data : new Uint8Array(data);
@@ -651,6 +656,7 @@ export function createApp(deps: Deps) {
     const target = str(body, "target");
     if ((kind === "email" || kind === "phone") && !target) throw bad("invalid_request", "target is required");
     if (kind === "email" && !validEmail(target!)) throw bad("invalid_email");
+    if (kind === "phone" && !validPhone(target!)) throw bad("invalid_phone");
     const role = (str(body, "role") ?? "member") as Role;
     if (!ROLES.includes(role) || role === "owner") throw bad("invalid_role");
     const maxUses = body.max_uses === undefined ? 1 : Number(body.max_uses);
@@ -664,11 +670,13 @@ export function createApp(deps: Deps) {
       id, org.id, code, kind, target ?? null, role, maxUses, expiresIn > 0 ? now() + expiresIn : null, user.id, now(),
     );
     await audit(org.id, user.id, "invite.create", "invitation", id, { kind, role });
-    if (kind === "email") {
+    if (kind === "email" || kind === "phone") {
       const base = ((await setting("public_url")) ?? "").replace(/\/+$/, "");
       const link = `${base}/#/p/join/${code}`;
       const validity = expiresIn > 0 ? `It expires in ${Math.floor(expiresIn / 86400)} days.` : "It does not expire.";
-      await sendMail(target!, `Join ${org.name} on FastTier`, `You have been invited to join ${org.name} on FastTier as ${role}.\n\nOpen ${link} to accept.\n\n${validity}`);
+      const notice = `You have been invited to join ${org.name} on FastTier as ${role}.\n\nOpen ${link} to accept.\n\n${validity}`;
+      if (kind === "email") await sendMail(target!, `Join ${org.name} on FastTier`, notice);
+      else await sendSms(target!, notice);
     }
     return c.json({ id, code, kind, target: target ?? null, role, max_uses: maxUses, link: `/#/p/join/${code}` }, 201);
   });
@@ -1718,8 +1726,8 @@ export function createApp(deps: Deps) {
   });
 
   // ----------------------------------------------------------------- billing
-  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label"];
-  const SECRET_SETTINGS = ["epay_key", "resend_key", "oidc_client_secret"];
+  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token"];
+  const SECRET_SETTINGS = ["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token"];
   const MASK = "********";
   const cents = (value: unknown, key: string, min = 0) => {
     if (!Number.isInteger(value) || (value as number) < min || (value as number) > 10 ** 12) throw bad("invalid_request", `${key} must be an integer >= ${min}`);
@@ -1759,6 +1767,36 @@ export function createApp(deps: Deps) {
       db,
       "INSERT INTO mail_outbox (id, to_addr, subject, body, provider, error, created_at) VALUES (?,?,?,?,?,?,?)",
       uuid(), to, subject, body, used, error, now(),
+    );
+  }
+
+  /** Records every message in `sms_outbox`; a gateway failure stays on the row. */
+  async function sendSms(to: string, text: string) {
+    let used = (await setting("sms_provider")) ?? "capture";
+    let error = "";
+    if (used === "webhook") {
+      const url = await setting("sms_webhook_url");
+      const token = await setting("sms_webhook_token");
+      if (!url) {
+        used = "capture";
+        error = "sms webhook is not configured";
+      } else {
+        try {
+          const response = await fetch(url, {
+            method: "POST",
+            headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+            body: JSON.stringify({ to, text }),
+          });
+          if (!response.ok) error = `webhook HTTP ${response.status}`;
+        } catch (caught: any) {
+          error = String(caught?.message ?? caught).slice(0, 500);
+        }
+      }
+    }
+    await exec(
+      db,
+      "INSERT INTO sms_outbox (id, to_phone, body, provider, error, created_at) VALUES (?,?,?,?,?,?)",
+      uuid(), to, text, used, error, now(),
     );
   }
 
@@ -1959,6 +1997,18 @@ export function createApp(deps: Deps) {
     });
   });
 
+  api.get("/admin/sms", async (c) => {
+    requireSuper(c);
+    const limit = Math.min(Number(c.req.query("limit") ?? 50) || 50, 200);
+    const rows = await many<any>(db, "SELECT id, to_phone, body, provider, error, created_at FROM sms_outbox ORDER BY created_at DESC, rowid DESC LIMIT ?", limit);
+    return c.json({
+      messages: rows.map((row) => ({
+        id: row.id, to: row.to_phone, body: row.body,
+        provider: row.provider, error: row.error, created_at: row.created_at,
+      })),
+    });
+  });
+
   api.get("/admin/settings", async (c) => {
     requireSuper(c);
     const rows = await many<{ key: string; value: string }>(db, "SELECT key, value FROM settings");
@@ -1976,8 +2026,9 @@ export function createApp(deps: Deps) {
     if (key === "registration" && !["open", "closed", "invite_only"].includes(value)) throw bad("invalid_request", "value");
     if (key === "billing_enforce" && !["0", "1"].includes(value)) throw bad("invalid_request", "value");
     if (key === "billing_default_entitlements") call("pricing.entitlements", { plans: [json(value, null)] });
-    if ((key === "public_url" || key === "epay_url" || key === "oidc_issuer") && !/^https?:\/\/[^\s/]+[^\s]*$/.test(value)) throw bad("invalid_request", "value must be an http(s) URL");
+    if ((key === "public_url" || key === "epay_url" || key === "oidc_issuer" || key === "sms_webhook_url") && !/^https?:\/\/[^\s/]+[^\s]*$/.test(value)) throw bad("invalid_request", "value must be an http(s) URL");
     if (key === "mail_provider" && !["capture", "resend"].includes(value)) throw bad("invalid_request", "value");
+    if (key === "sms_provider" && !["capture", "webhook"].includes(value)) throw bad("invalid_request", "value");
     const secret = SECRET_SETTINGS.includes(key);
     await exec(db, "INSERT INTO settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value);
     await audit(null, user.id, "setting.update", "setting", key, secret ? {} : { value });

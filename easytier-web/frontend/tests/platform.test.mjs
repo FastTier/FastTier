@@ -26,7 +26,7 @@ before(async () => {
     browser = await chromium.launch({ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL || undefined });
     page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     page.on('pageerror', error => errors.push(error.message));
-    page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+    page.on('console', message => { if (message.type() === 'error') errors.push(`${message.text()} ${message.location().url}`.trim()); });
     if (screenshotDir) await mkdir(screenshotDir, { recursive: true });
     await page.addInitScript(() => { try { if (!localStorage.getItem('ft-locale')) localStorage.setItem('ft-locale', 'en'); } catch { /* opaque origin */ } });
 });
@@ -89,6 +89,26 @@ test('creates a join key and an invitation', async () => {
     assert.ok(code.length >= 8);
     await page.keyboard.press('Escape');
     await page.getByRole('dialog').waitFor({ state: 'hidden' });
+
+    await page.locator('[data-testid=new-invite]').click();
+    await page.locator('[data-testid=invite-kind]').click();
+    await page.locator('.p-select-option', { hasText: 'Phone' }).click();
+    await page.getByRole('dialog').locator('.ft-field', { hasText: 'Email or phone' }).locator('input').fill('+8613700137000');
+    await page.getByRole('dialog').getByRole('button', { name: 'Create' }).click();
+    assert.ok((await page.locator('[data-testid=invite-code]').inputValue()).length >= 8);
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+});
+
+test('the platform admin sees the SMS outbox', async () => {
+    await page.goto(`${base}/#/p/admin`);
+    await page.locator('[data-testid=sms-outbox] tr', { hasText: '+8613700137000' }).waitFor({ timeout: 8000 });
+    await page.locator('[data-testid=sms-provider]').waitFor();
+    await page.locator('[data-testid=sms-outbox]').evaluate(element => element.scrollIntoView({ block: 'center' }));
+    await page.waitForTimeout(3000);
+    await shot('admin-sms');
+    await page.locator('[data-testid=sms-provider]').evaluate(element => element.scrollIntoView({ block: 'center' }));
+    await shot('admin-sms-settings');
 });
 
 test('creates an organisation-wide traffic limit', async () => {

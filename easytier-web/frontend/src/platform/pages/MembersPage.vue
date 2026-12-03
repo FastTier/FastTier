@@ -126,7 +126,7 @@ async function copyCode(code: string) {
         </div>
         <form v-else class="ft-form" @submit.prevent="invite">
             <div class="ft-field"><label>{{ tr('members.kind') }}</label>
-                <Select v-model="form.kind" :options="kinds" fluid>
+                <Select v-model="form.kind" :options="kinds" fluid data-testid="invite-kind">
                     <template #value="{ value }">{{ tr(`members.kind_${value}` as MessageKey) }}</template>
                     <template #option="{ option }">{{ tr(`members.kind_${option}` as MessageKey) }}</template>
                 </Select>

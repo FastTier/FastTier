@@ -143,6 +143,68 @@ pub async fn reset_password(State(app): State<App>, bytes: Bytes) -> Out {
     ok(json!({ "ok": true }))
 }
 
+/// A small shape check for a phone number: optional `+`, then 6–20 digits.
+pub(crate) fn is_phone(value: &str) -> bool {
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    (6..=20).contains(&digits.chars().count()) && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+fn http_client() -> Res<reqwest::Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder().timeout(Duration::from_secs(5)).build().map_err(|_| bad("sms_unavailable"))
+}
+
+/// Records every message in `sms_outbox`; a gateway failure stays on the row.
+pub(crate) async fn send_sms(app: &App, to: &str, body: &str) -> Res<()> {
+    let provider = setting(app, "sms_provider").await.unwrap_or_else(|| "capture".into());
+    let mut used = provider.clone();
+    let mut error = String::new();
+    if provider == "webhook" {
+        match setting(app, "sms_webhook_url").await {
+            Some(url) => {
+                let payload = json!({ "to": to, "text": body });
+                let mut request = http_client()?.post(&url).json(&payload);
+                if let Some(token) = setting(app, "sms_webhook_token").await {
+                    request = request.bearer_auth(token);
+                }
+                match request.send().await {
+                    Ok(response) if response.status().is_success() => {}
+                    Ok(response) => error = format!("webhook HTTP {}", response.status().as_u16()),
+                    Err(caught) => error = caught.to_string().chars().take(500).collect(),
+                }
+            }
+            None => {
+                used = "capture".into();
+                error = "sms webhook is not configured".into();
+            }
+        }
+    }
+    run(
+        &app.pool,
+        "INSERT INTO sms_outbox (id, to_phone, body, provider, error, created_at) VALUES (?,?,?,?,?,?)",
+        p![uuid(), to, body, used, &error, now()],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The capture log, newest first; phone invitations land here until delivered.
+pub async fn list_sms(State(app): State<App>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    require_super(&c)?;
+    let limit = q.get("limit").and_then(|v| v.parse::<i64>().ok()).filter(|n| *n > 0).unwrap_or(50).min(200);
+    let rows = all(
+        &app.pool,
+        "SELECT id, to_phone, body, provider, error, created_at FROM sms_outbox ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        p![limit],
+    )
+    .await?;
+    ok(json!({ "messages": rows.into_iter().map(|row| {
+        json!({ "id": row["id"], "to": row["to_phone"], "body": row["body"],
+                "provider": row["provider"], "error": row["error"], "created_at": row["created_at"] })
+    }).collect::<Vec<Value>>() }))
+}
+
 /// The capture inbox, newest first; reset codes live here until delivered.
 pub async fn list_mail(State(app): State<App>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Out {
     let c = ctx(&app, &headers).await?;

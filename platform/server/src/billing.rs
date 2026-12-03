@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use crate::{App, access::*, p, util::*};
 
 const BILLING: &[&str] = &["owner", "admin", "billing_admin"];
-const SETTINGS: &[&str] = &["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label"];
-const SECRET_SETTINGS: &[&str] = &["epay_key", "resend_key", "oidc_client_secret"];
+const SETTINGS: &[&str] = &["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token"];
+const SECRET_SETTINGS: &[&str] = &["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token"];
 const MASK: &str = "********";
 const MAX_MONEY: i64 = 1_000_000_000_000;
 
@@ -266,8 +266,9 @@ pub async fn put_setting(State(app): State<App>, headers: HeaderMap, bytes: Byte
             let parsed: Value = serde_json::from_str(&value).unwrap_or(Value::Null);
             call_domain("pricing.entitlements", json!({ "plans": [parsed] }))?;
         }
-        "public_url" | "epay_url" | "oidc_issuer" if !is_http_url(&value) => return Err(bad("invalid_request").msg("value must be an http(s) URL")),
+        "public_url" | "epay_url" | "oidc_issuer" | "sms_webhook_url" if !is_http_url(&value) => return Err(bad("invalid_request").msg("value must be an http(s) URL")),
         "mail_provider" if !["capture", "resend"].contains(&value.as_str()) => return Err(bad("invalid_request").msg("value")),
+        "sms_provider" if !["capture", "webhook"].contains(&value.as_str()) => return Err(bad("invalid_request").msg("value")),
         _ => {}
     }
     let secret = SECRET_SETTINGS.contains(&key.as_str());

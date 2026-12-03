@@ -92,6 +92,7 @@ export interface DiscoveredOrg { id: string; slug: string; name: string; self_en
 export interface Webhook { id: string; url: string; events: string[]; enabled: boolean; created_at: number }
 export interface WebhookDelivery { id: string; event: string; status: 'ok' | 'failed'; response_code: number | null; error: string; created_at: number }
 export interface MailMessage { id: string; to: string; subject: string; body: string; provider: string; error: string; created_at: number }
+export interface SmsMessage { id: string; to: string; body: string; provider: string; error: string; created_at: number }
 
 const o = (org: string) => `/orgs/${org}`;
 
@@ -212,6 +213,7 @@ export const api = {
         post<{ id: string; code: string; cents: number; max_uses: number }>('/admin/redeem-codes', b),
     deleteRedeemCode: (id: string) => del<{ ok: boolean }>(`/admin/redeem-codes/${id}`),
     mail: (limit = 50) => get<{ messages: MailMessage[] }>(`/admin/mail?limit=${limit}`),
+    sms: (limit = 50) => get<{ messages: SmsMessage[] }>(`/admin/sms?limit=${limit}`),
 
     audit: (org: string, limit = 100) => get<{ logs: AuditLog[] }>(`${o(org)}/audit?limit=${limit}`),
 

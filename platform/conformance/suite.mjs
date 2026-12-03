@@ -406,6 +406,61 @@ describe("single sign-on (OpenID Connect)", () => {
   });
 });
 
+describe("SMS delivery", () => {
+  const received = [];
+  let server;
+  let endpoint;
+
+  before(async () => {
+    server = createServer((request, response) => {
+      let body = "";
+      request.on("data", (chunk) => (body += chunk));
+      request.on("end", () => {
+        received.push({ authorization: request.headers.authorization, body });
+        response.writeHead(204).end();
+      });
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    endpoint = `http://127.0.0.1:${server.address().port}/sms`;
+  });
+
+  after(() => server.close());
+
+  const setting = (key, value) => ok("PUT", "/admin/settings", { token: state.admin, body: { key, value } });
+  const invite = (target) => ok("POST", `/orgs/${state.org}/invitations`, { token: state.admin, body: { kind: "phone", target } }, 201);
+
+  it("validates phone invitations and keeps capture messages in the outbox", async () => {
+    await setting("public_url", "https://fasttier.example.com");
+    await fails("PUT", "/admin/settings", { token: state.admin, body: { key: "sms_provider", value: "carrier-pigeon" } }, 400, "invalid_request");
+    await fails("POST", `/orgs/${state.org}/invitations`, { token: state.admin, body: { kind: "phone", target: "not-a-phone" } }, 400, "invalid_phone");
+    await fails("POST", `/orgs/${state.org}/invitations`, { token: state.admin, body: { kind: "phone", target: "+86 138 0013 8000" } }, 400, "invalid_phone");
+
+    const created = await invite("+8613800138000");
+    await fails("GET", "/admin/sms", { token: state.bob }, 403, "forbidden");
+    const messages = (await ok("GET", "/admin/sms", { token: state.admin })).messages;
+    const message = messages.find((item) => item.to === "+8613800138000");
+    assert.ok(message, JSON.stringify(messages.map((item) => item.to)));
+    assert.equal(message.provider, "capture");
+    assert.ok(message.body.includes(`https://fasttier.example.com/#/p/join/${created.code}`), message.body);
+  });
+
+  it("posts the message to a configured gateway", async () => {
+    for (const [key, value] of [["sms_provider", "webhook"], ["sms_webhook_url", endpoint], ["sms_webhook_token", "sms-secret"]]) {
+      await setting(key, value);
+    }
+    const created = await invite("+8613900139000");
+    assert.equal(received.length, 1);
+    assert.equal(received[0].authorization, "Bearer sms-secret");
+    const payload = JSON.parse(received[0].body);
+    assert.equal(payload.to, "+8613900139000");
+    assert.ok(payload.text.includes(created.code), payload.text);
+
+    const messages = (await ok("GET", "/admin/sms", { token: state.admin })).messages;
+    const message = messages.find((item) => item.to === "+8613900139000");
+    assert.deepEqual([message.provider, message.error], ["webhook", ""]);
+  });
+});
+
 describe("networks, ACL, routes and DNS", () => {
   it("creates networks and rejects overlapping ranges", async () => {
     const n = await ok("POST", `/orgs/${state.org}/networks`, { token: state.bob, body: { name: "office", cidr: "10.144.0.0/24" } }, 201);

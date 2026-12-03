@@ -45,9 +45,10 @@ authenticates like a session token on every endpoint but cannot be logged out;
 
 `POST /orgs/{org}/invitations` creates a `code`, `link`, `email` or `phone`
 invitation; the latter two require `target`, and an email target must look like
-an address or the answer is 400 `invalid_email`. Every invitation returns
-`code` and a `/#/p/join/{code}` link that the console can show. An email
-invitation is also mailed at once through the configured provider, with
+an address (400 `invalid_email`) while a phone target must be digits (400
+`invalid_phone`). Every invitation returns `code` and a `/#/p/join/{code}` link
+that the console can show. An email or phone invitation is also delivered at
+once through the configured provider, with
 `{public_url}/#/p/join/{code}` in the body; a delivery failure is recorded in
 the outbox and does not fail the request. Opening the link as a signed-in user
 accepts the invitation and lands on the overview, and an anonymous visitor is
@@ -190,6 +191,19 @@ it for a session at `exchange`; the frontend returns to the requested page
 afterwards. The callback URL is `{public_url}/api/platform/v1/auth/oidc/callback`,
 so `public_url` must be the address users reach the platform at when it is set
 behind a proxy.
+
+## SMS delivery
+
+A `phone` invitation mails nothing: it sends the same join link as an SMS once
+the target passes the shape check (optional `+`, then 6–20 digits, otherwise
+400 `invalid_phone`). `sms_provider` is `capture` by default — the message is
+only recorded — or `webhook`, which posts `{to, text}` as JSON to
+`sms_webhook_url` with `sms_webhook_token` as a Bearer token when set.
+
+Every message lands in `sms_outbox` with its provider and error, and
+`GET /admin/sms` (super admin) lists the newest first; the platform admin page
+shows the same list next to the mail outbox. A failing gateway records the
+error but does not fail the invitation, so the code and link are still usable.
 
 ## Access gateway
 
