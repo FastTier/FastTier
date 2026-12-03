@@ -91,6 +91,7 @@ export interface Acl { default_action: 'allow' | 'deny'; rules: unknown[] }
 export interface DiscoveredOrg { id: string; slug: string; name: string; self_enroll: boolean; allow_pending: boolean }
 export interface Webhook { id: string; url: string; events: string[]; enabled: boolean; created_at: number }
 export interface WebhookDelivery { id: string; event: string; status: 'ok' | 'failed'; response_code: number | null; error: string; created_at: number }
+export interface MailMessage { id: string; to: string; subject: string; body: string; provider: string; error: string; created_at: number }
 
 const o = (org: string) => `/orgs/${org}`;
 
@@ -101,6 +102,8 @@ export const api = {
     totpSetup: () => post<{ secret: string; otpauth_url: string }>('/auth/totp/setup'),
     totpEnable: (code: string) => post<{ ok: boolean }>('/auth/totp/enable', { code }),
     totpDisable: (password: string) => post<{ ok: boolean }>('/auth/totp/disable', { password }),
+    forgotPassword: (email: string) => post<{ ok: boolean }>('/auth/password/forgot', { email }),
+    resetPassword: (b: { email: string; code: string; password: string }) => post<{ ok: boolean }>('/auth/password/reset', b),
     tokens: () => get<{ tokens: ApiToken[] }>('/auth/tokens'),
     createToken: (b: { name: string; expires_in?: number }) => post<{ id: string; token: string; prefix: string }>('/auth/tokens', b),
     deleteToken: (id: string) => del<{ ok: boolean }>(`/auth/tokens/${id}`),
@@ -205,6 +208,7 @@ export const api = {
     createRedeemCode: (b: { cents: number; max_uses?: number; expires_in?: number; code?: string; note?: string }) =>
         post<{ id: string; code: string; cents: number; max_uses: number }>('/admin/redeem-codes', b),
     deleteRedeemCode: (id: string) => del<{ ok: boolean }>(`/admin/redeem-codes/${id}`),
+    mail: (limit = 50) => get<{ messages: MailMessage[] }>(`/admin/mail?limit=${limit}`),
 
     audit: (org: string, limit = 100) => get<{ logs: AuditLog[] }>(`${o(org)}/audit?limit=${limit}`),
 

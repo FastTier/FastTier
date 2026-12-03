@@ -8,7 +8,7 @@ import InputText from 'primevue/inputtext';
 import Select from 'primevue/select';
 import Textarea from 'primevue/textarea';
 import ToggleSwitch from 'primevue/toggleswitch';
-import { api, type AddonPayload, type PlanPayload, type Product, type RedeemCode } from '../api';
+import { api, type AddonPayload, type MailMessage, type PlanPayload, type Product, type RedeemCode } from '../api';
 import { can } from '../session';
 import { tr, type MessageKey } from '../i18n';
 import { formatTime, money, useConfirmDelete, useNotify } from '../use';
@@ -21,6 +21,8 @@ const enforce = ref(false);
 const registration = ref('open');
 const defaults = ref('{}');
 const gateway = ref({ public_url: '', epay_url: '', epay_pid: '', epay_key: '' });
+const mail = ref({ provider: 'capture', from: '', key: '' });
+const messages = ref<MailMessage[]>([]);
 const ready = ref(false);
 const MASK = '********';
 const productDialog = ref(false);
@@ -50,12 +52,13 @@ const created = ref('');
 async function load() {
     if (!can.platform()) return;
     try {
-        const [p, s, c] = await Promise.all([api.adminProducts(), api.settings(), api.redeemCodes()]);
-        products.value = p.products; codes.value = c.codes;
+        const [p, s, c, m] = await Promise.all([api.adminProducts(), api.settings(), api.redeemCodes(), api.mail()]);
+        products.value = p.products; codes.value = c.codes; messages.value = m.messages;
         enforce.value = s.settings.billing_enforce === '1';
         registration.value = s.settings.registration ?? 'open';
         defaults.value = s.settings.billing_default_entitlements ?? '{}';
         gateway.value = { public_url: s.settings.public_url ?? '', epay_url: s.settings.epay_url ?? '', epay_pid: s.settings.epay_pid ?? '', epay_key: s.settings.epay_key ?? '' };
+        mail.value = { provider: s.settings.mail_provider ?? 'capture', from: s.settings.mail_from ?? '', key: s.settings.resend_key ?? '' };
     } catch (error) { notify.fail(error); } finally { ready.value = true; }
 }
 onMounted(load);
@@ -72,6 +75,16 @@ async function saveGateway() {
 
 async function setSetting(key: string, value: string) {
     try { await api.saveSetting(key, value); notify.ok(tr('common.saved')); } catch (error) { notify.fail(error); await load(); }
+}
+
+async function saveMail() {
+    try {
+        await api.saveSetting('mail_provider', mail.value.provider);
+        if (mail.value.from) await api.saveSetting('mail_from', mail.value.from.trim());
+        if (mail.value.key && mail.value.key !== MASK) await api.saveSetting('resend_key', mail.value.key.trim());
+        notify.ok(tr('common.saved'));
+        await load();
+    } catch (error) { notify.fail(error); }
 }
 
 function planPayload(): PlanPayload {
@@ -170,6 +183,22 @@ function removeCode(code: RedeemCode) {
         </section>
 
         <section class="ft-card">
+            <h2>{{ tr('mail.title') }}</h2>
+            <form class="ft-form" style="max-width: 560px" @submit.prevent="saveMail">
+                <div class="ft-field"><label>{{ tr('mail.provider') }}</label>
+                    <Select v-model="mail.provider" :options="['capture', 'resend']" fluid data-testid="mail-provider">
+                        <template #value="{ value }">{{ tr(`mail.${value}` as MessageKey) }}</template>
+                        <template #option="{ option }">{{ tr(`mail.${option}` as MessageKey) }}</template>
+                    </Select>
+                </div>
+                <div class="ft-field"><label>{{ tr('mail.from') }}</label><InputText v-model="mail.from" placeholder="FastTier <no-reply@example.com>" data-testid="mail-from" /></div>
+                <div class="ft-field"><label>{{ tr('mail.key') }}</label><InputText v-model="mail.key" type="password" autocomplete="new-password" data-testid="mail-key" /></div>
+                <small class="ft-muted">{{ tr('mail.capture_hint') }}</small>
+                <div class="ft-row" style="justify-content: flex-end"><Button type="submit" :label="tr('common.save')" data-testid="mail-save" /></div>
+            </form>
+        </section>
+
+        <section class="ft-card">
             <div class="ft-row" style="justify-content: space-between; margin-bottom: 12px">
                 <h2 style="margin: 0">{{ tr('platform.products') }}</h2>
                 <Button icon="pi pi-plus" :label="tr('platform.new_product')" size="small" data-testid="new-product" @click="productDialog = true" />
@@ -200,6 +229,20 @@ function removeCode(code: RedeemCode) {
                     <td class="ft-muted">{{ code.expires_at ? formatTime(code.expires_at) : tr('billing.forever') }}</td>
                     <td class="ft-muted">{{ code.note }}</td>
                     <td><Button icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removeCode(code)" /></td>
+                </tr></tbody>
+            </table></div>
+        </section>
+
+        <section class="ft-card">
+            <h2>{{ tr('mail.outbox') }}</h2>
+            <div v-if="!messages.length" class="ft-empty">{{ tr('mail.none') }}</div>
+            <div v-else class="ft-table-wrap"><table class="ft-table" data-testid="mail-outbox">
+                <thead><tr><th>{{ tr('mail.to') }}</th><th>{{ tr('mail.subject') }}</th><th>{{ tr('mail.provider') }}</th><th>{{ tr('mail.error') }}</th><th>{{ tr('common.time') }}</th></tr></thead>
+                <tbody><tr v-for="item in messages" :key="item.id">
+                    <td class="ft-mono">{{ item.to }}</td><td>{{ item.subject }}</td>
+                    <td><span class="ft-tag">{{ tr(`mail.${item.provider}` as MessageKey) }}</span></td>
+                    <td class="ft-muted">{{ item.error }}</td>
+                    <td class="ft-muted">{{ formatTime(item.created_at) }}</td>
                 </tr></tbody>
             </table></div>
         </section>

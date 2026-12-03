@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use crate::{App, access::*, p, util::*};
 
 const BILLING: &[&str] = &["owner", "admin", "billing_admin"];
-const SETTINGS: &[&str] = &["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key"];
-const SECRET_SETTINGS: &[&str] = &["epay_key"];
+const SETTINGS: &[&str] = &["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key"];
+const SECRET_SETTINGS: &[&str] = &["epay_key", "resend_key"];
 const MASK: &str = "********";
 const MAX_MONEY: i64 = 1_000_000_000_000;
 
@@ -27,7 +27,7 @@ fn opt_cents(b: &Value, key: &str, default: i64, min: i64) -> Res<i64> {
     if b[key].is_null() { Ok(default) } else { cents(&b[key], key, min) }
 }
 
-fn require_super(c: &Ctx) -> Res<&Value> {
+pub(crate) fn require_super(c: &Ctx) -> Res<&Value> {
     let user = c.user()?;
     if i(user, "is_super_admin") == 0 {
         return Err(forbidden("forbidden"));
@@ -267,6 +267,7 @@ pub async fn put_setting(State(app): State<App>, headers: HeaderMap, bytes: Byte
             call_domain("pricing.entitlements", json!({ "plans": [parsed] }))?;
         }
         "public_url" | "epay_url" if !is_http_url(&value) => return Err(bad("invalid_request").msg("value must be an http(s) URL")),
+        "mail_provider" if !["capture", "resend"].contains(&value.as_str()) => return Err(bad("invalid_request").msg("value")),
         _ => {}
     }
     let secret = SECRET_SETTINGS.contains(&key.as_str());

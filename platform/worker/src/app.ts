@@ -80,6 +80,15 @@ function str(body: any, key: string, opts: { required?: boolean; max?: number } 
   return value;
 }
 
+/** Same shape rule as the Rust backend: one `@`, a dotted domain, no whitespace. */
+function validEmail(value: string): boolean {
+  const at = value.indexOf("@");
+  if (at <= 0 || at !== value.lastIndexOf("@")) return false;
+  const domain = value.slice(at + 1);
+  return domain.includes(".") && !domain.startsWith(".") && !domain.endsWith(".")
+    && !domain.includes("..") && !/\s/.test(value);
+}
+
 function flag(body: any, key: string): number | undefined {
   const value = body?.[key];
   if (value === undefined) return undefined;
@@ -294,6 +303,49 @@ export function createApp(deps: Deps) {
     const res = await exec(db, "DELETE FROM api_tokens WHERE id = ? AND user_id = ?", c.req.param("id"), user.id);
     if (!res.meta.changes) throw notFound();
     await audit(null, user.id, "token.delete", "api_token", c.req.param("id"));
+    return c.json({ ok: true });
+  });
+
+  api.post("/auth/password/forgot", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const email = str(body, "email", { required: true, max: 256 })!.toLowerCase();
+    if (!validEmail(email)) throw bad("invalid_email");
+    const user = await one<any>(db, "SELECT * FROM users WHERE email = ? AND status = 'active'", email);
+    if (user) {
+      const recent = await one<any>(db, "SELECT * FROM password_resets WHERE user_id = ? ORDER BY created_at DESC LIMIT 1", user.id);
+      if (!recent || recent.created_at <= now() - 60) {
+        await exec(db, "UPDATE password_resets SET used_at = ? WHERE user_id = ? AND used_at IS NULL", now(), user.id);
+        const random = new DataView(crypto.getRandomValues(new Uint8Array(4)).buffer).getUint32(0);
+        const code = String(random % 1_000_000).padStart(6, "0");
+        await exec(
+          db,
+          "INSERT INTO password_resets (id, user_id, code_hash, attempts, expires_at, created_at) VALUES (?,?,?,0,?,?)",
+          uuid(), user.id, await hashPassword(code), now() + 900, now(),
+        );
+        await sendMail(email, "FastTier password reset code", `Your FastTier verification code is ${code}. It expires in 15 minutes.`);
+      }
+    }
+    return c.json({ ok: true });
+  });
+
+  api.post("/auth/password/reset", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const email = str(body, "email", { required: true, max: 256 })!.toLowerCase();
+    const code = str(body, "code", { required: true, max: 16 })!;
+    const password = str(body, "password", { required: true, max: 256 })!;
+    if (password.length < 8) throw bad("weak_password", "password must be at least 8 characters");
+    const user = await one<any>(db, "SELECT * FROM users WHERE email = ? AND status = 'active'", email);
+    if (!user) throw bad("invalid_code");
+    const reset = await one<any>(db, "SELECT * FROM password_resets WHERE user_id = ? AND used_at IS NULL ORDER BY created_at DESC LIMIT 1", user.id);
+    if (!reset || reset.attempts >= 5 || reset.expires_at < now()) throw bad("invalid_code");
+    if (!(await verifyPassword(code, reset.code_hash))) {
+      await exec(db, "UPDATE password_resets SET attempts = attempts + 1 WHERE id = ?", reset.id);
+      throw bad("invalid_code");
+    }
+    await exec(db, "UPDATE password_resets SET used_at = ? WHERE id = ?", now(), reset.id);
+    await exec(db, "UPDATE users SET password_hash = ? WHERE id = ?", await hashPassword(password), user.id);
+    await exec(db, "DELETE FROM sessions WHERE user_id = ?", user.id);
+    await audit(null, user.id, "auth.password_reset", "user", user.id);
     return c.json({ ok: true });
   });
 
@@ -1542,8 +1594,8 @@ export function createApp(deps: Deps) {
   });
 
   // ----------------------------------------------------------------- billing
-  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key"];
-  const SECRET_SETTINGS = ["epay_key"];
+  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key"];
+  const SECRET_SETTINGS = ["epay_key", "resend_key"];
   const MASK = "********";
   const cents = (value: unknown, key: string, min = 0) => {
     if (!Number.isInteger(value) || (value as number) < min || (value as number) > 10 ** 12) throw bad("invalid_request", `${key} must be an integer >= ${min}`);
@@ -1555,6 +1607,36 @@ export function createApp(deps: Deps) {
     return user;
   };
   const setting = async (key: string) => (await one<{ value: string }>(db, "SELECT value FROM settings WHERE key = ?", key))?.value ?? null;
+
+  /** Records every message in `mail_outbox`; delivery failures stay on the row. */
+  async function sendMail(to: string, subject: string, body: string) {
+    let used = (await setting("mail_provider")) ?? "capture";
+    let error = "";
+    if (used === "resend") {
+      const key = await setting("resend_key");
+      const from = await setting("mail_from");
+      if (!key || !from) {
+        used = "capture";
+        error = "resend is not configured";
+      } else {
+        try {
+          const response = await fetch("https://api.resend.com/emails", {
+            method: "POST",
+            headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+            body: JSON.stringify({ from, to: [to], subject, text: body }),
+          });
+          if (!response.ok) error = `resend HTTP ${response.status}`;
+        } catch (caught: any) {
+          error = String(caught?.message ?? caught).slice(0, 500);
+        }
+      }
+    }
+    await exec(
+      db,
+      "INSERT INTO mail_outbox (id, to_addr, subject, body, provider, error, created_at) VALUES (?,?,?,?,?,?,?)",
+      uuid(), to, subject, body, used, error, now(),
+    );
+  }
 
   /** Plans, add-ons and the free-tier default merged into one set of quotas. */
   async function entitlementsOf(orgId: string): Promise<Record<string, any>> {
@@ -1663,6 +1745,18 @@ export function createApp(deps: Deps) {
     return c.json(productView((await one(db, "SELECT * FROM products WHERE id = ?", product.id))!));
   });
 
+  api.get("/admin/mail", async (c) => {
+    requireSuper(c);
+    const limit = Math.min(Number(c.req.query("limit") ?? 50) || 50, 200);
+    const rows = await many<any>(db, "SELECT id, to_addr, subject, body, provider, error, created_at FROM mail_outbox ORDER BY created_at DESC, rowid DESC LIMIT ?", limit);
+    return c.json({
+      messages: rows.map((row) => ({
+        id: row.id, to: row.to_addr, subject: row.subject, body: row.body,
+        provider: row.provider, error: row.error, created_at: row.created_at,
+      })),
+    });
+  });
+
   api.get("/admin/settings", async (c) => {
     requireSuper(c);
     const rows = await many<{ key: string; value: string }>(db, "SELECT key, value FROM settings");
@@ -1681,6 +1775,7 @@ export function createApp(deps: Deps) {
     if (key === "billing_enforce" && !["0", "1"].includes(value)) throw bad("invalid_request", "value");
     if (key === "billing_default_entitlements") call("pricing.entitlements", { plans: [json(value, null)] });
     if ((key === "public_url" || key === "epay_url") && !/^https?:\/\/[^\s/]+[^\s]*$/.test(value)) throw bad("invalid_request", "value must be an http(s) URL");
+    if (key === "mail_provider" && !["capture", "resend"].includes(value)) throw bad("invalid_request", "value");
     const secret = SECRET_SETTINGS.includes(key);
     await exec(db, "INSERT INTO settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value);
     await audit(null, user.id, "setting.update", "setting", key, secret ? {} : { value });

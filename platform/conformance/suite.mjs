@@ -224,6 +224,44 @@ describe("personal API tokens", () => {
   });
 });
 
+describe("password recovery", () => {
+  const email = "recover@example.com";
+
+  it("mails a code without revealing whether the address exists", async () => {
+    await fails("POST", "/auth/password/forgot", { body: { email: "not-an-email" } }, 400, "invalid_email");
+    await fails("POST", "/auth/password/forgot", { body: { email: "two@@example.com" } }, 400, "invalid_email");
+    await fails("POST", "/auth/password/forgot", { body: { email: "dots@example..com" } }, 400, "invalid_email");
+    await fails("POST", "/auth/password/forgot", { body: { email: "spaces@example .com" } }, 400, "invalid_email");
+    await ok("POST", "/auth/password/forgot", { body: { email: "nobody@example.com" } });
+    await fails("PUT", "/admin/settings", { token: state.admin, body: { key: "mail_provider", value: "pigeon" } }, 400, "invalid_request");
+
+    const user = await ok("POST", "/auth/register", { body: { email, password: "old-password-1" } }, 201);
+    await fails("GET", "/admin/mail", { token: user.token }, 403, "forbidden");
+    await ok("POST", "/auth/password/forgot", { body: { email: email.toUpperCase() } });
+
+    const messages = (await ok("GET", "/admin/mail", { token: state.admin })).messages;
+    const mail = messages.find((item) => item.to === email);
+    assert.ok(mail, JSON.stringify(messages.map((item) => item.to)));
+    assert.equal(mail.provider, "capture");
+    const code = mail.body.match(/\b\d{6}\b/)?.[0];
+    assert.ok(code, mail.body);
+    state.recovery = { email, code, token: user.token };
+  });
+
+  it("resets the password once and signs the old session out", async () => {
+    const { email, code, token } = state.recovery;
+    const wrong = code === "000000" ? "111111" : "000000";
+    await fails("POST", "/auth/password/reset", { body: { email, code: wrong, password: "new-password-1" } }, 400, "invalid_code");
+    await fails("POST", "/auth/password/reset", { body: { email, code, password: "short" } }, 400, "weak_password");
+    await ok("POST", "/auth/password/reset", { body: { email, code, password: "new-password-1" } });
+    await fails("POST", "/auth/login", { body: { identifier: email, password: "old-password-1" } }, 401, "invalid_credentials");
+    const fresh = await ok("POST", "/auth/login", { body: { identifier: email, password: "new-password-1" } });
+    assert.ok(fresh.token);
+    await fails("GET", "/me", { token }, 401);
+    await fails("POST", "/auth/password/reset", { body: { email, code, password: "another-password-1" } }, 400, "invalid_code");
+  });
+});
+
 describe("networks, ACL, routes and DNS", () => {
   it("creates networks and rejects overlapping ranges", async () => {
     const n = await ok("POST", `/orgs/${state.org}/networks`, { token: state.bob, body: { name: "office", cidr: "10.144.0.0/24" } }, 201);

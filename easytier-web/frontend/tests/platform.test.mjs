@@ -686,6 +686,59 @@ test('an admin issues an API token and revokes it', async () => {
     await page.keyboard.press('Escape');
 });
 
+test('a user recovers a forgotten password from the console', async () => {
+    const email = `recover-${suffix}@example.com`;
+    const registered = await fetch(`${base}/api/platform/v1/auth/register`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email, password: 'forgotten-password-1' }),
+    });
+    assert.equal(registered.status, 201);
+
+    const guest = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    try {
+        await guest.addInitScript(() => { try { localStorage.setItem('ft-locale', 'en'); } catch { /* opaque origin */ } });
+        await guest.goto(`${base}/#/p/login`);
+        await guest.locator('[data-testid=forgot-link]').click();
+        await guest.locator('[data-testid=forgot-email]').fill(email);
+        await guest.locator('[data-testid=forgot-send]').click();
+        await guest.locator('[data-testid=reset-code]').waitFor({ timeout: 8000 });
+
+        const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
+        const mail = await page.evaluate(async (bearer) => {
+            const response = await fetch('/api/platform/v1/admin/mail', { headers: { authorization: `Bearer ${bearer}` } });
+            return response.json();
+        }, token);
+        const body = mail.messages.find(message => message.to === email)?.body;
+        assert.ok(body, JSON.stringify(mail.messages.map(message => message.to)));
+        const code = body.match(/\b\d{6}\b/)?.[0];
+        assert.ok(code, body);
+
+        await guest.locator('[data-testid=reset-code]').fill(code);
+        await guest.locator('[data-testid=reset-password] input').fill('recovered-password-1');
+        await guest.locator('[data-testid=reset-submit]').click();
+        await guest.locator('input[autocomplete=username]').fill(email);
+        await guest.locator('input[type=password]').fill('recovered-password-1');
+        await guest.getByRole('button', { name: 'Sign in' }).click();
+        await guest.waitForURL(/#\/p$/, { timeout: 10000 });
+        if (screenshotDir) await guest.screenshot({ path: `${screenshotDir}/password-recovery.png` });
+
+        // The super admin sees the mailed code in the outbox.
+        await page.goto(`${base}/#/p/admin`);
+        await page.locator('[data-testid=mail-outbox] tr', { hasText: email }).waitFor({ timeout: 8000 });
+        await page.locator('[data-testid=mail-provider]').waitFor();
+        await page.locator('[data-testid=mail-outbox]').scrollIntoViewIfNeeded();
+        await page.waitForTimeout(300);
+        await shot('admin-mail');
+
+        // The old password and the used code are both spent.
+        const replay = await fetch(`${base}/api/platform/v1/auth/password/reset`, {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ email, code, password: 'another-password-1' }),
+        });
+        assert.equal(replay.status, 400);
+    } finally { await guest.close(); }
+});
+
 test('collapsing the sidebar keeps two-character labels', async () => {
     await page.goto(`${base}/#/p`);
     await page.locator('[data-nav=collapse]').click();

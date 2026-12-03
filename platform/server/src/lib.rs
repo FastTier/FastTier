@@ -14,6 +14,7 @@ use sqlx::{
 use std::str::FromStr;
 
 mod access;
+mod account;
 mod auth_orgs;
 mod billing;
 mod control;
@@ -46,6 +47,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0012_webhooks.sql", include_str!("../../migrations/0012_webhooks.sql")),
     ("0013_device_keys.sql", include_str!("../../migrations/0013_device_keys.sql")),
     ("0014_device_health.sql", include_str!("../../migrations/0014_device_health.sql")),
+    ("0015_password_reset.sql", include_str!("../../migrations/0015_password_reset.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -102,6 +104,8 @@ pub fn router(app: App) -> Router {
         .route("/auth/totp/disable", post(a::totp_disable))
         .route("/auth/tokens", get(a::list_tokens).post(a::create_token))
         .route("/auth/tokens/{id}", delete(a::delete_token))
+        .route("/auth/password/forgot", post(account::forgot_password))
+        .route("/auth/password/reset", post(account::reset_password))
         .route("/me", get(a::me))
         .route("/orgs/discover", get(a::discover))
         .route("/orgs", post(a::create_org))
@@ -152,6 +156,7 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/usage", get(lim::usage))
         .route("/billing/products", get(bil::public_products))
         .route("/admin/products", get(bil::admin_products).post(bil::create_product))
+        .route("/admin/mail", get(account::list_mail))
         .route("/admin/products/{id}", patch(bil::patch_product))
         .route("/admin/settings", get(bil::get_settings).put(bil::put_setting))
         .route("/admin/orgs/{org}/wallet", post(bil::adjust_wallet))

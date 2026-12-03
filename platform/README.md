@@ -126,6 +126,31 @@ record the outcome (`ok`/`failed`, response code, error) for the deliveries
 view; `POST …/test` sends a `test` event synchronously and reports the answer.
 The console has a Webhooks page for the same operations.
 
+## Password recovery and mail
+
+```
+POST /auth/password/forgot          {email}
+POST /auth/password/reset           {email, code, password}
+GET  /admin/mail?limit=50           super admin only
+```
+
+`forgot` always answers `{ok: true}` for a well-formed address, whether or not
+an account exists, and a malformed address answers 400 `invalid_email`. A
+registered account receives a six-digit code, valid for fifteen minutes with at
+most five attempts; asking again within sixty seconds is a no-op. A successful
+reset spends the code, replaces the password hash and deletes every session of
+that user, so other devices must sign in again. The console's sign-in page has
+a "Forgot password?" flow for the same calls.
+
+Mail goes through the platform setting `mail_provider` (`capture` by default, or
+`resend`). `capture` sends nothing and leaves the message in the outbox;
+`resend` posts to the Resend API using `mail_from` and the secret `resend_key`.
+Every message — including a failed delivery and its error — is stored in
+`mail_outbox` and listed on the platform admin page, so a misconfigured provider
+is visible instead of silently dropping codes. The console lists the same
+outbox under the mail settings, with the provider and delivery error of each
+message.
+
 ## Access gateway
 
 An application published on a network is served by the node named as its
