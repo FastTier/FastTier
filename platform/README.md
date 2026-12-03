@@ -151,7 +151,9 @@ Every report is also folded into `traffic_hourly`, one row per scope and clock
 hour. `GET /orgs/{org}/traffic?hours=24` (1–168) returns a zero-filled hourly
 series for the organisation plus the ten busiest networks, nodes and terminals in
 that window, so the console can chart it without scanning raw reports. The
-patrol removes rows older than 30 days.
+patrol removes rows older than 30 days. The Overview page turns the same series
+into a board: 24-hour sent/received/total traffic, a bar per hour, the busiest
+networks, and online/attention counts for nodes and terminals.
 
 ## Billing and payments
 

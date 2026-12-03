@@ -134,6 +134,43 @@ test('the usage page charts the traffic window', async () => {
     await page.waitForFunction(() => document.querySelector('[data-testid=traffic-hours]')?.textContent?.includes('Last 6 h'), undefined, { timeout: 5000 });
 });
 
+test('the overview board combines traffic and device health', async () => {
+    const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
+    const call = async (method, path, body) => {
+        const response = await fetch(`${base}/api/platform/v1${path}`, {
+            method,
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        assert.ok(response.ok, `${method} ${path} -> ${response.status}`);
+        return response.status === 204 ? null : response.json();
+    };
+    const org = (await call('GET', '/me')).orgs[0].id;
+    const network = (await call('GET', `/orgs/${org}/networks`)).networks[0];
+    const key = await call('POST', `/orgs/${org}/join-keys`, { label: 'board', network_ids: [network.id], max_uses: 1 });
+    const node = await call('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'board-node' });
+    await fetch(`${base}/api/platform/v1/control/v2/report`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${node.device_token}` },
+        body: JSON.stringify({ usage: { up: 12_000_000, down: 34_000_000, networks: { [network.id]: { up: 9_000_000, down: 30_000_000 } } } }),
+    });
+
+    await page.goto(`${base}/#/p`);
+    await page.reload();
+    const traffic = page.locator('[data-testid=overview-traffic]');
+    await traffic.waitFor();
+    await traffic.getByText('24-hour traffic').waitFor();
+    await traffic.locator('[data-stat=traffic-total]').getByText('46.0 MB').waitFor();
+    await traffic.getByText(network.name, { exact: true }).first().waitFor();
+    assert.equal(await traffic.locator('div[title]').count(), 24, 'the board charts the whole day');
+    const health = page.locator('[data-testid=overview-health]');
+    await health.waitFor();
+    await health.getByText('Device health').waitFor();
+    await page.waitForTimeout(300);
+    await shot('overview-board');
+    await call('DELETE', `/orgs/${org}/nodes/${node.device_id}`);
+});
+
 test('the super admin sells a plan and an organisation buys it with a redeem code', async () => {
     await page.locator('[data-nav=p-admin]').click();
     await page.locator('[data-testid=new-product]').click();
