@@ -15,6 +15,7 @@ import WebhooksPage from './pages/WebhooksPage.vue';
 import OrgSettingsPage from './pages/OrgSettingsPage.vue';
 import OrgsPage from './pages/OrgsPage.vue';
 import GatewaySigninPage from './pages/GatewaySigninPage.vue';
+import JoinPage from './pages/JoinPage.vue';
 import { applyAppearance, clearAppearance } from './theme';
 import { refreshSession, session } from './session';
 import { setUnauthorizedHandler } from './api';
@@ -39,6 +40,7 @@ export const platformRoutes: RouteRecordRaw[] = [
             { path: 'webhooks', name: 'p-webhooks', component: WebhooksPage },
             { path: 'organization', name: 'p-org', component: OrgSettingsPage },
             { path: 'organizations', name: 'p-orgs', component: OrgsPage },
+            { path: 'join/:code', name: 'p-join', component: JoinPage },
         ],
     },
 ];

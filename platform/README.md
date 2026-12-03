@@ -43,6 +43,16 @@ in `domain/`, so both backends agree.
 authenticates like a session token on every endpoint but cannot be logged out;
 `DELETE /auth/tokens/{id}` revokes it.
 
+`POST /orgs/{org}/invitations` creates a `code`, `link`, `email` or `phone`
+invitation; the latter two require `target`, and an email target must look like
+an address or the answer is 400 `invalid_email`. Every invitation returns
+`code` and a `/#/p/join/{code}` link that the console can show. An email
+invitation is also mailed at once through the configured provider, with
+`{public_url}/#/p/join/{code}` in the body; a delivery failure is recorded in
+the outbox and does not fail the request. Opening the link as a signed-in user
+accepts the invitation and lands on the overview, and an anonymous visitor is
+sent to sign in first and then returned to the same link.
+
 ## Command line
 
 `easytier-cli platform login --control-url … --org-id … --identifier … --password …`

@@ -137,11 +137,24 @@ describe("organizations, members and invitations", () => {
 
   it("registration can require an invitation", async () => {
     const invite = await ok("POST", `/orgs/${state.org}/invitations`, { token: state.admin, body: { kind: "link", max_uses: 5 } }, 201);
-    assert.match(invite.link, /^\/join\//);
+    assert.match(invite.link, /^\/#\/p\/join\//);
     const joined = await ok("POST", "/auth/register", { body: { username: "dave", password: "dave-password-1", invite_code: invite.code } }, 201);
     const me = await ok("GET", "/me", { token: joined.token });
     assert.deepEqual(me.orgs.map((o) => o.slug), ["acme"]);
     await fails("POST", "/auth/register", { body: { username: "erin", password: "erin-password-1", invite_code: "bogus" } }, 400, "invalid_invite");
+  });
+
+  it("mails an email invitation with a deep link", async () => {
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "public_url", value: "https://fasttier.example.com" } });
+    await fails("POST", `/orgs/${state.org}/invitations`, { token: state.admin, body: { kind: "email", target: "not-an-email" } }, 400, "invalid_email");
+    const invite = await ok("POST", `/orgs/${state.org}/invitations`, { token: state.admin, body: { kind: "email", target: "invitee@example.com" } }, 201);
+    assert.match(invite.link, /^\/#\/p\/join\//);
+
+    const messages = (await ok("GET", "/admin/mail", { token: state.admin })).messages;
+    const mail = messages.find((message) => message.to === "invitee@example.com");
+    assert.ok(mail, JSON.stringify(messages.map((message) => message.to)));
+    assert.match(mail.subject, /Acme/);
+    assert.ok(mail.body.includes(`https://fasttier.example.com/#/p/join/${invite.code}`), mail.body);
   });
 });
 

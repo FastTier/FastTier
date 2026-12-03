@@ -458,6 +458,9 @@ pub async fn create_invitation(State(app): State<App>, headers: HeaderMap, Path(
     if (kind == "email" || kind == "phone") && target.is_none() {
         return Err(bad("invalid_request").msg("target is required"));
     }
+    if kind == "email" && !crate::account::is_email(target.as_deref().unwrap_or_default()) {
+        return Err(bad("invalid_email"));
+    }
     let role = str_opt(&b, "role", 64)?.unwrap_or_else(|| "member".into());
     if !ROLES.contains(&role.as_str()) || role == "owner" {
         return Err(bad("invalid_role"));
@@ -475,7 +478,18 @@ pub async fn create_invitation(State(app): State<App>, headers: HeaderMap, Path(
     )
     .await?;
     audit(&app, Some(&org_id), Some(s(&a.user, "id")), "invite.create", "invitation", &id, json!({ "kind": kind, "role": role })).await?;
-    created(json!({ "id": id, "code": code, "kind": kind, "target": target, "role": role, "max_uses": max_uses, "link": format!("/join/{code}") }))
+    if kind == "email" {
+        let base = crate::account::setting(&app, "public_url").await.unwrap_or_default();
+        let link = format!("{}/#/p/join/{code}", base.trim_end_matches('/'));
+        let target = target.as_deref().unwrap_or_default();
+        let org_name = s(&a.org, "name");
+        let validity = if expires_in > 0 { format!("It expires in {} days.", expires_in / 86400) } else { "It does not expire.".to_string() };
+        let mail = format!("You have been invited to join {org_name} on FastTier as {role}.\n\nOpen {link} to accept.\n\n{validity}");
+        if let Err(error) = crate::account::send_mail(&app, target, &format!("Join {org_name} on FastTier"), &mail).await {
+            tracing::warn!(code = %error.code, message = %error.message, "invitation mail not recorded");
+        }
+    }
+    created(json!({ "id": id, "code": code, "kind": kind, "target": target, "role": role, "max_uses": max_uses, "link": format!("/#/p/join/{code}") }))
 }
 
 pub async fn list_invitations(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>) -> Out {

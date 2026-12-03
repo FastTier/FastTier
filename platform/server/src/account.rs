@@ -17,7 +17,7 @@ const CODE_TTL: i64 = 15 * 60;
 const MAX_ATTEMPTS: i64 = 5;
 const RESEND_COOLDOWN: i64 = 60;
 
-async fn setting(app: &App, key: &str) -> Option<String> {
+pub(crate) async fn setting(app: &App, key: &str) -> Option<String> {
     first(&app.pool, "SELECT value FROM settings WHERE key = ?", p![key])
         .await
         .ok()
@@ -28,7 +28,7 @@ async fn setting(app: &App, key: &str) -> Option<String> {
 
 /// Records every message in `mail_outbox`; Resend delivery failures are kept as
 /// the row's error instead of failing the request that triggered the mail.
-async fn send_mail(app: &App, to: &str, subject: &str, body: &str) -> Res<()> {
+pub(crate) async fn send_mail(app: &App, to: &str, subject: &str, body: &str) -> Res<()> {
     let provider = setting(app, "mail_provider").await.unwrap_or_else(|| "capture".into());
     let mut error = String::new();
     let mut used = provider.clone();
@@ -67,7 +67,7 @@ async fn send_mail(app: &App, to: &str, subject: &str, body: &str) -> Res<()> {
 }
 
 /// A deliberately small shape check: one `@`, a dotted domain, no whitespace.
-fn is_email(value: &str) -> bool {
+pub(crate) fn is_email(value: &str) -> bool {
     let Some((local, domain)) = value.split_once('@') else { return false };
     !local.is_empty()
         && !domain.is_empty()

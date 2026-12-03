@@ -739,6 +739,37 @@ test('a user recovers a forgotten password from the console', async () => {
     } finally { await guest.close(); }
 });
 
+test('an invited user joins through the emailed deep link', async () => {
+    const email = `invitee-${suffix}@example.com`;
+    const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
+    const call = (path, init) => fetch(`${base}/api/platform/v1${path}`, {
+        ...init,
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, ...(init?.headers ?? {}) },
+    });
+    const org = (await (await call('/me')).json()).orgs[0];
+    const created = await call(`/orgs/${org.id}/invitations`, { method: 'POST', body: JSON.stringify({ kind: 'email', target: email }) });
+    assert.equal(created.status, 201);
+    const invite = await created.json();
+    const registered = await fetch(`${base}/api/platform/v1/auth/register`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email, password: 'invited-password-1' }),
+    });
+    assert.equal(registered.status, 201);
+
+    const guest = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    try {
+        await guest.addInitScript(() => { try { localStorage.setItem('ft-locale', 'en'); } catch { /* opaque origin */ } });
+        await guest.goto(`${base}/#/p/join/${invite.code}`);
+        await guest.waitForURL(/#\/p\/login/);
+        await guest.locator('input[autocomplete=username]').fill(email);
+        await guest.locator('input[type=password]').fill('invited-password-1');
+        await guest.getByRole('button', { name: 'Sign in' }).click();
+        await guest.waitForURL(/#\/p$/, { timeout: 15000 });
+        await guest.locator('[data-testid=org-switch]').getByText(org.name).waitFor({ timeout: 8000 });
+        if (screenshotDir) await guest.screenshot({ path: `${screenshotDir}/join-deep-link.png` });
+    } finally { await guest.close(); }
+});
+
 test('collapsing the sidebar keeps two-character labels', async () => {
     await page.goto(`${base}/#/p`);
     await page.locator('[data-nav=collapse]').click();

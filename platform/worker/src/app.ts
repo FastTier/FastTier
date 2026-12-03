@@ -533,6 +533,7 @@ export function createApp(deps: Deps) {
     if (!["code", "link", "email", "phone"].includes(kind)) throw bad("invalid_kind");
     const target = str(body, "target");
     if ((kind === "email" || kind === "phone") && !target) throw bad("invalid_request", "target is required");
+    if (kind === "email" && !validEmail(target!)) throw bad("invalid_email");
     const role = (str(body, "role") ?? "member") as Role;
     if (!ROLES.includes(role) || role === "owner") throw bad("invalid_role");
     const maxUses = body.max_uses === undefined ? 1 : Number(body.max_uses);
@@ -546,7 +547,13 @@ export function createApp(deps: Deps) {
       id, org.id, code, kind, target ?? null, role, maxUses, expiresIn > 0 ? now() + expiresIn : null, user.id, now(),
     );
     await audit(org.id, user.id, "invite.create", "invitation", id, { kind, role });
-    return c.json({ id, code, kind, target: target ?? null, role, max_uses: maxUses, link: `/join/${code}` }, 201);
+    if (kind === "email") {
+      const base = ((await setting("public_url")) ?? "").replace(/\/+$/, "");
+      const link = `${base}/#/p/join/${code}`;
+      const validity = expiresIn > 0 ? `It expires in ${Math.floor(expiresIn / 86400)} days.` : "It does not expire.";
+      await sendMail(target!, `Join ${org.name} on FastTier`, `You have been invited to join ${org.name} on FastTier as ${role}.\n\nOpen ${link} to accept.\n\n${validity}`);
+    }
+    return c.json({ id, code, kind, target: target ?? null, role, max_uses: maxUses, link: `/#/p/join/${code}` }, 201);
   });
 
   api.get("/orgs/:org/invitations", async (c) => {
