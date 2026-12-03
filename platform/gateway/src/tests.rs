@@ -288,3 +288,55 @@ fn map_entries_and_jwks_documents_are_accepted() {
     let keys = gateway.set_keys_json(&serde_json::json!({ "keys": [{ "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "kid": "k1", "x": "AAAA" }] }));
     assert_eq!(keys, 1);
 }
+
+#[tokio::test]
+async fn certificates_are_swapped_without_a_new_listener() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let issued = rcgen::generate_simple_self_signed(vec!["a.test".to_string()]).unwrap();
+    let store = std::sync::Arc::new(CertStore::default());
+    store.set_pem("a.test", &issued.cert.pem(), &issued.signing_key.serialize_pem()).unwrap();
+    assert_eq!(store.hosts(), vec!["a.test".to_string()]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let acceptor = store.acceptor();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(stream).await.unwrap();
+        let mut buffer = [0u8; 1];
+        let _ = stream.read(&mut buffer).await;
+    });
+
+    let connector = crate::tls::upstream_connector();
+    let name = rustls::pki_types::ServerName::try_from("a.test").unwrap();
+    let stream = connector.connect(name.clone(), TcpStream::connect(address).await.unwrap()).await.unwrap();
+    let presented = stream.get_ref().1.peer_certificates().unwrap()[0].as_ref().to_vec();
+    assert_eq!(presented, issued.cert.der().to_vec(), "the store's certificate is served");
+
+    // A second certificate replaces the first; new connections see it immediately.
+    let replacement = rcgen::generate_simple_self_signed(vec!["a.test".to_string()]).unwrap();
+    store.set_pem("a.test", &replacement.cert.pem(), &replacement.signing_key.serialize_pem()).unwrap();
+    assert_ne!(replacement.cert.der().to_vec(), presented);
+}
+
+#[tokio::test]
+async fn the_acme_challenge_listener_answers_known_tokens() {
+    let acme = std::sync::Arc::new(Acme::new(AcmeConfig::new("ops@example.com", std::env::temp_dir().join("ft-acme"), "127.0.0.1:0".parse().unwrap())));
+    acme.add_challenge("token-1", "token-1.thumbprint").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(acme.clone().serve_challenges(listener));
+
+    let get = |path: &'static str| async move {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response).await;
+        response
+    };
+    let answer = get("/.well-known/acme-challenge/token-1").await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.ends_with("token-1.thumbprint"), "{answer}");
+    assert!(get("/.well-known/acme-challenge/unknown").await.starts_with("HTTP/1.1 404"));
+    assert!(get("/health").await.starts_with("HTTP/1.1 404"));
+}

@@ -9,6 +9,8 @@ control protocol v2. Two interchangeable backends implement one HTTP contract.
 | `migrations/` | SQLite-dialect schema shared by the Rust backend and Cloudflare D1. |
 | `server/` | Rust backend (axum + sqlx). |
 | `worker/` | Hono backend for Cloudflare Workers (D1). |
+| `client/` | Node-side library: enrolment, control protocol v2, and compiling the network map to core TOML. |
+| `gateway/` | Access gateway: an HTTP reverse proxy (with WebSocket upgrades and TLS/ACME) that publishes a network's services under public host names. |
 | `conformance/` | HTTP test suite run against either backend. |
 
 ## Run
@@ -28,3 +30,27 @@ node platform/conformance/run.mjs rust
 ```
 
 The first registered user becomes the super administrator.
+
+## Access gateway
+
+An application published on a network is served by the node named as its
+gateway. That node runs `easytier-core` with the platform link plus a listener:
+
+```sh
+easytier-core --control-url https://ft.example.com --join-key ftk_... \
+  --gateway-listen 0.0.0.0:443 \
+  --gateway-acme-email ops@example.com
+```
+
+`--gateway-acme-email` obtains certificates for every published host name from
+Let's Encrypt over HTTP-01, so the host must resolve to the node and the CA must
+reach `--gateway-acme-http` (default `0.0.0.0:80`). Certificates are cached in
+`--gateway-acme-cache` (default `<state-dir>/acme`) and renewed in place. Without
+it, pass `--gateway-tls-cert` and `--gateway-tls-key`, or serve plain HTTP.
+
+The gateway checks every request against the application's policy. A protected
+application without a valid grant redirects the visitor to
+`<control-url>/p/gateway`, which signs them in and returns an EdDSA grant bound
+to the host; the gateway verifies it against `/gateway/jwks` and keeps it in an
+`ft_gw` cookie. Forwarded requests carry `X-Forwarded-For/Proto/Host` and
+`X-Fasttier-User/Email/Role`.

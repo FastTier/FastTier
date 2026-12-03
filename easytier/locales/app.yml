@@ -31,6 +31,18 @@ core_clap:
   gateway_login_url:
     en: "sign-in page visitors are sent to; defaults to <control-url>/p/gateway"
     zh-CN: "访客登录页面地址；默认为 <control-url>/p/gateway"
+  gateway_acme_email:
+    en: "obtain TLS certificates for the published host names from an ACME CA; the contact address, e.g. ops@example.com"
+    zh-CN: "为发布的域名向 ACME 证书颁发机构申请证书；填写联系邮箱，例如 ops@example.com"
+  gateway_acme_directory:
+    en: "ACME directory URL; defaults to Let's Encrypt production, use the staging URL while testing"
+    zh-CN: "ACME 目录地址；默认为 Let's Encrypt 生产环境，测试时可用其 staging 地址"
+  gateway_acme_cache:
+    en: "where the ACME account and certificates are cached; defaults to <state-dir>/acme"
+    zh-CN: "ACME 账号与证书的缓存目录；默认为 <state-dir>/acme"
+  gateway_acme_http:
+    en: "address the CA fetches HTTP-01 challenges from, e.g. 0.0.0.0:80; defaults to 0.0.0.0:80"
+    zh-CN: "供 CA 访问 HTTP-01 校验的地址，例如 0.0.0.0:80；默认为 0.0.0.0:80"
   machine_id:
     en: |+
       the machine id to identify this machine, used for config recovery after disconnection, must be unique and fixed. by default it is loaded from persisted local state; on first start it may be migrated from system information or generated, then remains fixed.

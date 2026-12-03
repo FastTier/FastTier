@@ -9,8 +9,9 @@
 //! The upstream is reached through the operating system, so it works when the
 //! node runs with a TUN device (or the target is otherwise routable).
 
+pub mod acme;
 mod proxy;
-mod tls;
+pub mod tls;
 
 use arc_swap::ArcSwap;
 use fasttier_platform_domain::{
@@ -21,7 +22,8 @@ use serde::Deserialize;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
 use tokio::{io::{AsyncRead, AsyncWrite}, net::TcpListener};
 
-pub use tls::acceptor_from_pem;
+pub use acme::{Acme, AcmeConfig, DIRECTORY, STAGING};
+pub use tls::{CertStore, acceptor_from_pem};
 
 pub const CALLBACK_PATH: &str = "/__fasttier/callback";
 pub const COOKIE: &str = "ft_gw";
@@ -120,6 +122,13 @@ impl Gateway {
 
     pub fn app_count(&self) -> usize {
         self.apps.load().len()
+    }
+
+    /// The host names currently published, the candidates for a certificate.
+    pub fn hosts(&self) -> Vec<String> {
+        let mut hosts: Vec<String> = self.apps.load().keys().cloned().collect();
+        hosts.sort();
+        hosts
     }
 
     pub(crate) fn app(&self, host: &str) -> Option<App> {

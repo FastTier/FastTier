@@ -163,6 +163,38 @@ struct Cli {
 
     #[arg(
         long,
+        env = "ET_GATEWAY_ACME_EMAIL",
+        requires = "gateway_listen",
+        help = t!("core_clap.gateway_acme_email").to_string()
+    )]
+    gateway_acme_email: Option<String>,
+
+    #[arg(
+        long,
+        env = "ET_GATEWAY_ACME_DIRECTORY",
+        requires = "gateway_acme_email",
+        help = t!("core_clap.gateway_acme_directory").to_string()
+    )]
+    gateway_acme_directory: Option<String>,
+
+    #[arg(
+        long,
+        env = "ET_GATEWAY_ACME_CACHE",
+        requires = "gateway_acme_email",
+        help = t!("core_clap.gateway_acme_cache").to_string()
+    )]
+    gateway_acme_cache: Option<PathBuf>,
+
+    #[arg(
+        long,
+        env = "ET_GATEWAY_ACME_HTTP",
+        requires = "gateway_acme_email",
+        help = t!("core_clap.gateway_acme_http").to_string()
+    )]
+    gateway_acme_http: Option<std::net::SocketAddr>,
+
+    #[arg(
+        long,
         env = "ET_MACHINE_ID",
         help = t!("core_clap.machine_id").to_string()
     )]
@@ -1445,6 +1477,16 @@ async fn run_with_manager(
                 gateway: cli.gateway_listen.map(|listen| crate::platform_link::GatewayOptions {
                     listen,
                     tls: cli.gateway_tls_cert.clone().zip(cli.gateway_tls_key.clone()),
+                    acme: cli.gateway_acme_email.clone().map(|contact| crate::platform_link::AcmeOptions {
+                        contact,
+                        directory: cli.gateway_acme_directory.clone(),
+                        cache_dir: cli
+                            .gateway_acme_cache
+                            .clone()
+                            .or_else(|| cli.state_dir.as_ref().map(|dir| dir.join("acme")))
+                            .unwrap_or_else(|| PathBuf::from("acme")),
+                        http_listen: cli.gateway_acme_http.unwrap_or_else(|| "0.0.0.0:80".parse().unwrap()),
+                    }),
                     login_url: cli.gateway_login_url.clone(),
                 }),
                 flags: cli.network_options.flags.clone(),
@@ -1843,6 +1885,23 @@ mod tests {
         let err = Cli::try_parse_from(["easytier-core", "--control-url", "https://ft.example.com", "--gateway-listen", "0.0.0.0:8443", "--gateway-tls-cert", "/etc/ft/cert.pem"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
         let err = Cli::try_parse_from(["easytier-core", "--gateway-listen", "0.0.0.0:8443"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+
+        let acme = Cli::try_parse_from([
+            "easytier-core",
+            "--control-url",
+            "https://ft.example.com",
+            "--gateway-listen",
+            "0.0.0.0:443",
+            "--gateway-acme-email",
+            "ops@example.com",
+            "--gateway-acme-http",
+            "0.0.0.0:8080",
+        ])
+        .unwrap();
+        assert_eq!(acme.gateway_acme_email.as_deref(), Some("ops@example.com"));
+        assert_eq!(acme.gateway_acme_http, Some("0.0.0.0:8080".parse().unwrap()));
+        let err = Cli::try_parse_from(["easytier-core", "--control-url", "https://ft.example.com", "--gateway-listen", "0.0.0.0:443", "--gateway-acme-directory", "https://acme.example/directory"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     }
 

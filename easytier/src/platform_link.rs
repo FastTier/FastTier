@@ -40,8 +40,22 @@ pub struct GatewayOptions {
     pub listen: std::net::SocketAddr,
     /// Certificate chain and private key, PEM. Plain HTTP without it.
     pub tls: Option<(PathBuf, PathBuf)>,
+    /// Obtain certificates from an ACME CA instead of, or in addition to, `tls`.
+    pub acme: Option<AcmeOptions>,
     /// Defaults to `<control-url>/p/gateway`.
     pub login_url: Option<String>,
+}
+
+/// Certificates issued by an ACME CA for the published host names.
+pub struct AcmeOptions {
+    /// Contact address the CA can reach, e.g. `ops@example.com`.
+    pub contact: String,
+    /// Directory URL; defaults to Let's Encrypt production.
+    pub directory: Option<String>,
+    /// Where accounts and certificates are cached.
+    pub cache_dir: PathBuf,
+    /// Where the CA fetches challenges, usually port 80.
+    pub http_listen: std::net::SocketAddr,
 }
 
 /// Starts, replaces and stops instances on the native manager.
@@ -148,13 +162,39 @@ pub async fn run(
 /// Binds the listener, then serves it and keeps the verification keys current.
 async fn start_gateway(options: GatewayOptions, control_url: &str) -> Result<Arc<Gateway>> {
     let login_url = options.login_url.unwrap_or_else(|| format!("{}/p/gateway", control_url.trim_end_matches('/')));
-    let acceptor = options
-        .tls
-        .map(|(cert, key)| fasttier_platform_gateway::acceptor_from_pem(&cert, &key))
-        .transpose()
-        .context("loading the gateway certificate")?;
+    let store = Arc::new(fasttier_platform_gateway::CertStore::default());
+    if let Some((cert, key)) = &options.tls {
+        let chain = std::fs::read_to_string(cert).with_context(|| format!("reading {}", cert.display()))?;
+        let secret = std::fs::read_to_string(key).with_context(|| format!("reading {}", key.display()))?;
+        store.set_pem("", &chain, &secret).context("loading the gateway certificate")?;
+    }
     let listener = tokio::net::TcpListener::bind(options.listen).await.with_context(|| format!("binding the gateway on {}", options.listen))?;
     let gateway = Gateway::new(login_url);
+    let tls = options.tls.is_some() || options.acme.is_some();
+    if let Some(acme) = options.acme {
+        let config = fasttier_platform_gateway::AcmeConfig {
+            directory_url: acme.directory.unwrap_or_else(|| fasttier_platform_gateway::DIRECTORY.to_string()),
+            contact: acme.contact,
+            cache_dir: acme.cache_dir,
+            http_listen: acme.http_listen,
+        };
+        let client = Arc::new(fasttier_platform_gateway::Acme::new(config));
+        let challenge_listener = tokio::net::TcpListener::bind(client.config().http_listen)
+            .await
+            .with_context(|| format!("binding the ACME challenge listener on {}", client.config().http_listen))?;
+        tokio::spawn(client.clone().serve_challenges(challenge_listener));
+        let (client, store, gateway) = (client, store.clone(), gateway.clone());
+        tokio::spawn(async move {
+            loop {
+                let failed = client.ensure(&store, &gateway.hosts()).await;
+                if !failed.is_empty() {
+                    tracing::warn!(failed = ?failed, "some host names have no certificate yet");
+                }
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
+        });
+    }
+    let acceptor = tls.then(|| store.acceptor());
     tokio::spawn(gateway.clone().serve(listener, acceptor));
     let client = ControlClient::new(control_url, None)?;
     let keys = gateway.clone();
