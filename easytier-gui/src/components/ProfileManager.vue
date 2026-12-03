@@ -22,6 +22,7 @@ import {
 const props = defineProps<{ managedDisabled?: boolean }>()
 
 const visible = defineModel<boolean>({ required: true })
+const emit = defineEmits<{ used: [name: string] }>()
 
 const { t } = useI18n()
 const toast = useToast()
@@ -85,6 +86,7 @@ function saveDraft() {
   saveProfileStore(store.value)
   draft.value = null
   formError.value = null
+  emit('used', findProfile(store.value, store.value.active)?.name ?? '')
 }
 
 async function refreshStatus() {
@@ -111,6 +113,7 @@ async function activate(profile: GuiProfile) {
     if (status) {
       linkStatus.value = status
     }
+    emit('used', profile.name)
     toast.add({ severity: 'success', summary: t('web.common.success'), detail: t('profile.activated', { name: profile.name }), life: 3000 })
   }
   catch (error: any) {
@@ -156,6 +159,7 @@ function remove(profile: GuiProfile) {
     accept: async () => {
       store.value = removeProfile(store.value, profile.id)
       saveProfileStore(store.value)
+      emit('used', findProfile(store.value, store.value.active)?.name ?? '')
       if (profile.mode === 'managed') {
         try {
           linkStatus.value = await stopPlatformLink(profile.id)

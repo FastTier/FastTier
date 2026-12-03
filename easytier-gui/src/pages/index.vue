@@ -31,6 +31,7 @@ import {
 } from '~/composables/config'
 import ModeSwitcher from '~/components/ModeSwitcher.vue'
 import ProfileManager from '~/components/ProfileManager.vue'
+import { findProfile, loadProfileStore } from '~/composables/profiles'
 import logoUrl from '~/assets/fasttier.svg'
 import { getEasytierVersion, getServiceStatus, getManagementStatus } from '~/composables/backend'
 import { managementWarningDetails, type OperationOutcome } from '~/composables/management_status'
@@ -40,6 +41,8 @@ const confirm = useConfirm()
 const aboutVisible = ref(false)
 const modeDialogVisible = ref(false)
 const profilesVisible = ref(false)
+const savedProfiles = loadProfileStore()
+const activeProfileName = ref(findProfile(savedProfiles, savedProfiles.active)?.name ?? '')
 const currentMode = ref<Mode>({ mode: 'normal' })
 const editingMode = ref<Mode>({ mode: 'normal' })
 const isModeSaving = ref(false)
@@ -283,6 +286,10 @@ onMounted(async () => {
     } catch (e: any) {
       console.error("easytier sync vpn service failed", e)
     }
+  }
+  else if (!activeProfileName.value) {
+    // First launch lands on the profile list, where the connection is set up.
+    profilesVisible.value = true
   }
 
   onUnmounted(() => {
@@ -568,7 +575,8 @@ const configServerConnectionStatus = computed(() => {
     <Dialog v-model:visible="aboutVisible" modal :header="t('about.title')" :style="{ width: 'min(92vw, 36rem)' }">
       <About />
     </Dialog>
-    <ProfileManager v-model="profilesVisible" :managed-disabled="currentMode.mode !== 'normal'" />
+    <ProfileManager v-model="profilesVisible" :managed-disabled="currentMode.mode !== 'normal'"
+      @used="activeProfileName = $event" />
     <Dialog v-model:visible="modeDialogVisible" modal :header="t('mode.switch_mode')" :style="{ width: 'min(94vw, 40rem)' }">
       <Message v-if="showAutostartHint" severity="info" :closable="false" class="mb-4">
         {{ t('mode.autostart_hint') }}
@@ -600,6 +608,7 @@ const configServerConnectionStatus = computed(() => {
         <img :src="logoUrl" alt="" class="app-logo" />
         <span class="app-name">FastTier</span>
         <span class="app-mode">{{ t('mode.' + currentMode.mode) }}</span>
+        <span v-if="activeProfileName" class="app-profile">{{ activeProfileName }}</span>
       </div>
       <Button icon="pi pi-cog" severity="secondary" text rounded :aria-label="t('about.title')"
         aria-haspopup="true" aria-controls="settings-menu" @click="toggleSettingsMenu" />
@@ -664,6 +673,19 @@ const configServerConnectionStatus = computed(() => {
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
+}
+
+.app-profile {
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--p-content-border-color);
+  color: var(--p-text-muted-color);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 40vw;
 }
 
 .app-main {
