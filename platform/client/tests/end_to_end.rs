@@ -441,6 +441,19 @@ async fn a_queued_upgrade_is_staged_verified_and_reported() {
     let staged = dir.join("upgrades").join(&digest);
     assert_eq!(tokio::fs::read(&staged).await.unwrap(), binary, "the verified file is next to the state file");
 
+    // Queueing the same build again must stage it again, not be mistaken for the finished one.
+    let again = send(http.put(&upgrade_url), &upgrade_url, Some(&fx.token), json!({ "version": "9.9.9", "url": download, "sha256": digest })).await;
+    assert_eq!(again["upgrade"]["status"], "pending");
+    let mut second = Value::Null;
+    for _ in 0..200 {
+        second = node_upgrade(&fx, &http, &state.device_id).await;
+        if second["status"] == "downloaded" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(second["status"], "downloaded", "a re-queued build is staged again: {second}");
+
     stop.send(()).unwrap();
     handle.await.unwrap();
     std::fs::remove_dir_all(dir).ok();

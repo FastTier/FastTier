@@ -146,10 +146,9 @@ pub struct Runner<A: Applier> {
     idle: bool,
     /// Jobs already attempted, so a poll before the report lands does not run them twice.
     attempted: BTreeSet<String>,
-    /// Builds already staged or failed in this process, keyed by version and checksum.
-    upgrade_attempted: BTreeSet<String>,
-    /// A staging outcome the platform has not acknowledged yet.
-    pending_upgrade: Option<UpgradeReport>,
+    /// A staging outcome the platform has not acknowledged yet, with the
+    /// `version:sha256` key so the same build is not staged twice.
+    pending_upgrade: Option<(String, UpgradeReport)>,
 }
 
 fn port_is_free(port: u16) -> bool {
@@ -160,7 +159,7 @@ impl<A: Applier> Runner<A> {
     pub fn new(state: State, options: Options, applier: A) -> Result<Self> {
         let client = ControlClient::new(&state.control_url, Some(state.device_token.clone()))?;
         let transport = options.transport;
-        Ok(Self { client, state, options, applier, running: BTreeMap::new(), instance_network: BTreeMap::new(), baselines: BTreeMap::new(), pending: BTreeMap::new(), blocked: false, networks: Vec::new(), revision: None, transport, upgrade_at: None, last_report: None, failures: 0, idle: false, attempted: BTreeSet::new(), upgrade_attempted: BTreeSet::new(), pending_upgrade: None })
+        Ok(Self { client, state, options, applier, running: BTreeMap::new(), instance_network: BTreeMap::new(), baselines: BTreeMap::new(), pending: BTreeMap::new(), blocked: false, networks: Vec::new(), revision: None, transport, upgrade_at: None, last_report: None, failures: 0, idle: false, attempted: BTreeSet::new(), pending_upgrade: None })
     }
 
     pub fn transport(&self) -> Transport {
@@ -310,7 +309,9 @@ impl<A: Applier> Runner<A> {
     /// own executable, so a restart picks the staged file up.
     async fn stage_upgrade(&mut self, request: Option<&UpgradeRequest>) {
         let Some(request) = request else { return };
-        if !self.upgrade_attempted.insert(format!("{}:{}", request.version, request.sha256)) {
+        // A build whose outcome the platform has not accepted yet is not downloaded again.
+        let key = format!("{}:{}", request.version, request.sha256);
+        if self.pending_upgrade.as_ref().is_some_and(|(pending, _)| *pending == key) {
             return;
         }
         let dir = self.options.upgrade_dir();
@@ -328,7 +329,7 @@ impl<A: Applier> Runner<A> {
         let body = Report { upgrade: Some(report.clone()), ..Report::default() };
         if let Err(error) = self.client.report(&body).await {
             tracing::warn!(version = %request.version, %error, "reporting the upgrade outcome failed; it is sent with the next report");
-            self.pending_upgrade = Some(report);
+            self.pending_upgrade = Some((key, report));
         }
     }
 
@@ -410,7 +411,7 @@ impl<A: Applier> Runner<A> {
         self.last_report = Some(Instant::now());
         self.collect_usage();
         let public_addrs = self.options.public_host.as_ref().map(|host| self.networks.iter().map(|(id, port)| tag_endpoint(&format!("tcp://{host}:{port}"), id)).collect());
-        let report = Report { public_addrs, version: Some(env!("CARGO_PKG_VERSION").into()), os: Some(std::env::consts::OS.into()), usage: self.usage_payload(), upgrade: self.pending_upgrade.clone(), ..Report::default() };
+        let report = Report { public_addrs, version: Some(env!("CARGO_PKG_VERSION").into()), os: Some(std::env::consts::OS.into()), usage: self.usage_payload(), upgrade: self.pending_upgrade.as_ref().map(|(_, report)| report.clone()), ..Report::default() };
         match self.client.report(&report).await {
             Err(ControlError::Unauthorized) => Err(ControlError::Unauthorized),
             Err(error) => {
