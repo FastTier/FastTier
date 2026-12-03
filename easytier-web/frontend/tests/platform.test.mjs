@@ -268,6 +268,90 @@ test('an admin publishes a service through a node with a port forward', async ()
     assert.deepEqual(await forwardsSeenByNode(), []);
 });
 
+test('an admin publishes an application and the console grants access to it', async () => {
+    const api = async (method, path, body, token) => {
+        const response = await fetch(`${base}/api/platform/v1${path}`, {
+            method,
+            headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        assert.ok(response.ok, `${method} ${path} -> ${response.status}`);
+        return response.json();
+    };
+    const login = await api('POST', '/auth/login', { identifier: `admin-${suffix}@example.com`, password: 'correct-horse-battery' });
+    const { orgs } = await api('GET', '/me', undefined, login.token);
+    const org = orgs.find(o => o.name === `Acme ${suffix}`);
+    const { networks } = await api('GET', `/orgs/${org.id}/networks`, undefined, login.token);
+    const detail = await api('GET', `/orgs/${org.id}/networks/${networks[0].id}`, undefined, login.token);
+    const key = await api('POST', `/orgs/${org.id}/join-keys`, { network_ids: [networks[0].id], label: 'gw' }, login.token);
+    const node = await api('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'gw-edge' });
+    const target = detail.members.find(member => member.name === 'wg-edge').ip;
+    // The console only hands a grant to an origin whose host is the app's host,
+    // so the published host is the address the console is served from.
+    const origin = new URL(base).origin;
+    const host = new URL(base).hostname;
+    const appsSeenByNode = async () => (await api('GET', '/control/v2/map', undefined, node.device_token)).networks.flatMap(entry => entry.apps ?? []);
+
+    await page.goto(`${base}/#/p/networks`);
+    await page.locator('tbody').getByText(networks[0].name).first().click();
+    await page.getByRole('tab', { name: 'Published apps' }).click();
+    await page.locator('[data-testid=app-node]').click();
+    await page.getByRole('option', { name: 'gw-edge' }).click();
+    await page.locator('[data-testid=app-host]').fill(host);
+    await page.locator('[data-testid=app-target]').fill(target);
+    await page.getByPlaceholder('Service port').fill('8080');
+    await page.getByPlaceholder('Service port').press('Tab');
+    // PrimeVue names an option by its raw value when the template renders the
+    // label, so pick it by the visible text.
+    await page.locator('[data-testid=app-require]').click();
+    await page.locator('.p-select-option', { hasText: 'Organisation members' }).click();
+    await page.locator('[data-testid=app-add]').click();
+    const row = page.locator('[data-testid=app-table] tr', { hasText: host });
+    await row.waitFor({ timeout: 8000 });
+    await row.getByText(`http://${target}:8080`).waitFor();
+    await shot('published-apps');
+    const published = await appsSeenByNode();
+    assert.equal(published.length, 1);
+    assert.equal(published[0].host, host);
+    assert.equal(published[0].policy.require, 'org');
+
+    // A signed-in outsider may not receive a grant; the owner may.
+    const outsider = await api('POST', '/auth/register', { email: `outsider-${suffix}@example.com`, password: 'correct-horse-battery' });
+    const denied = await fetch(`${base}/api/platform/v1/gateway/grant`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${outsider.token}` },
+        body: JSON.stringify({ host }),
+    });
+    assert.equal(denied.status, 403);
+    assert.equal((await denied.json()).error.code, 'access_denied');
+
+    // The console turns a sign-in into a grant bound to the application's host.
+    const callback = /__fasttier\/callback/;
+    await page.route(callback, route => route.fulfill({ status: 200, contentType: 'text/html', body: '<p id="granted">signed in</p>' }));
+    await page.goto(`${base}/#/p/gateway?host=${host}&origin=${encodeURIComponent(origin)}&next=%2Fwiki`);
+    await page.locator('#granted').waitFor({ timeout: 8000 });
+    const redirected = new URL(page.url());
+    assert.equal(redirected.origin, origin);
+    assert.equal(redirected.pathname, '/__fasttier/callback');
+    assert.equal(redirected.searchParams.get('next'), '/wiki');
+    const claims = JSON.parse(Buffer.from(redirected.searchParams.get('token').split('.')[1], 'base64url'));
+    assert.equal(claims.aud, host);
+    assert.equal(claims.sub, login.user.id);
+
+    // An origin that does not belong to the host is refused.
+    await page.unroute(callback);
+    await page.goto(`${base}/#/p/gateway?host=${host}&origin=${encodeURIComponent('http://evil.test')}&next=%2Fwiki`);
+    await page.getByText('This sign-in link is incomplete').waitFor();
+
+    await page.goto(`${base}/#/p/networks`);
+    await page.locator('tbody').getByText(networks[0].name).first().click();
+    await page.getByRole('tab', { name: 'Published apps' }).click();
+    await page.locator('[data-testid=app-table] tr', { hasText: host }).locator('button').last().click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
+    await page.locator('[data-testid=app-table]').waitFor({ state: 'detached', timeout: 8000 });
+    assert.deepEqual(await appsSeenByNode(), []);
+});
+
 test('collapsing the sidebar keeps two-character labels', async () => {
     await page.goto(`${base}/#/p`);
     await page.locator('[data-nav=collapse]').click();

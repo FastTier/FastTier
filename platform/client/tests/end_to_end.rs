@@ -5,7 +5,7 @@ use fasttier_platform_client::{
     Applier, ControlClient, Counters, Options, Plan, Runner, Transport,
     compile::tag_endpoint,
     enroll::enroll_node,
-    types::{EnrollMethod, EnrollRequest, Report},
+    types::{EnrollMethod, EnrollRequest, NetworkMap, Report},
 };
 use fasttier_platform_server::{App, open, router};
 use serde_json::{Value, json};
@@ -13,12 +13,17 @@ use std::{collections::BTreeMap, sync::{Arc, Mutex}, time::Duration};
 use uuid::Uuid;
 
 #[derive(Clone, Default)]
-struct Recorder(Arc<Mutex<Vec<Plan>>>, Arc<Mutex<BTreeMap<Uuid, Counters>>>);
+struct Recorder(Arc<Mutex<Vec<Plan>>>, Arc<Mutex<BTreeMap<Uuid, Counters>>>, Arc<Mutex<Vec<Vec<String>>>>);
 
 impl Applier for Recorder {
     async fn apply(&mut self, plan: &Plan) -> Result<()> {
         self.0.lock().unwrap().push(plan.clone());
         Ok(())
+    }
+
+    fn publish(&mut self, networks: &[NetworkMap]) {
+        let hosts = networks.iter().flat_map(|n| n.apps.iter()).filter_map(|app| app["host"].as_str().map(str::to_string)).collect();
+        self.2.lock().unwrap().push(hosts);
     }
 
     fn counters(&self) -> BTreeMap<Uuid, Counters> {
@@ -226,6 +231,57 @@ async fn traffic_is_metered_and_a_quota_stops_the_instances() {
     assert!(response.status().is_success(), "{}", response.text().await.unwrap());
     counters(5000, 400);
     wait_for(&recorder.0, "the quota to stop the instance", |p| p.iter().any(|p| p.stop.contains(&instance))).await;
+
+    stop.send(()).unwrap();
+    handle.await.unwrap();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn published_applications_follow_the_map() {
+    let fx = fixture().await;
+    let dir = std::env::temp_dir().join(format!("ft-e2e-{}", uuid::Uuid::new_v4()));
+    let state_path = dir.join("state.json");
+    let state = enroll_node(&fx.url, "gw-node", EnrollMethod::JoinKey { join_key: fx.join_key.clone() }, &state_path).await.unwrap();
+    let http = reqwest::Client::new();
+    let host = format!("wiki-{}.example.com", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+    let app = post(
+        &http,
+        &format!("{}/orgs/{}/networks/{}/apps", fx.api, fx.org, fx.network),
+        Some(&fx.token),
+        json!({ "node_id": state.device_id, "host": host, "target_ip": "10.144.0.7", "target_port": 8080, "policy": { "require": "org" } }),
+    )
+    .await;
+    assert!(app["id"].is_string(), "{app}");
+
+    let recorder = Recorder::default();
+    let mut options = Options::new(state_path.clone());
+    options.poll_every = Duration::from_millis(100);
+    options.wait_secs = 2;
+    options.base_port = 28210;
+    let mut runner = Runner::new(state.clone(), options, recorder.clone()).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move { runner.run(async { let _ = stopped.await; }).await.unwrap() });
+
+    // The gateway is told what to serve as soon as the network map arrives.
+    for _ in 0..200 {
+        if recorder.2.lock().unwrap().last().is_some_and(|hosts| hosts == &[host.clone()]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(recorder.2.lock().unwrap().last(), Some(&vec![host.clone()]), "the published app reaches the applier");
+
+    // Leaving the network withdraws every application.
+    let left = http.delete(format!("{}/orgs/{}/nodes/{}/networks/{}", fx.api, fx.org, state.device_id, fx.network)).bearer_auth(&fx.token).send().await.unwrap();
+    assert!(left.status().is_success());
+    for _ in 0..200 {
+        if recorder.2.lock().unwrap().last().is_some_and(|hosts| hosts.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(recorder.2.lock().unwrap().last(), Some(&Vec::new()), "no applications are served after leaving");
 
     stop.send(()).unwrap();
     handle.await.unwrap();

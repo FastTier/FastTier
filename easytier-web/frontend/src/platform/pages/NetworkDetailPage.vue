@@ -11,7 +11,7 @@ import TabPanel from 'primevue/tabpanel';
 import TabPanels from 'primevue/tabpanels';
 import Tabs from 'primevue/tabs';
 import Textarea from 'primevue/textarea';
-import { api, type DnsRecord, type Forward, type Network, type NodeInfo, type Route } from '../api';
+import { api, type DnsRecord, type Forward, type GatewayApp, type Network, type NodeInfo, type Route } from '../api';
 import { can, currentOrg } from '../session';
 import { tr, type MessageKey } from '../i18n';
 import { useConfirmDelete, useNotify } from '../use';
@@ -40,6 +40,9 @@ const routeKinds = ['subnet', 'exit', 'static'];
 const forwards = ref<Forward[]>([]);
 const forwardForm = ref({ node_id: '', proto: 'tcp', public_port: null as number | null, target_ip: '', target_port: null as number | null, label: '' });
 const memberNodes = computed(() => (network.value?.members ?? []).filter(member => member.kind === 'node'));
+const apps = ref<GatewayApp[]>([]);
+const appForm = ref({ node_id: '', host: '', scheme: 'http', target_ip: '', target_port: null as number | null, require: 'login', roles: '', emails: '', email_domains: '', label: '' });
+const appRequires = ['public', 'login', 'org', 'rules'];
 const dnsForm = ref({ name: '', type: 'A', value: '', ttl: 300 });
 const dnsTypes = ['A', 'AAAA', 'CNAME', 'TXT', 'SRV', 'MX'];
 
@@ -51,6 +54,7 @@ async function load() {
         records.value = (await api.dns(orgId.value, id.value)).records;
         routes.value = (await api.routes(orgId.value, id.value)).routes;
         forwards.value = (await api.forwards(orgId.value, id.value)).forwards;
+        apps.value = (await api.apps(orgId.value, id.value)).apps;
         if (can.network()) {
             const acl = await api.acl(orgId.value, id.value);
             aclDefault.value = acl.default_action;
@@ -125,6 +129,34 @@ function removeForward(item: Forward) {
     });
 }
 
+async function addApp() {
+    const f = appForm.value;
+    const split = (text: string) => text.split(',').map(item => item.trim()).filter(Boolean);
+    try {
+        await api.createApp(orgId.value, id.value, {
+            node_id: f.node_id, host: f.host.trim(), scheme: f.scheme,
+            target_ip: f.target_ip.trim(), target_port: f.target_port ?? 0, label: f.label.trim() || undefined,
+            policy: { require: f.require as GatewayApp['policy']['require'], roles: split(f.roles), emails: split(f.emails), email_domains: split(f.email_domains) },
+        });
+        appForm.value = { ...f, host: '', target_ip: '', target_port: null, label: '' };
+        notify.ok(tr('common.created'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+async function toggleApp(item: GatewayApp) {
+    try {
+        await api.updateApp(orgId.value, id.value, item.id, { enabled: !item.enabled });
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+function removeApp(item: GatewayApp) {
+    confirmDelete(item.host, async () => {
+        try { await api.deleteApp(orgId.value, id.value, item.id); await load(); } catch (error) { notify.fail(error); }
+    });
+}
+
 async function addDns() {
     const f = dnsForm.value;
     try {
@@ -155,6 +187,7 @@ function removeDns(record: DnsRecord) {
                 <Tab v-if="can.network()" value="acl">{{ tr('networks.tab_acl') }}</Tab>
                 <Tab value="routes">{{ tr('networks.tab_routes') }}</Tab>
                 <Tab value="forwards">{{ tr('networks.tab_forwards') }}</Tab>
+                <Tab value="apps">{{ tr('networks.tab_apps') }}</Tab>
                 <Tab value="dns">{{ tr('networks.tab_dns') }}</Tab>
             </TabList>
             <TabPanels>
@@ -234,6 +267,47 @@ function removeDns(record: DnsRecord) {
                             <td class="ft-mono">{{ item.target_ip }}:{{ item.target_port }}</td>
                             <td>{{ item.label }}</td>
                             <td><Button v-if="can.network()" icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removeForward(item)" /></td>
+                        </tr></tbody>
+                    </table></div>
+                </TabPanel>
+
+                <TabPanel value="apps">
+                    <div v-if="can.network()" class="ft-form" style="gap: 10px; margin-bottom: 14px">
+                        <div class="ft-row">
+                            <Select v-model="appForm.node_id" data-testid="app-node" :options="memberNodes" option-label="name" option-value="id" :placeholder="tr('apps.node')" />
+                            <InputText v-model="appForm.host" data-testid="app-host" :placeholder="tr('apps.host')" class="ft-mono" />
+                            <Select v-model="appForm.scheme" :options="['http', 'https']" />
+                            <InputText v-model="appForm.target_ip" data-testid="app-target" :placeholder="tr('apps.target_ip')" class="ft-mono" />
+                            <InputNumber v-model="appForm.target_port" :min="1" :max="65535" :use-grouping="false" :placeholder="tr('apps.target_port')" :input-style="{ width: '110px' }" />
+                        </div>
+                        <div class="ft-row">
+                            <Select v-model="appForm.require" data-testid="app-require" :options="appRequires">
+                                <template #value="{ value }">{{ tr(`apps.require_${value}` as MessageKey) }}</template>
+                                <template #option="{ option }">{{ tr(`apps.require_${option}` as MessageKey) }}</template>
+                            </Select>
+                            <template v-if="appForm.require === 'rules'">
+                                <InputText v-model="appForm.roles" :placeholder="tr('apps.roles')" />
+                                <InputText v-model="appForm.emails" :placeholder="tr('apps.emails')" />
+                                <InputText v-model="appForm.email_domains" :placeholder="tr('apps.domains')" />
+                            </template>
+                            <InputText v-model="appForm.label" :placeholder="tr('apps.label')" />
+                            <Button icon="pi pi-plus" :label="tr('apps.new')" data-testid="app-add"
+                                :disabled="!appForm.node_id || !appForm.host.trim() || !appForm.target_ip.trim() || !appForm.target_port" @click="addApp" />
+                        </div>
+                    </div>
+                    <div v-if="!apps.length" class="ft-empty">{{ tr('common.empty') }}</div>
+                    <div v-else class="ft-table-wrap"><table class="ft-table" data-testid="app-table">
+                        <thead><tr><th>{{ tr('apps.host') }}</th><th>{{ tr('apps.node') }}</th><th>{{ tr('apps.target_ip') }}</th><th>{{ tr('apps.policy') }}</th><th>{{ tr('common.status') }}</th><th /></tr></thead>
+                        <tbody><tr v-for="item in apps" :key="item.id">
+                            <td class="ft-mono"><a :href="`${item.scheme}://${item.host}`" target="_blank" rel="noreferrer">{{ item.host }}</a></td>
+                            <td>{{ nodeName(item.node_id) }}</td>
+                            <td class="ft-mono">{{ item.scheme }}://{{ item.target_ip }}:{{ item.target_port }}</td>
+                            <td>{{ tr(`apps.require_${item.policy.require}` as MessageKey) }}</td>
+                            <td><span class="ft-tag" :class="item.enabled ? 'ok' : 'warn'">{{ tr(item.enabled ? 'common.active' : 'common.disabled') }}</span></td>
+                            <td style="white-space: nowrap">
+                                <Button v-if="can.network()" size="small" text :label="tr(item.enabled ? 'common.disable' : 'common.enable')" @click="toggleApp(item)" />
+                                <Button v-if="can.network()" icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removeApp(item)" />
+                            </td>
                         </tr></tbody>
                     </table></div>
                 </TabPanel>

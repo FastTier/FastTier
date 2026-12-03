@@ -131,6 +131,38 @@ struct Cli {
 
     #[arg(
         long,
+        env = "ET_GATEWAY_LISTEN",
+        requires = "control_url",
+        help = t!("core_clap.gateway_listen").to_string()
+    )]
+    gateway_listen: Option<std::net::SocketAddr>,
+
+    #[arg(
+        long,
+        env = "ET_GATEWAY_TLS_CERT",
+        requires_all = ["gateway_listen", "gateway_tls_key"],
+        help = t!("core_clap.gateway_tls_cert").to_string()
+    )]
+    gateway_tls_cert: Option<PathBuf>,
+
+    #[arg(
+        long,
+        env = "ET_GATEWAY_TLS_KEY",
+        requires_all = ["gateway_listen", "gateway_tls_cert"],
+        help = t!("core_clap.gateway_tls_key").to_string()
+    )]
+    gateway_tls_key: Option<PathBuf>,
+
+    #[arg(
+        long,
+        env = "ET_GATEWAY_LOGIN_URL",
+        requires = "gateway_listen",
+        help = t!("core_clap.gateway_login_url").to_string()
+    )]
+    gateway_login_url: Option<String>,
+
+    #[arg(
+        long,
         env = "ET_MACHINE_ID",
         help = t!("core_clap.machine_id").to_string()
     )]
@@ -1410,6 +1442,11 @@ async fn run_with_manager(
                     .unwrap_or_else(|| gethostname::gethostname().to_string_lossy().to_string()),
                 public_host: cli.public_host.clone(),
                 state_dir: cli.state_dir.clone(),
+                gateway: cli.gateway_listen.map(|listen| crate::platform_link::GatewayOptions {
+                    listen,
+                    tls: cli.gateway_tls_cert.clone().zip(cli.gateway_tls_key.clone()),
+                    login_url: cli.gateway_login_url.clone(),
+                }),
                 flags: cli.network_options.flags.clone(),
             },
             manager.clone(),
@@ -1783,6 +1820,29 @@ mod tests {
         assert_eq!(cli.public_host.as_deref(), Some("node.example.com"));
 
         let err = Cli::try_parse_from(["easytier-core", "--join-key", "ftk_abc"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+
+        let gateway = Cli::try_parse_from([
+            "easytier-core",
+            "--control-url",
+            "https://ft.example.com",
+            "--gateway-listen",
+            "0.0.0.0:8443",
+            "--gateway-tls-cert",
+            "/etc/ft/cert.pem",
+            "--gateway-tls-key",
+            "/etc/ft/key.pem",
+            "--gateway-login-url",
+            "https://ft.example.com/p/gateway",
+        ])
+        .unwrap();
+        assert_eq!(gateway.gateway_listen, Some("0.0.0.0:8443".parse().unwrap()));
+        assert_eq!(gateway.gateway_tls_cert.as_deref(), Some(std::path::Path::new("/etc/ft/cert.pem")));
+
+        // A certificate without its key, or a gateway without the platform, makes no sense.
+        let err = Cli::try_parse_from(["easytier-core", "--control-url", "https://ft.example.com", "--gateway-listen", "0.0.0.0:8443", "--gateway-tls-cert", "/etc/ft/cert.pem"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        let err = Cli::try_parse_from(["easytier-core", "--gateway-listen", "0.0.0.0:8443"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     }
 

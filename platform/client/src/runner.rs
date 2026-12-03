@@ -7,7 +7,7 @@
 use crate::client::{ControlClient, ControlError, Watch};
 use crate::compile::{Compiled, compile, tag_endpoint};
 use crate::state::State;
-use crate::types::{MapResponse, Report, Verdict};
+use crate::types::{MapResponse, NetworkMap, Report, Verdict};
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::{collections::BTreeMap, future::Future, path::PathBuf, time::Duration};
@@ -70,6 +70,10 @@ impl Counters {
 /// Starts, replaces and stops instances. The easytier-core binding implements this.
 pub trait Applier {
     fn apply(&mut self, plan: &Plan) -> impl Future<Output = Result<()>> + Send;
+
+    /// The networks this device should currently serve, after `apply`.
+    /// Empty when the device is pending, blocked or has left every network.
+    fn publish(&mut self, _networks: &[NetworkMap]) {}
 
     /// Cumulative traffic of every running instance, keyed by instance id.
     fn counters(&self) -> BTreeMap<Uuid, Counters> {
@@ -250,6 +254,7 @@ impl<A: Applier> Runner<A> {
         if map.is_pending() {
             tracing::info!("device is waiting for administrator approval");
             self.reconcile_to(Vec::new()).await?;
+            self.applier.publish(&[]);
             self.revision = None;
             self.idle = true;
             return Ok(());
@@ -270,12 +275,18 @@ impl<A: Applier> Runner<A> {
             }
         }
         self.reconcile_to(desired).await?;
+        let blocked = map.limit.as_ref().is_some_and(|v| v.is_blocked());
+        let served = if blocked { &[][..] } else { &map.networks[..] };
+        self.applier.publish(served);
         self.state.save(&self.options.state_path)?;
         self.revision = Some(map.revision);
         Ok(())
     }
 
     async fn reconcile_to(&mut self, desired: Vec<Compiled>) -> Result<()> {
+        if desired.is_empty() {
+            self.applier.publish(&[]);
+        }
         let plan = diff(&self.running, &desired);
         if !plan.is_empty() {
             // Bank what the outgoing instances moved before their counters disappear.

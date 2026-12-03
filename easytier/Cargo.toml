@@ -38,6 +38,7 @@ harness = false
 easytier-core.workspace = true
 easytier-proto = { workspace = true, features = ["api", "core"] }
 fasttier-platform-client = { path = "../platform/client", optional = true }
+fasttier-platform-gateway = { path = "../platform/gateway", optional = true }
 git-version = "0.3.9"
 
 tracing.workspace = true
@@ -458,6 +459,7 @@ extended-services = [
 management = [
     "dep:atomic-write-file",
     "dep:fasttier-platform-client",
+    "dep:fasttier-platform-gateway",
     "web-client",
     "logging",
     "easytier-core/management",

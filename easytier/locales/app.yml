@@ -19,6 +19,18 @@ core_clap:
   public_host:
     en: "host name or IP other devices use to reach this node; reported to the platform as the node's endpoint (requires --control-url)"
     zh-CN: "其他设备访问本节点所用的主机名或 IP，会作为节点端点上报给平台（需同时指定 --control-url）"
+  gateway_listen:
+    en: "publish the platform's applications on this address, e.g. 0.0.0.0:8443; the node then acts as an access gateway (requires --control-url)"
+    zh-CN: "在此地址上发布平台配置的应用，例如 0.0.0.0:8443；本节点将作为访问网关（需同时指定 --control-url）"
+  gateway_tls_cert:
+    en: "PEM certificate chain for the gateway listener; without it the gateway serves plain HTTP"
+    zh-CN: "网关监听使用的 PEM 证书链；未指定时网关以明文 HTTP 提供服务"
+  gateway_tls_key:
+    en: "PEM private key for the gateway listener"
+    zh-CN: "网关监听使用的 PEM 私钥"
+  gateway_login_url:
+    en: "sign-in page visitors are sent to; defaults to <control-url>/p/gateway"
+    zh-CN: "访客登录页面地址；默认为 <control-url>/p/gateway"
   machine_id:
     en: |+
       the machine id to identify this machine, used for config recovery after disconnection, must be unique and fixed. by default it is loaded from persisted local state; on first start it may be migrated from system information or generated, then remains fixed.

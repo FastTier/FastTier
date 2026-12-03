@@ -88,6 +88,10 @@ pub struct NetworkMap {
     pub peers: Vec<Peer>,
     #[serde(default)]
     pub forwards: Vec<Forward>,
+    /// Applications published by this node's access gateway. The client does
+    /// not interpret them; `fasttier-platform-gateway` does.
+    #[serde(default)]
+    pub apps: Vec<Value>,
     #[serde(default)]
     pub acl: Value,
     #[serde(default)]

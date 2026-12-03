@@ -107,6 +107,11 @@ impl ControlClient {
         self.send::<(), _>(reqwest::Method::GET, &path, None, Duration::from_secs(wait + 20)).await
     }
 
+    /// The platform's grant-verification keys (a JWK set). Needs no credential.
+    pub async fn gateway_jwks(&self) -> Result<Value> {
+        self.send::<(), _>(reqwest::Method::GET, "/gateway/jwks", None, Duration::from_secs(30)).await
+    }
+
     pub async fn report(&self, report: &Report) -> Result<Value> {
         self.send(reqwest::Method::POST, "/control/v2/report", Some(report), Duration::from_secs(30)).await
     }

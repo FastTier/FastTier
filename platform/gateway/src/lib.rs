@@ -88,6 +88,32 @@ impl Gateway {
     }
 
     /// Replaces the platform's signing keys.
+    /// Replaces the applications from network-map entries. Entries that do not
+    /// parse are skipped with a warning; returns how many were accepted.
+    pub fn set_apps_json(&self, entries: &[serde_json::Value]) -> usize {
+        let apps: Vec<App> = entries
+            .iter()
+            .filter_map(|entry| match serde_json::from_value::<App>(entry.clone()) {
+                Ok(app) => Some(app),
+                Err(error) => {
+                    tracing::warn!(%error, "published application skipped");
+                    None
+                }
+            })
+            .collect();
+        let count = apps.len();
+        self.set_apps(apps);
+        count
+    }
+
+    /// Replaces the verification keys from a JWK set document (`{"keys": [...]}`).
+    pub fn set_keys_json(&self, document: &serde_json::Value) -> usize {
+        let keys: Vec<Jwk> = document.get("keys").and_then(|k| serde_json::from_value(k.clone()).ok()).unwrap_or_default();
+        let count = keys.len();
+        self.set_keys(keys);
+        count
+    }
+
     pub fn set_keys(&self, keys: Vec<Jwk>) {
         self.keys.store(Arc::new(keys));
     }
@@ -100,9 +126,12 @@ impl Gateway {
         self.apps.load().get(host).cloned()
     }
 
-    pub(crate) fn login_location(&self, host: &str, https: bool, next: &str) -> String {
+    /// `authority` is the Host header as the visitor sent it (with any port),
+    /// so the sign-in page can send the grant back to the same origin.
+    pub(crate) fn login_location(&self, authority: &str, https: bool, next: &str) -> String {
+        let origin = format!("{}://{authority}", if https { "https" } else { "http" });
         let mut query = url::form_urlencoded::Serializer::new(String::new());
-        query.append_pair("host", host).append_pair("proto", if https { "https" } else { "http" }).append_pair("next", next);
+        query.append_pair("host", &host_only(authority)).append_pair("origin", &origin).append_pair("next", next);
         let separator = if self.login_url.contains('?') { '&' } else { '?' };
         format!("{}{separator}{}", self.login_url, query.finish())
     }

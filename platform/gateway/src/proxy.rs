@@ -62,13 +62,8 @@ fn safe_next(next: &str) -> &str {
 }
 
 pub(crate) async fn handle(gateway: Arc<Gateway>, request: Request<Incoming>, peer: SocketAddr, https: bool) -> Response<Body> {
-    let host = request
-        .headers()
-        .get(HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(host_only)
-        .or_else(|| request.uri().host().map(str::to_ascii_lowercase))
-        .unwrap_or_default();
+    let authority = request.headers().get(HOST).and_then(|v| v.to_str().ok()).map(str::to_ascii_lowercase).or_else(|| request.uri().authority().map(|a| a.as_str().to_ascii_lowercase())).unwrap_or_default();
+    let host = host_only(&authority);
     let Some(app) = gateway.app(&host) else { return text(404, "unknown host") };
     if request.uri().path() == CALLBACK_PATH {
         return callback(&gateway, &host, https, request.uri().query().unwrap_or_default());
@@ -78,7 +73,7 @@ pub(crate) async fn handle(gateway: Arc<Gateway>, request: Request<Incoming>, pe
         Access::Allowed(identity) => identity,
         Access::Login => {
             let next = request.uri().path_and_query().map_or("/", |p| p.as_str());
-            return redirect(302, &gateway.login_location(&host, https, next));
+            return redirect(302, &gateway.login_location(&authority, https, next));
         }
         Access::Denied => return text(403, "access denied"),
     };

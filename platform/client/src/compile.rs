@@ -210,6 +210,7 @@ mod tests {
             network_secret: "s3cret".into(),
             peers: vec![Peer { id: "p1".into(), name: "hq".into(), ip: "10.126.0.2".into(), endpoints: vec!["tcp://1.2.3.4:11010#net=net-1".into(), "tcp://1.2.3.4:11011#net=other".into(), "5.6.7.8:11010".into(), "garbage".into()] }],
             forwards: vec![],
+            apps: vec![],
             acl: Value::Null,
             dns: Value::Null,
         }

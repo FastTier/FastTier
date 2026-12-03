@@ -134,7 +134,7 @@ async fn protected_apps_send_visitors_to_sign_in() {
     let query: Vec<(String, String)> = url::form_urlencoded::parse(location.split_once('?').unwrap().1.as_bytes()).into_owned().collect();
     assert!(query.contains(&("host".into(), "login.test".into())));
     assert!(query.contains(&("next".into(), "/docs?page=2".into())));
-    assert!(query.contains(&("proto".into(), "http".into())));
+    assert!(query.contains(&("origin".into(), "http://login.test".into())));
 }
 
 #[tokio::test]
@@ -273,4 +273,18 @@ async fn tls_on_both_sides() {
     let raw = String::from_utf8_lossy(&raw);
     assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
     assert!(raw.ends_with("secure"), "{raw}");
+}
+
+#[test]
+fn map_entries_and_jwks_documents_are_accepted() {
+    let gateway = Gateway::new("https://console.test/p/gateway");
+    let accepted = gateway.set_apps_json(&[
+        serde_json::json!({ "id": "a1", "host": "wiki.test", "scheme": "http", "target_ip": "10.144.0.7", "target_port": 8080,
+            "policy": { "require": "login", "roles": [], "emails": [], "email_domains": ["corp.test"] } }),
+        serde_json::json!({ "host": "broken.test" }),
+    ]);
+    assert_eq!(accepted, 1);
+    assert_eq!(gateway.app_count(), 1);
+    let keys = gateway.set_keys_json(&serde_json::json!({ "keys": [{ "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "kid": "k1", "x": "AAAA" }] }));
+    assert_eq!(keys, 1);
 }

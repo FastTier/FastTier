@@ -9,14 +9,16 @@ use crate::{
 use anyhow::{Context, Result};
 use easytier_core::foundation::stats::MetricName;
 use fasttier_platform_client::{
-    Applier, Counters, Options, Plan, Runner, State,
+    Applier, ControlClient, Counters, Options, Plan, Runner, State,
     enroll::enroll_node,
-    types::EnrollMethod,
+    types::{EnrollMethod, NetworkMap},
 };
+use fasttier_platform_gateway::Gateway;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use tokio::task::JoinHandle;
 
@@ -28,19 +30,35 @@ pub struct PlatformOptions {
     pub node_name: String,
     pub public_host: Option<String>,
     pub state_dir: Option<PathBuf>,
+    pub gateway: Option<GatewayOptions>,
     /// Command-line flags such as `--no-tun`, applied on top of every compiled network.
     pub flags: FlagsPatch,
+}
+
+/// Turns this node into an access gateway for the applications the platform publishes on it.
+pub struct GatewayOptions {
+    pub listen: std::net::SocketAddr,
+    /// Certificate chain and private key, PEM. Plain HTTP without it.
+    pub tls: Option<(PathBuf, PathBuf)>,
+    /// Defaults to `<control-url>/p/gateway`.
+    pub login_url: Option<String>,
 }
 
 /// Starts, replaces and stops instances on the native manager.
 pub struct ManagerApplier {
     manager: Arc<NativeInstanceManager>,
     flags: FlagsPatch,
+    gateway: Option<Arc<Gateway>>,
 }
 
 impl ManagerApplier {
     pub fn new(manager: Arc<NativeInstanceManager>, flags: FlagsPatch) -> Self {
-        Self { manager, flags }
+        Self { manager, flags, gateway: None }
+    }
+
+    pub fn with_gateway(mut self, gateway: Arc<Gateway>) -> Self {
+        self.gateway = Some(gateway);
+        self
     }
 
     fn start(&self, toml: &str, expected: uuid::Uuid) -> Result<()> {
@@ -63,6 +81,13 @@ impl Applier for ManagerApplier {
                 .with_context(|| format!("starting network {}", compiled.network_id))?;
         }
         Ok(())
+    }
+
+    fn publish(&mut self, networks: &[NetworkMap]) {
+        if let Some(gateway) = &self.gateway {
+            let apps: Vec<_> = networks.iter().flat_map(|n| n.apps.iter().cloned()).collect();
+            gateway.set_apps_json(&apps);
+        }
     }
 
     /// Data-plane bytes this node sent and received, per network instance.
@@ -112,8 +137,44 @@ pub async fn run(
     };
     let mut runner_options = Options::new(path);
     runner_options.public_host = options.public_host;
-    let mut runner = Runner::new(state, runner_options, ManagerApplier::new(manager, options.flags))?;
+    let mut applier = ManagerApplier::new(manager, options.flags);
+    if let Some(gateway) = options.gateway {
+        applier = applier.with_gateway(start_gateway(gateway, &state.control_url).await?);
+    }
+    let mut runner = Runner::new(state, runner_options, applier)?;
     runner.run(stop).await
+}
+
+/// Binds the listener, then serves it and keeps the verification keys current.
+async fn start_gateway(options: GatewayOptions, control_url: &str) -> Result<Arc<Gateway>> {
+    let login_url = options.login_url.unwrap_or_else(|| format!("{}/p/gateway", control_url.trim_end_matches('/')));
+    let acceptor = options
+        .tls
+        .map(|(cert, key)| fasttier_platform_gateway::acceptor_from_pem(&cert, &key))
+        .transpose()
+        .context("loading the gateway certificate")?;
+    let listener = tokio::net::TcpListener::bind(options.listen).await.with_context(|| format!("binding the gateway on {}", options.listen))?;
+    let gateway = Gateway::new(login_url);
+    tokio::spawn(gateway.clone().serve(listener, acceptor));
+    let client = ControlClient::new(control_url, None)?;
+    let keys = gateway.clone();
+    tokio::spawn(async move {
+        loop {
+            let wait = match client.gateway_jwks().await {
+                Ok(document) => {
+                    keys.set_keys_json(&document);
+                    Duration::from_secs(300)
+                }
+                Err(error) => {
+                    tracing::warn!(error = %format_args!("{error:#}"), "fetching the gateway keys failed");
+                    Duration::from_secs(15)
+                }
+            };
+            tokio::time::sleep(wait).await;
+        }
+    });
+    tracing::info!(listen = %options.listen, "access gateway started");
+    Ok(gateway)
 }
 
 /// Runs [`run`] in the background; the task ends with the process or when the platform rejects this device.

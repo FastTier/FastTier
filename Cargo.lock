@@ -2547,6 +2547,7 @@ dependencies = [
  "easytier-proto",
  "encoding",
  "fasttier-platform-client",
+ "fasttier-platform-gateway",
  "flume 0.12.0",
  "forwarded-header-value",
  "futures",

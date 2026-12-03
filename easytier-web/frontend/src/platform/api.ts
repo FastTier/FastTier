@@ -60,6 +60,8 @@ export interface Member { id: string; email: string | null; username: string | n
 export interface Invitation { id: string; code: string; kind: string; target: string | null; role: string; max_uses: number; used_count: number; expires_at: number | null; created_at: number }
 export interface Route { id: string; cidr: string; kind: string; via_node_id: string; backup_node_id: string | null; approved: boolean; enabled: boolean }
 export interface Forward { id: string; node_id: string; proto: 'tcp' | 'udp'; public_port: number; target_ip: string; target_port: number; label: string; enabled: boolean }
+export interface AppPolicy { require: 'public' | 'login' | 'org' | 'rules'; roles: string[]; emails: string[]; email_domains: string[] }
+export interface GatewayApp { id: string; network_id: string; node_id: string; host: string; scheme: 'http' | 'https'; target_ip: string; target_port: number; label: string; policy: AppPolicy; enabled: boolean; created_at: number }
 export interface DnsRecord { id: string; name: string; type: string; value: string; ttl: number }
 export interface JoinKey { id: string; label: string; network_ids: string[]; tags: string[]; max_uses: number | null; used_count: number; expires_at: number | null; created_at: number }
 export interface AuditLog { id: string; actor_user_id: string | null; action: string; target_kind: string; target_id: string; detail: Record<string, unknown>; created_at: number }
@@ -120,6 +122,13 @@ export const api = {
     createForward: (org: string, id: string, b: { node_id: string; proto: string; public_port: number; target_ip: string; target_port: number; label?: string }) =>
         post<{ id: string }>(`${o(org)}/networks/${id}/forwards`, b),
     deleteForward: (org: string, id: string, fid: string) => del<{ ok: boolean }>(`${o(org)}/networks/${id}/forwards/${fid}`),
+    apps: (org: string, id: string) => get<{ apps: GatewayApp[] }>(`${o(org)}/networks/${id}/apps`),
+    createApp: (org: string, id: string, b: { node_id: string; host: string; scheme?: string; target_ip: string; target_port: number; label?: string; policy?: Partial<AppPolicy> }) =>
+        post<{ id: string }>(`${o(org)}/networks/${id}/apps`, b),
+    updateApp: (org: string, id: string, aid: string, b: { label?: string; enabled?: boolean; policy?: AppPolicy }) =>
+        patch<{ ok: boolean }>(`${o(org)}/networks/${id}/apps/${aid}`, b),
+    deleteApp: (org: string, id: string, aid: string) => del<{ ok: boolean }>(`${o(org)}/networks/${id}/apps/${aid}`),
+    grant: (host: string) => post<{ token: string; expires_at: number }>('/gateway/grant', { host }),
     dns: (org: string, id: string) => get<{ records: DnsRecord[] }>(`${o(org)}/networks/${id}/dns`),
     createDns: (org: string, id: string, b: { name: string; type: string; value: string; ttl?: number }) => post<{ id: string }>(`${o(org)}/networks/${id}/dns`, b),
     deleteDns: (org: string, id: string, rid: string) => del<{ ok: boolean }>(`${o(org)}/networks/${id}/dns/${rid}`),
