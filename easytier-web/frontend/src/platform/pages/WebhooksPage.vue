@@ -5,7 +5,7 @@ import Dialog from 'primevue/dialog';
 import InputText from 'primevue/inputtext';
 import ToggleSwitch from 'primevue/toggleswitch';
 import { api, type Webhook, type WebhookDelivery } from '../api';
-import { currentOrg } from '../session';
+import { can, currentOrg } from '../session';
 import { tr } from '../i18n';
 import { copyText, formatTime, useConfirmDelete, useNotify } from '../use';
 
@@ -83,6 +83,17 @@ async function openDeliveries(hook: Webhook) {
     deliveries.value = [];
     try { deliveries.value = (await api.webhookDeliveries(currentOrg.value!.id, hook.id)).deliveries; } catch (error) { notify.fail(error); }
 }
+
+async function retryDelivery(delivery: WebhookDelivery) {
+    const org = currentOrg.value;
+    const hook = viewing.value;
+    if (!org || !hook) return;
+    try {
+        const result = await api.retryWebhookDelivery(org.id, hook.id, delivery.id);
+        notify.ok(tr('webhooks.retried', { status: result.status }));
+        await openDeliveries(hook);
+    } catch (error) { notify.fail(error); }
+}
 </script>
 
 <template>
@@ -151,12 +162,13 @@ async function openDeliveries(hook: Webhook) {
     <Dialog :visible="!!viewing" modal :header="tr('webhooks.deliveries')" style="width: 680px; max-width: 95vw" @update:visible="value => { if (!value) viewing = null; }">
         <div v-if="!deliveries.length" class="ft-empty" data-testid="webhook-delivery-empty">{{ tr('webhooks.delivery_empty') }}</div>
         <div v-else class="ft-table-wrap"><table class="ft-table" data-testid="webhook-delivery-table">
-            <thead><tr><th>{{ tr('webhooks.event') }}</th><th>{{ tr('common.status') }}</th><th>{{ tr('webhooks.response') }}</th><th>{{ tr('common.time') }}</th></tr></thead>
+            <thead><tr><th>{{ tr('webhooks.event') }}</th><th>{{ tr('common.status') }}</th><th>{{ tr('webhooks.response') }}</th><th>{{ tr('common.time') }}</th><th /></tr></thead>
             <tbody><tr v-for="delivery in deliveries" :key="delivery.id">
                 <td><span class="ft-tag">{{ delivery.event }}</span></td>
                 <td><span class="ft-tag" :class="delivery.status === 'ok' ? 'ok' : 'warn'">{{ delivery.status }}</span></td>
                 <td class="ft-muted">{{ delivery.response_code ?? delivery.error }}</td>
                 <td class="ft-muted">{{ formatTime(delivery.created_at) }}</td>
+                <td><Button v-if="can.network() && delivery.status !== 'ok'" icon="pi pi-replay" text rounded severity="secondary" :aria-label="tr('webhooks.retry')" data-testid="retry-delivery" @click="retryDelivery(delivery)" /></td>
             </tr></tbody>
         </table></div>
     </Dialog>

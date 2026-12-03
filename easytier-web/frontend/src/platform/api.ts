@@ -314,5 +314,7 @@ export const api = {
     updateWebhook: (org: string, id: string, b: { url?: string; events?: string[]; enabled?: boolean }) => patch<{ ok: boolean }>(`${o(org)}/webhooks/${id}`, b),
     deleteWebhook: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/webhooks/${id}`),
     webhookDeliveries: (org: string, id: string) => get<{ deliveries: WebhookDelivery[] }>(`${o(org)}/webhooks/${id}/deliveries`),
+    retryWebhookDelivery: (org: string, id: string, delivery: string) =>
+        post<{ id: string; status: string; response_code: number | null; error: string }>(`${o(org)}/webhooks/${id}/deliveries/${delivery}/retry`, {}),
     testWebhook: (org: string, id: string) => post<{ status: string; response_code: number | null; error: string }>(`${o(org)}/webhooks/${id}/test`),
 };

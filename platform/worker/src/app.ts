@@ -1659,8 +1659,13 @@ export function createApp(deps: Deps) {
   };
 
   async function sendWebhook(hook: any, event: string, data: unknown) {
-    const timestamp = String(now());
     const body = JSON.stringify({ event, org_id: hook.org_id, at: now(), data });
+    return postWebhook(hook, event, body);
+  }
+
+  /** Posts one body with a fresh signature, records the attempt and returns the delivery id. */
+  async function postWebhook(hook: any, event: string, body: string) {
+    const timestamp = String(now());
     const signature = `sha256=${await hmacHex(hook.secret, `${timestamp}.${body}`)}`;
     let status = "failed";
     let code: number | null = null;
@@ -1682,12 +1687,13 @@ export function createApp(deps: Deps) {
     } catch (caught: any) {
       error = String(caught?.message ?? caught);
     }
+    const id = uuid();
     await exec(
       db,
-      "INSERT INTO webhook_deliveries (id, org_id, webhook_id, event, status, response_code, error, created_at) VALUES (?,?,?,?,?,?,?,?)",
-      uuid(), hook.org_id, hook.id, event, status, code, error.slice(0, 500), now(),
+      "INSERT INTO webhook_deliveries (id, org_id, webhook_id, event, status, response_code, error, payload, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+      id, hook.org_id, hook.id, event, status, code, error.slice(0, 500), body, now(),
     );
-    return { status, response_code: code, error };
+    return { id, status, response_code: code, error };
   }
 
   async function emitWebhook(orgId: string, event: string, data: unknown) {
@@ -1775,6 +1781,23 @@ export function createApp(deps: Deps) {
       c.req.param("wid"), org.id,
     );
     return c.json({ deliveries: rows });
+  });
+
+  api.post("/orgs/:org/webhooks/:wid/deliveries/:did/retry", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const delivery = await one<any>(
+      db,
+      "SELECT event, payload FROM webhook_deliveries WHERE id = ? AND webhook_id = ? AND org_id = ?",
+      c.req.param("did"), c.req.param("wid"), org.id,
+    );
+    if (!delivery) throw notFound();
+    const hook = await one<any>(db, "SELECT * FROM webhooks WHERE id = ? AND org_id = ?", c.req.param("wid"), org.id);
+    if (!hook) throw notFound();
+    if (!hook.enabled) throw new HttpError(409, "webhook_disabled");
+    if (typeof delivery.payload !== "string") throw new HttpError(409, "payload_unavailable");
+    const result = await postWebhook(hook, delivery.event, delivery.payload);
+    await audit(org.id, user.id, "webhook.retry", "webhook", hook.id, { delivery: c.req.param("did"), status: result.status });
+    return c.json(result);
   });
 
   api.post("/orgs/:org/webhooks/:wid/test", async (c) => {

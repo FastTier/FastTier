@@ -71,6 +71,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0024_files.sql", include_str!("../../migrations/0024_files.sql")),
     ("0025_device_nonces.sql", include_str!("../../migrations/0025_device_nonces.sql")),
     ("0026_temporary_devices.sql", include_str!("../../migrations/0026_temporary_devices.sql")),
+    ("0027_webhook_payload.sql", include_str!("../../migrations/0027_webhook_payload.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -171,6 +172,7 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/webhooks", get(w::list_webhooks).post(w::create_webhook))
         .route("/orgs/{org}/webhooks/{wid}", patch(w::patch_webhook).delete(w::delete_webhook))
         .route("/orgs/{org}/webhooks/{wid}/deliveries", get(w::list_deliveries))
+        .route("/orgs/{org}/webhooks/{wid}/deliveries/{did}/retry", post(w::retry_delivery))
         .route("/orgs/{org}/webhooks/{wid}/test", post(w::test_webhook))
         .route("/orgs/{org}/networks/{id}/plugins", get(pl::list_plugins).post(pl::create_plugin))
         .route("/orgs/{org}/networks/{id}/plugins/{pid}", patch(pl::patch_plugin).delete(pl::delete_plugin))

@@ -473,7 +473,7 @@ test('a user adds a WireGuard terminal and receives a scannable config', async (
     assert.equal(download.suggestedFilename(), 'my-phone.conf');
     await shot('terminal-config');
 
-    await page.getByRole('dialog').getByRole('button', { name: /close/i }).click();
+    await page.getByRole('dialog', { name: 'WireGuard configuration' }).getByRole('button', { name: /close/i }).click();
     await page.locator('tbody').getByText('my-phone').waitFor();
     await page.locator('tbody').getByText('wg-edge').waitFor();
 

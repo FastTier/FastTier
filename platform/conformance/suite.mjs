@@ -1853,6 +1853,52 @@ describe("webhooks", () => {
   });
 });
 
+describe("webhook retry", () => {
+  const base = () => `/orgs/${state.org}/webhooks`;
+  const bodies = [];
+  let server;
+  let endpoint;
+
+  before(async () => {
+    server = createServer((request, response) => {
+      let body = "";
+      request.on("data", (chunk) => (body += chunk));
+      request.on("end", () => {
+        bodies.push(body);
+        response.writeHead(bodies.length === 1 ? 500 : 204).end();
+      });
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    endpoint = `http://127.0.0.1:${server.address().port}/hook`;
+  });
+
+  after(() => server.close());
+
+  it("replays a failed delivery with the same body", async () => {
+    const hook = await ok("POST", base(), { token: state.bob, body: { url: endpoint, events: ["node.enrolled"] } }, 201);
+    const failed = await ok("POST", `${base()}/${hook.id}/test`, { token: state.bob });
+    assert.deepEqual([failed.status, failed.response_code], ["failed", 500]);
+    const listed = await ok("GET", `${base()}/${hook.id}/deliveries`, { token: state.bob });
+    assert.deepEqual(listed.deliveries.map((d) => [d.event, d.status]), [["test", "failed"]]);
+
+    await ok("PATCH", `${base()}/${hook.id}`, { token: state.bob, body: { enabled: false } });
+    await fails("POST", `${base()}/${hook.id}/deliveries/${listed.deliveries[0].id}/retry`, { token: state.bob }, 409, "webhook_disabled");
+    await ok("PATCH", `${base()}/${hook.id}`, { token: state.bob, body: { enabled: true } });
+
+    const retried = await ok("POST", `${base()}/${hook.id}/deliveries/${listed.deliveries[0].id}/retry`, { token: state.bob });
+    assert.deepEqual([retried.status, retried.response_code], ["ok", 204]);
+    assert.notEqual(retried.id, listed.deliveries[0].id, "the retry is a new delivery");
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[1], bodies[0], "the endpoint sees the stored body again");
+    const after = await ok("GET", `${base()}/${hook.id}/deliveries`, { token: state.bob });
+    assert.deepEqual(after.deliveries.map((d) => [d.status, d.response_code]), [["ok", 204], ["failed", 500]]);
+
+    await fails("POST", `${base()}/${hook.id}/deliveries/nope/retry`, { token: state.bob }, 404);
+    await ok("DELETE", `${base()}/${hook.id}`, { token: state.bob });
+    await fails("POST", `${base()}/${hook.id}/deliveries/${listed.deliveries[0].id}/retry`, { token: state.bob }, 404);
+  });
+});
+
 describe("pending approval and device replacement", () => {
   it("only allows pending enrollment when the organization enables it", async () => {
     await fails("POST", "/control/v2/enroll", { body: { kind: "node", method: "pending", org_id: state.org, name: "lab-pc" } }, 403, "pending_disabled");

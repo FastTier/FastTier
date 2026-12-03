@@ -143,6 +143,29 @@ pub async fn test_webhook(State(app): State<App>, headers: HeaderMap, Path((org,
     ok(json!({ "status": status, "response_code": response_code, "error": error }))
 }
 
+/// Replays the body of an earlier delivery with a fresh timestamp and signature.
+pub async fn retry_delivery(State(app): State<App>, headers: HeaderMap, Path((org, wid, did)): Path<(String, String, String)>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
+    let org_id = s(&a.org, "id").to_string();
+    let delivery = first(
+        &app.pool,
+        "SELECT event, payload FROM webhook_deliveries WHERE id = ? AND webhook_id = ? AND org_id = ?",
+        p![&did, &wid, &org_id],
+    )
+    .await?
+    .ok_or_else(|| not_found("not_found"))?;
+    let hook = first(&app.pool, "SELECT * FROM webhooks WHERE id = ? AND org_id = ?", p![&wid, &org_id]).await?.ok_or_else(|| not_found("not_found"))?;
+    if i(&hook, "enabled") == 0 {
+        return Err(conflict("webhook_disabled"));
+    }
+    let payload = delivery["payload"].as_str().ok_or_else(|| conflict("payload_unavailable"))?.to_string();
+    let event = s(&delivery, "event").to_string();
+    let (status, response_code, error, id) = post(&app.pool, &hook, &event, &payload).await;
+    audit(&app, Some(&org_id), Some(s(&a.user, "id")), "webhook.retry", "webhook", &wid, json!({ "delivery": did, "status": status })).await?;
+    ok(json!({ "id": id, "status": status, "response_code": response_code, "error": error }))
+}
+
 /// Queues deliveries in the background; handlers never wait for an endpoint.
 pub fn emit(app: &App, org_id: &str, event: &str, data: Value) {
     let pool = app.pool.clone();
@@ -167,10 +190,16 @@ async fn deliver(pool: &SqlitePool, org_id: &str, event: &str, data: &Value) -> 
 }
 
 async fn send(pool: &SqlitePool, hook: &Value, event: &str, data: &Value) -> (String, Option<i64>, String) {
+    let body = json!({ "event": event, "org_id": hook["org_id"], "at": now(), "data": data }).to_string();
+    let (status, code, error, _) = post(pool, hook, event, &body).await;
+    (status, code, error)
+}
+
+/// Posts one body, records the attempt and returns its outcome and delivery id.
+async fn post(pool: &SqlitePool, hook: &Value, event: &str, body: &str) -> (String, Option<i64>, String, String) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let timestamp = now().to_string();
-    let body = json!({ "event": event, "org_id": hook["org_id"], "at": now(), "data": data }).to_string();
-    let signature = sign(s(hook, "secret"), &timestamp, &body);
+    let signature = sign(s(hook, "secret"), &timestamp, body);
     let outcome = match reqwest::Client::builder().timeout(Duration::from_secs(5)).build() {
         Err(error) => (None, error.to_string()),
         Ok(client) => match client
@@ -179,7 +208,7 @@ async fn send(pool: &SqlitePool, hook: &Value, event: &str, data: &Value) -> (St
             .header("x-fasttier-event", event)
             .header("x-fasttier-timestamp", &timestamp)
             .header("x-fasttier-signature", &signature)
-            .body(body)
+            .body(body.to_string())
             .send()
             .await
         {
@@ -190,13 +219,14 @@ async fn send(pool: &SqlitePool, hook: &Value, event: &str, data: &Value) -> (St
     let (code, error) = outcome;
     let status = if code.is_some_and(|code| (200..300).contains(&code)) && error.is_empty() { "ok" } else { "failed" };
     let error = if status == "failed" && error.is_empty() { format!("HTTP {}", code.unwrap_or(0)) } else { error };
+    let id = uuid();
     let _ = run(
         pool,
-        "INSERT INTO webhook_deliveries (id, org_id, webhook_id, event, status, response_code, error, created_at) VALUES (?,?,?,?,?,?,?,?)",
-        p![uuid(), s(hook, "org_id"), s(hook, "id"), event, status, code, &error, now()],
+        "INSERT INTO webhook_deliveries (id, org_id, webhook_id, event, status, response_code, error, payload, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        p![&id, s(hook, "org_id"), s(hook, "id"), event, status, code, &error, body, now()],
     )
     .await;
-    (status.to_string(), code, error)
+    (status.to_string(), code, error, id)
 }
 
 #[cfg(test)]

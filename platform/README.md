@@ -388,6 +388,7 @@ POST   /orgs/{org}/webhooks                      {url, events}
 PATCH  /orgs/{org}/webhooks/{id}                 {url?, events?, enabled?}
 DELETE /orgs/{org}/webhooks/{id}
 GET    /orgs/{org}/webhooks/{id}/deliveries
+POST   /orgs/{org}/webhooks/{id}/deliveries/{delivery}/retry
 POST   /orgs/{org}/webhooks/{id}/test
 ```
 
@@ -404,7 +405,11 @@ The signature is `sha256=` plus the hex HMAC-SHA256 of
 replays by checking the timestamp. Backends give an endpoint five seconds and
 record the outcome (`ok`/`failed`, response code, error) for the deliveries
 view; `POST …/test` sends a `test` event synchronously and reports the answer.
-The console has a Webhooks page for the same operations.
+The original body is kept with each delivery, so
+`POST …/deliveries/{delivery}/retry` posts it again with a new timestamp and
+signature and records a new attempt — useful after an endpoint outage. A retry
+of a disabled hook answers 409 `webhook_disabled`. The console has a Webhooks
+page for the same operations and a retry button on failed deliveries.
 
 ## Password recovery and mail
 
