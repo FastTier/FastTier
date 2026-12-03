@@ -306,12 +306,12 @@ pub async fn wg_config(State(app): State<App>, headers: HeaderMap, bytes: Bytes)
     }
 }
 
-struct Device {
-    kind: &'static str,
-    row: Value,
+pub(crate) struct Device {
+    pub(crate) kind: &'static str,
+    pub(crate) row: Value,
 }
 
-async fn device_auth(app: &App, headers: &HeaderMap) -> Res<Device> {
+pub(crate) async fn device_auth(app: &App, headers: &HeaderMap) -> Res<Device> {
     let token = bearer(headers).ok_or_else(|| unauthorized("unauthorized"))?;
     let hash = sha256_hex(&token);
     if let Some(row) = first(&app.pool, "SELECT * FROM nodes WHERE token_hash = ?", p![&hash]).await? {
@@ -424,6 +424,24 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
                     p![&nid, s(d, "id")],
                 )
                 .await?
+            );
+            entry["plugins"] = json!(
+                all(&app.pool, "SELECT id, kind, name, config FROM plugins WHERE network_id = ? AND node_id = ? AND enabled = 1 ORDER BY created_at", p![&nid, s(d, "id")])
+                    .await?
+                    .into_iter()
+                    .map(|r| json!({ "id": r["id"], "kind": r["kind"], "name": r["name"], "config": json_col(&r, "config") }))
+                    .collect::<Vec<_>>()
+            );
+            entry["jobs"] = json!(
+                all(
+                    &app.pool,
+                    "SELECT j.id, j.action, p.kind, p.config FROM plugin_jobs j JOIN plugins p ON p.id = j.plugin_id WHERE p.node_id = ? AND p.network_id = ? AND j.status = 'pending' ORDER BY j.created_at",
+                    p![s(d, "id"), &nid],
+                )
+                .await?
+                .into_iter()
+                .map(|r| json!({ "id": r["id"], "action": r["action"], "kind": r["kind"], "config": json_col(&r, "config") }))
+                .collect::<Vec<_>>()
             );
             entry["apps"] = json!(
                 all(

@@ -7,10 +7,10 @@
 use crate::client::{ControlClient, ControlError, Watch};
 use crate::compile::{Compiled, compile, tag_endpoint};
 use crate::state::State;
-use crate::types::{MapResponse, NetworkMap, Report, Verdict};
+use crate::types::{Job, MapResponse, NetworkMap, Report, Verdict};
 use anyhow::{Context, Result};
-use serde_json::json;
-use std::{collections::BTreeMap, future::Future, path::PathBuf, time::Duration};
+use serde_json::{Value, json};
+use std::{collections::{BTreeMap, BTreeSet}, future::Future, path::PathBuf, time::Duration};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -75,6 +75,12 @@ pub trait Applier {
     /// Empty when the device is pending, blocked or has left every network.
     fn publish(&mut self, _networks: &[NetworkMap]) {}
 
+    /// Runs a plugin action the platform queued for this node; the text is
+    /// reported back as the job's detail.
+    async fn run_job(&mut self, kind: &str, _config: &Value) -> Result<String> {
+        anyhow::bail!("plugin kind {kind} is not supported by this node")
+    }
+
     /// Cumulative traffic of every running instance, keyed by instance id.
     fn counters(&self) -> BTreeMap<Uuid, Counters> {
         BTreeMap::new()
@@ -132,6 +138,8 @@ pub struct Runner<A: Applier> {
     last_report: Option<Instant>,
     failures: u32,
     idle: bool,
+    /// Jobs already attempted, so a poll before the report lands does not run them twice.
+    attempted: BTreeSet<String>,
 }
 
 fn port_is_free(port: u16) -> bool {
@@ -142,7 +150,7 @@ impl<A: Applier> Runner<A> {
     pub fn new(state: State, options: Options, applier: A) -> Result<Self> {
         let client = ControlClient::new(&state.control_url, Some(state.device_token.clone()))?;
         let transport = options.transport;
-        Ok(Self { client, state, options, applier, running: BTreeMap::new(), instance_network: BTreeMap::new(), baselines: BTreeMap::new(), pending: BTreeMap::new(), blocked: false, networks: Vec::new(), revision: None, transport, upgrade_at: None, last_report: None, failures: 0, idle: false })
+        Ok(Self { client, state, options, applier, running: BTreeMap::new(), instance_network: BTreeMap::new(), baselines: BTreeMap::new(), pending: BTreeMap::new(), blocked: false, networks: Vec::new(), revision: None, transport, upgrade_at: None, last_report: None, failures: 0, idle: false, attempted: BTreeSet::new() })
     }
 
     pub fn transport(&self) -> Transport {
@@ -278,9 +286,28 @@ impl<A: Applier> Runner<A> {
         let blocked = map.limit.as_ref().is_some_and(|v| v.is_blocked());
         let served = if blocked { &[][..] } else { &map.networks[..] };
         self.applier.publish(served);
+        if !blocked {
+            self.run_jobs(&map.networks).await;
+        }
         self.state.save(&self.options.state_path)?;
         self.revision = Some(map.revision);
         Ok(())
+    }
+
+    /// Runs every queued plugin action once and reports the outcome.
+    async fn run_jobs(&mut self, networks: &[NetworkMap]) {
+        let jobs: Vec<Job> = networks.iter().flat_map(|network| network.jobs.iter().cloned()).filter(|job| !self.attempted.contains(&job.id)).collect();
+        for job in jobs {
+            self.attempted.insert(job.id.clone());
+            let outcome = self.applier.run_job(&job.kind, &job.config).await;
+            let (status, detail) = match outcome {
+                Ok(detail) => ("done", detail),
+                Err(error) => ("failed", format!("{error:#}")),
+            };
+            if let Err(error) = self.client.complete_job(&job.id, status, &detail).await {
+                tracing::warn!(job = %job.id, %error, "reporting the outcome of a plugin action failed");
+            }
+        }
     }
 
     async fn reconcile_to(&mut self, desired: Vec<Compiled>) -> Result<()> {

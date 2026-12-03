@@ -63,7 +63,7 @@ test('registers, creates an organisation and a network', async () => {
 
 test('adds a DNS record and evaluates an access rule', async () => {
     await page.getByRole('tab', { name: 'DNS' }).click();
-    await page.getByPlaceholder('Name').fill('printer');
+    await page.getByPlaceholder('Name', { exact: true }).fill('printer');
     await page.getByPlaceholder('Value').fill('10.144.0.20');
     await page.getByRole('button', { name: 'Add record' }).click();
     await page.getByText('10.144.0.20').first().waitFor();
@@ -350,6 +350,51 @@ test('an admin publishes an application and the console grants access to it', as
     await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
     await page.locator('[data-testid=app-table]').waitFor({ state: 'detached', timeout: 8000 });
     assert.deepEqual(await appsSeenByNode(), []);
+});
+
+test('an admin wakes a machine through the plugins tab', async () => {
+    const api = async (method, path, body, token) => {
+        const response = await fetch(`${base}/api/platform/v1${path}`, {
+            method,
+            headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        assert.ok(response.ok, `${method} ${path} -> ${response.status}`);
+        return response.json();
+    };
+    const login = await api('POST', '/auth/login', { identifier: `admin-${suffix}@example.com`, password: 'correct-horse-battery' });
+    const { orgs } = await api('GET', '/me', undefined, login.token);
+    const org = orgs.find(o => o.name === `Acme ${suffix}`);
+    const { networks } = await api('GET', `/orgs/${org.id}/networks`, undefined, login.token);
+    const key = await api('POST', `/orgs/${org.id}/join-keys`, { network_ids: [networks[0].id], label: 'wol' }, login.token);
+    const node = await api('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'wol-edge' });
+    const pendingJobs = async () => (await api('GET', '/control/v2/map', undefined, node.device_token)).networks.flatMap(entry => entry.jobs ?? []);
+
+    await page.goto(`${base}/#/p/networks`);
+    await page.locator('tbody').getByText(networks[0].name).first().click();
+    await page.getByRole('tab', { name: 'Plugins' }).click();
+    await page.locator('[data-testid=plugin-node]').click();
+    await page.getByRole('option', { name: 'wol-edge' }).click();
+    await page.locator('[data-testid=plugin-name]').fill('desk-pc');
+    await page.locator('[data-testid=plugin-mac]').fill('AA-BB-CC-DD-EE-01');
+    await page.locator('[data-testid=plugin-add]').click();
+    const row = page.locator('[data-testid=plugin-table] tr', { hasText: 'desk-pc' });
+    await row.waitFor({ timeout: 8000 });
+    await row.getByText('aabbccddee01').waitFor();
+    await shot('plugins');
+
+    await row.locator('[data-testid=plugin-wake]').click();
+    await page.getByText('Magic packet queued for desk-pc.').first().waitFor();
+    let jobs = [];
+    for (let i = 0; i < 40 && jobs.length === 0; i++) {
+        jobs = await pendingJobs();
+        if (jobs.length === 0) await page.waitForTimeout(100);
+    }
+    assert.deepEqual(jobs.map(job => [job.kind, job.action, job.config.mac]), [['wol', 'wake', 'aabbccddee01']]);
+
+    await row.locator('button').last().click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
+    await page.locator('[data-testid=plugin-table]').waitFor({ state: 'detached', timeout: 8000 });
 });
 
 test('collapsing the sidebar keeps two-character labels', async () => {

@@ -13,12 +13,17 @@ use std::{collections::BTreeMap, sync::{Arc, Mutex}, time::Duration};
 use uuid::Uuid;
 
 #[derive(Clone, Default)]
-struct Recorder(Arc<Mutex<Vec<Plan>>>, Arc<Mutex<BTreeMap<Uuid, Counters>>>, Arc<Mutex<Vec<Vec<String>>>>);
+struct Recorder(Arc<Mutex<Vec<Plan>>>, Arc<Mutex<BTreeMap<Uuid, Counters>>>, Arc<Mutex<Vec<Vec<String>>>>, Arc<Mutex<Vec<(String, String)>>>);
 
 impl Applier for Recorder {
     async fn apply(&mut self, plan: &Plan) -> Result<()> {
         self.0.lock().unwrap().push(plan.clone());
         Ok(())
+    }
+
+    async fn run_job(&mut self, kind: &str, config: &Value) -> Result<String> {
+        self.3.lock().unwrap().push((kind.to_string(), config["mac"].as_str().unwrap_or_default().to_string()));
+        Ok(format!("ran {kind}"))
     }
 
     fn publish(&mut self, networks: &[NetworkMap]) {
@@ -300,4 +305,53 @@ async fn organisations_that_allow_self_enrolment_are_discoverable() {
     assert!(answer["orgs"].as_array().unwrap().iter().any(|org| org["id"] == fx.org.as_str()), "{answer}");
     let filtered = client.orgs("nothing-matches-this").await.unwrap();
     assert!(filtered["orgs"].as_array().unwrap().is_empty(), "{filtered}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_actions_run_once_and_are_reported_back() {
+    let fx = fixture().await;
+    let http = reqwest::Client::new();
+    let dir = std::env::temp_dir().join(format!("ft-e2e-{}", uuid::Uuid::new_v4()));
+    let state_path = dir.join("state.json");
+    let state = enroll_node(&fx.url, "wol-node", EnrollMethod::JoinKey { join_key: fx.join_key.clone() }, &state_path).await.unwrap();
+    let plugin = post(
+        &http,
+        &format!("{}/orgs/{}/networks/{}/plugins", fx.api, fx.org, fx.network),
+        Some(&fx.token),
+        json!({ "node_id": state.device_id, "kind": "wol", "name": "desk", "config": { "mac": "AA-BB-CC-DD-EE-01" } }),
+    )
+    .await;
+    let job = post(&http, &format!("{}/orgs/{}/networks/{}/plugins/{}/run", fx.api, fx.org, fx.network, plugin["id"].as_str().unwrap()), Some(&fx.token), json!({})).await;
+
+    let recorder = Recorder::default();
+    let mut options = Options::new(state_path.clone());
+    options.poll_every = Duration::from_millis(100);
+    options.wait_secs = 2;
+    options.base_port = 28310;
+    let mut runner = Runner::new(state.clone(), options, recorder.clone()).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move { runner.run(async { let _ = stopped.await; }).await.unwrap() });
+
+    for _ in 0..200 {
+        if !recorder.3.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(recorder.3.lock().unwrap().as_slice(), [("wol".to_string(), "aabbccddee01".to_string())]);
+
+    let me = ControlClient::new(&fx.url, Some(state.device_token.clone())).unwrap();
+    let mut jobs = 1;
+    for _ in 0..200 {
+        jobs = me.map(None, 0).await.unwrap().networks.iter().map(|n| n.jobs.len()).sum();
+        if jobs == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(jobs, 0, "the finished job is no longer queued");
+
+    stop.send(()).unwrap();
+    handle.await.unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }

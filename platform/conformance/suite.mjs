@@ -507,6 +507,48 @@ describe("access gateway (published apps)", () => {
   });
 });
 
+describe("plugins (WOL)", () => {
+  const base = () => `/orgs/${state.org}/networks/${state.net}/plugins`;
+  const plugin = (extra = {}) => ({ node_id: state.nodeA.device_id, kind: "wol", name: "desk-pc", config: { mac: "AA-BB-CC-DD-EE-01" }, ...extra });
+
+  it("validates the request", async () => {
+    await fails("POST", base(), { token: state.bob, body: plugin({ kind: "usb" }) }, 400, "invalid_kind");
+    await fails("POST", base(), { token: state.bob, body: plugin({ config: { mac: "zz" } }) }, 400, "invalid_mac");
+    await fails("POST", base(), { token: state.bob, body: plugin({ config: { mac: "aa-bb-cc-dd-ee-ff", broadcast: "300.1.1.1" } }) }, 400);
+    await fails("POST", base(), { token: state.bob, body: plugin({ config: { mac: "aa-bb-cc-dd-ee-ff", port: 0 } }) }, 400);
+    await fails("POST", base(), { token: state.bob, body: plugin({ node_id: "nope" }) }, 400, "node_not_in_network");
+  });
+
+  it("hands a wake job to its node and records the outcome", async () => {
+    const created = await ok("POST", base(), { token: state.bob, body: plugin() }, 201);
+    await fails("POST", base(), { token: state.bob, body: plugin() }, 409, "name_in_use");
+    const listed = await ok("GET", base(), { token: state.bob });
+    assert.deepEqual(listed.plugins.map((p) => [p.kind, p.name, p.config.mac]), [["wol", "desk-pc", "aabbccddee01"]]);
+    const a = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.deepEqual(a.networks[0].plugins.map((p) => p.name), ["desk-pc"]);
+    assert.deepEqual(a.networks[0].jobs, []);
+    const b = await ok("GET", "/control/v2/map", { token: state.nodeB.device_token });
+    assert.deepEqual(b.networks[0].plugins, []);
+
+    const job = await ok("POST", `${base()}/${created.id}/run`, { token: state.bob, body: {} });
+    assert.equal(job.status, "pending");
+    const pending = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.deepEqual(pending.networks[0].jobs.map((j) => [j.id, j.action, j.kind, j.config.mac]), [[job.id, "wake", "wol", "aabbccddee01"]]);
+    await fails("POST", `/control/v2/jobs/${job.id}`, { token: state.nodeB.device_token, body: { status: "done" } }, 403, "not_job_owner");
+    await ok("POST", `/control/v2/jobs/${job.id}`, { token: state.nodeA.device_token, body: { status: "done" } });
+    await fails("POST", `/control/v2/jobs/${job.id}`, { token: state.nodeA.device_token, body: { status: "done" } }, 409, "job_finished");
+    assert.deepEqual((await ok("GET", "/control/v2/map", { token: state.nodeA.device_token })).networks[0].jobs, []);
+    state.plugin = created.id;
+  });
+
+  it("stops offering a disabled plugin", async () => {
+    await ok("PATCH", `${base()}/${state.plugin}`, { token: state.bob, body: { enabled: false } });
+    assert.deepEqual((await ok("GET", "/control/v2/map", { token: state.nodeA.device_token })).networks[0].plugins, []);
+    await fails("POST", `${base()}/${state.plugin}/run`, { token: state.bob, body: {} }, 400, "plugin_disabled");
+    await ok("DELETE", `${base()}/${state.plugin}`, { token: state.bob });
+  });
+});
+
 describe("pending approval and device replacement", () => {
   it("only allows pending enrollment when the organization enables it", async () => {
     await fails("POST", "/control/v2/enroll", { body: { kind: "node", method: "pending", org_id: state.org, name: "lab-pc" } }, 403, "pending_disabled");

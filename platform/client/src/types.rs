@@ -3,6 +3,17 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// One action the platform wants this node to run for a plugin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Job {
+    pub id: String,
+    #[serde(default)]
+    pub action: String,
+    pub kind: String,
+    #[serde(default)]
+    pub config: Value,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum EnrollMethod {
@@ -92,6 +103,11 @@ pub struct NetworkMap {
     /// not interpret them; `fasttier-platform-gateway` does.
     #[serde(default)]
     pub apps: Vec<Value>,
+    /// Plugins this node hosts, and the actions the platform queued for them.
+    #[serde(default)]
+    pub plugins: Vec<Value>,
+    #[serde(default)]
+    pub jobs: Vec<Job>,
     #[serde(default)]
     pub acl: Value,
     #[serde(default)]

@@ -19,6 +19,8 @@ fn map(device: &str, routes: Vec<Route>) -> NetworkMap {
         peers: vec![Peer { id: "exit-1".into(), name: "hq".into(), ip: "10.126.0.2".into(), endpoints: vec!["tcp://1.2.3.4:11010#net=net-1".into(), "udp://5.6.7.8:11010".into()] }],
         forwards: vec![],
         apps: vec![],
+        plugins: vec![],
+        jobs: vec![],
         acl: Value::Null,
         dns: Value::Null,
     }

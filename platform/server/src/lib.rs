@@ -19,6 +19,7 @@ mod billing;
 mod control;
 mod devices;
 mod gateway;
+mod plugins;
 mod limits;
 mod networks;
 pub mod util;
@@ -37,6 +38,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0005_wireguard.sql", include_str!("../../migrations/0005_wireguard.sql")),
     ("0006_port_forwards.sql", include_str!("../../migrations/0006_port_forwards.sql")),
     ("0007_gateway_apps.sql", include_str!("../../migrations/0007_gateway_apps.sql")),
+    ("0008_plugins.sql", include_str!("../../migrations/0008_plugins.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -79,6 +81,7 @@ pub fn router(app: App) -> Router {
     use control as c;
     use devices as d;
     use gateway as g;
+    use plugins as pl;
     use limits as lim;
     use networks as n;
     let api = Router::new()
@@ -106,6 +109,10 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/networks/{id}/forwards/{fid}", delete(n::delete_forward))
         .route("/orgs/{org}/networks/{id}/apps", get(g::list_apps).post(g::create_app))
         .route("/orgs/{org}/networks/{id}/apps/{aid}", patch(g::patch_app).delete(g::delete_app))
+        .route("/orgs/{org}/networks/{id}/plugins", get(pl::list_plugins).post(pl::create_plugin))
+        .route("/orgs/{org}/networks/{id}/plugins/{pid}", patch(pl::patch_plugin).delete(pl::delete_plugin))
+        .route("/orgs/{org}/networks/{id}/plugins/{pid}/run", post(pl::run_plugin))
+        .route("/control/v2/jobs/{id}", post(pl::finish_job))
         .route("/gateway/jwks", get(g::jwks))
         .route("/gateway/grant", post(g::grant))
         .route("/orgs/{org}/networks/{id}/dns", get(n::list_dns).post(n::create_dns))

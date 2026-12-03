@@ -11,7 +11,7 @@ import TabPanel from 'primevue/tabpanel';
 import TabPanels from 'primevue/tabpanels';
 import Tabs from 'primevue/tabs';
 import Textarea from 'primevue/textarea';
-import { api, type DnsRecord, type Forward, type GatewayApp, type Network, type NodeInfo, type Route } from '../api';
+import { api, type DnsRecord, type Forward, type GatewayApp, type Network, type NodeInfo, type Plugin, type Route } from '../api';
 import { can, currentOrg } from '../session';
 import { tr, type MessageKey } from '../i18n';
 import { useConfirmDelete, useNotify } from '../use';
@@ -43,6 +43,8 @@ const memberNodes = computed(() => (network.value?.members ?? []).filter(member 
 const apps = ref<GatewayApp[]>([]);
 const appForm = ref({ node_id: '', host: '', scheme: 'http', target_ip: '', target_port: null as number | null, require: 'login', roles: '', emails: '', email_domains: '', label: '' });
 const appRequires = ['public', 'login', 'org', 'rules'];
+const plugins = ref<Plugin[]>([]);
+const pluginForm = ref({ node_id: '', name: '', mac: '' });
 const dnsForm = ref({ name: '', type: 'A', value: '', ttl: 300 });
 const dnsTypes = ['A', 'AAAA', 'CNAME', 'TXT', 'SRV', 'MX'];
 
@@ -55,6 +57,7 @@ async function load() {
         routes.value = (await api.routes(orgId.value, id.value)).routes;
         forwards.value = (await api.forwards(orgId.value, id.value)).forwards;
         apps.value = (await api.apps(orgId.value, id.value)).apps;
+        plugins.value = (await api.plugins(orgId.value, id.value)).plugins;
         if (can.network()) {
             const acl = await api.acl(orgId.value, id.value);
             aclDefault.value = acl.default_action;
@@ -157,6 +160,36 @@ function removeApp(item: GatewayApp) {
     });
 }
 
+async function addPlugin() {
+    const f = pluginForm.value;
+    try {
+        await api.createPlugin(orgId.value, id.value, { node_id: f.node_id, kind: 'wol', name: f.name.trim(), config: { mac: f.mac.trim() } });
+        pluginForm.value = { ...f, name: '', mac: '' };
+        notify.ok(tr('common.created'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+async function wake(item: Plugin) {
+    try {
+        await api.runPlugin(orgId.value, id.value, item.id);
+        notify.ok(tr('plugins.woken', { name: item.name }));
+    } catch (error) { notify.fail(error); }
+}
+
+async function togglePlugin(item: Plugin) {
+    try {
+        await api.updatePlugin(orgId.value, id.value, item.id, { enabled: !item.enabled });
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+function removePlugin(item: Plugin) {
+    confirmDelete(item.name, async () => {
+        try { await api.deletePlugin(orgId.value, id.value, item.id); await load(); } catch (error) { notify.fail(error); }
+    });
+}
+
 async function addDns() {
     const f = dnsForm.value;
     try {
@@ -188,6 +221,7 @@ function removeDns(record: DnsRecord) {
                 <Tab value="routes">{{ tr('networks.tab_routes') }}</Tab>
                 <Tab value="forwards">{{ tr('networks.tab_forwards') }}</Tab>
                 <Tab value="apps">{{ tr('networks.tab_apps') }}</Tab>
+                <Tab value="plugins">{{ tr('networks.tab_plugins') }}</Tab>
                 <Tab value="dns">{{ tr('networks.tab_dns') }}</Tab>
             </TabList>
             <TabPanels>
@@ -307,6 +341,31 @@ function removeDns(record: DnsRecord) {
                             <td style="white-space: nowrap">
                                 <Button v-if="can.network()" size="small" text :label="tr(item.enabled ? 'common.disable' : 'common.enable')" @click="toggleApp(item)" />
                                 <Button v-if="can.network()" icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removeApp(item)" />
+                            </td>
+                        </tr></tbody>
+                    </table></div>
+                </TabPanel>
+
+                <TabPanel value="plugins">
+                    <div v-if="can.network()" class="ft-row" style="margin-bottom: 14px">
+                        <Select v-model="pluginForm.node_id" data-testid="plugin-node" :options="memberNodes" option-label="name" option-value="id" :placeholder="tr('plugins.node')" />
+                        <InputText v-model="pluginForm.name" data-testid="plugin-name" :placeholder="tr('plugins.name')" />
+                        <InputText v-model="pluginForm.mac" data-testid="plugin-mac" :placeholder="tr('plugins.mac')" class="ft-mono" />
+                        <Button icon="pi pi-plus" :label="tr('plugins.new')" data-testid="plugin-add"
+                            :disabled="!pluginForm.node_id || !pluginForm.name.trim() || !pluginForm.mac.trim()" @click="addPlugin" />
+                    </div>
+                    <div v-if="!plugins.length" class="ft-empty">{{ tr('common.empty') }}</div>
+                    <div v-else class="ft-table-wrap"><table class="ft-table" data-testid="plugin-table">
+                        <thead><tr><th>{{ tr('plugins.name') }}</th><th>{{ tr('plugins.node') }}</th><th>{{ tr('plugins.mac') }}</th><th>{{ tr('common.status') }}</th><th /></tr></thead>
+                        <tbody><tr v-for="item in plugins" :key="item.id">
+                            <td>{{ item.name }}</td>
+                            <td>{{ nodeName(item.node_id) }}</td>
+                            <td class="ft-mono">{{ item.config.mac }}</td>
+                            <td><span class="ft-tag" :class="item.enabled ? 'ok' : 'warn'">{{ tr(item.enabled ? 'common.active' : 'common.disabled') }}</span></td>
+                            <td style="white-space: nowrap">
+                                <Button v-if="can.network()" size="small" :label="tr('plugins.wake')" :disabled="!item.enabled" data-testid="plugin-wake" @click="wake(item)" />
+                                <Button v-if="can.network()" size="small" text :label="tr(item.enabled ? 'common.disable' : 'common.enable')" @click="togglePlugin(item)" />
+                                <Button v-if="can.network()" icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removePlugin(item)" />
                             </td>
                         </tr></tbody>
                     </table></div>

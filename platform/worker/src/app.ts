@@ -799,6 +799,111 @@ export function createApp(deps: Deps) {
     return c.json({ ok: true });
   });
 
+  const macAddress = (text: string) => {
+    const digits = text.replace(/[:.-]/g, "");
+    return /^[0-9a-f]{12}$/i.test(digits) ? digits.toLowerCase() : null;
+  };
+  const pluginConfig = (kind: string, config: any) => {
+    if (kind !== "wol") throw bad("invalid_kind");
+    const mac = macAddress(str(config, "mac", { required: true, max: 64 })!);
+    if (!mac) throw bad("invalid_mac");
+    const broadcast = str(config, "broadcast", { max: 64 }) ?? "255.255.255.255";
+    if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(broadcast) || broadcast.split(".").some((part) => Number(part) > 255)) throw bad("invalid_request", "broadcast must be an IPv4 address");
+    const port = typeof config?.port === "number" ? config.port : 9;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw bad("invalid_request", "port");
+    return { mac, broadcast, port };
+  };
+  const pluginView = (r: any) => ({
+    id: r.id, network_id: r.network_id, node_id: r.node_id, kind: r.kind, name: r.name,
+    config: json(r.config, {}), enabled: !!r.enabled, created_at: r.created_at,
+  });
+
+  api.get("/orgs/:org/networks/:id/plugins", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"));
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const rows = await many(db, "SELECT * FROM plugins WHERE network_id = ? ORDER BY created_at", network.id);
+    return c.json({ plugins: rows.map(pluginView) });
+  });
+
+  api.post("/orgs/:org/networks/:id/plugins", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const body = await c.req.json().catch(() => ({}));
+    const kind = str(body, "kind", { required: true, max: 32 })!;
+    if (kind !== "wol") throw bad("invalid_kind");
+    const name = str(body, "name", { required: true, max: 120 })!;
+    const nodeId = str(body, "node_id", { required: true, max: 64 })!;
+    if (!(await one(db, "SELECT 1 FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.node_id = ? AND x.network_id = ? AND n.org_id = ?", nodeId, network.id, org.id))) {
+      throw bad("node_not_in_network");
+    }
+    const config = pluginConfig(kind, body?.config);
+    if (await one(db, "SELECT 1 FROM plugins WHERE network_id = ? AND name = ?", network.id, name)) throw new HttpError(409, "name_in_use");
+    const pluginId = uuid();
+    await exec(
+      db,
+      "INSERT INTO plugins (id, org_id, network_id, node_id, kind, name, config, created_at) VALUES (?,?,?,?,?,?,?,?)",
+      pluginId, org.id, network.id, nodeId, kind, name, JSON.stringify(config), now(),
+    );
+    await bump(org.id);
+    await audit(org.id, user.id, "plugin.create", "plugin", pluginId, { kind, name });
+    return c.json({ id: pluginId }, 201);
+  });
+
+  api.patch("/orgs/:org/networks/:id/plugins/:pid", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const row = await one<any>(db, "SELECT * FROM plugins WHERE id = ? AND network_id = ?", c.req.param("pid"), network.id);
+    if (!row) throw notFound();
+    const body = await c.req.json().catch(() => ({}));
+    const name = str(body, "name", { max: 120 }) ?? row.name;
+    const enabled = flag(body, "enabled") ?? row.enabled;
+    await exec(db, "UPDATE plugins SET name = ?, enabled = ? WHERE id = ?", name, enabled, row.id);
+    await bump(org.id);
+    await audit(org.id, user.id, "plugin.update", "plugin", row.id, { name, enabled: !!enabled });
+    return c.json({ ok: true });
+  });
+
+  api.delete("/orgs/:org/networks/:id/plugins/:pid", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const res = await exec(db, "DELETE FROM plugins WHERE id = ? AND network_id = ?", c.req.param("pid"), network.id);
+    if (!res.meta.changes) throw notFound();
+    await exec(db, "DELETE FROM plugin_jobs WHERE plugin_id = ? AND status = 'pending'", c.req.param("pid"));
+    await bump(org.id);
+    await audit(org.id, user.id, "plugin.delete", "plugin", c.req.param("pid"));
+    return c.json({ ok: true });
+  });
+
+  api.post("/orgs/:org/networks/:id/plugins/:pid/run", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const row = await one<any>(db, "SELECT * FROM plugins WHERE id = ? AND network_id = ?", c.req.param("pid"), network.id);
+    if (!row) throw notFound();
+    if (!row.enabled) throw bad("plugin_disabled");
+    const body = await c.req.json().catch(() => ({}));
+    const action = str(body, "action", { max: 32 }) ?? (row.kind === "wol" ? "wake" : "run");
+    if (action !== "wake") throw bad("invalid_action");
+    const jobId = uuid();
+    await exec(db, "INSERT INTO plugin_jobs (id, org_id, plugin_id, action, status, created_at) VALUES (?,?,?,?,'pending',?)", jobId, org.id, row.id, action, now());
+    await bump(org.id);
+    await audit(org.id, user.id, "plugin.run", "plugin", row.id, { action, job: jobId });
+    return c.json({ id: jobId, status: "pending" });
+  });
+
+  api.post("/control/v2/jobs/:jid", async (c) => {
+    const { device } = await deviceAuth(c);
+    const body = await c.req.json().catch(() => ({}));
+    const status = str(body, "status", { required: true, max: 16 })!;
+    if (status !== "done" && status !== "failed") throw bad("invalid_status");
+    const detail = str(body, "detail", { max: 500 }) ?? "";
+    const row = await one<any>(db, "SELECT j.id, p.node_id FROM plugin_jobs j JOIN plugins p ON p.id = j.plugin_id WHERE j.id = ?", c.req.param("jid"));
+    if (!row) throw notFound("job_not_found");
+    if (row.node_id !== device.id) throw new HttpError(403, "not_job_owner");
+    const res = await exec(db, "UPDATE plugin_jobs SET status = ?, detail = ?, finished_at = ? WHERE id = ? AND status = 'pending'", status, detail, now(), row.id);
+    if (!res.meta.changes) throw new HttpError(409, "job_finished");
+    return c.json({ ok: true });
+  });
+
   api.post("/gateway/grant", async (c) => {
     const user = requireUser(c);
     const body = await c.req.json().catch(() => ({}));
@@ -1891,6 +1996,16 @@ export function createApp(deps: Deps) {
           "SELECT proto, public_port, target_ip, target_port FROM port_forwards WHERE network_id = ? AND node_id = ? AND enabled = 1 ORDER BY created_at",
           network.id, device.id,
         );
+        entry.plugins = (
+          await many<any>(db, "SELECT id, kind, name, config FROM plugins WHERE network_id = ? AND node_id = ? AND enabled = 1 ORDER BY created_at", network.id, device.id)
+        ).map((r) => ({ id: r.id, kind: r.kind, name: r.name, config: json(r.config, {}) }));
+        entry.jobs = (
+          await many<any>(
+            db,
+            "SELECT j.id, j.action, p.kind, p.config FROM plugin_jobs j JOIN plugins p ON p.id = j.plugin_id WHERE p.node_id = ? AND p.network_id = ? AND j.status = 'pending' ORDER BY j.created_at",
+            device.id, network.id,
+          )
+        ).map((r) => ({ id: r.id, action: r.action, kind: r.kind, config: json(r.config, {}) }));
         entry.apps = (
           await many<any>(
             db,

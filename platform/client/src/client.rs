@@ -123,6 +123,12 @@ impl ControlClient {
         self.send::<(), _>(reqwest::Method::GET, "/gateway/jwks", None, Duration::from_secs(30)).await
     }
 
+    /// Reports the outcome of a plugin action the platform queued for this node.
+    pub async fn complete_job(&self, id: &str, status: &str, detail: &str) -> Result<Value> {
+        let body = serde_json::json!({ "status": status, "detail": detail });
+        self.send::<_, _>(reqwest::Method::POST, &format!("/control/v2/jobs/{id}"), Some(&body), Duration::from_secs(30)).await
+    }
+
     pub async fn report(&self, report: &Report) -> Result<Value> {
         self.send(reqwest::Method::POST, "/control/v2/report", Some(report), Duration::from_secs(30)).await
     }

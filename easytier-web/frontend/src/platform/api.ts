@@ -62,6 +62,7 @@ export interface Route { id: string; cidr: string; kind: string; via_node_id: st
 export interface Forward { id: string; node_id: string; proto: 'tcp' | 'udp'; public_port: number; target_ip: string; target_port: number; label: string; enabled: boolean }
 export interface AppPolicy { require: 'public' | 'login' | 'org' | 'rules'; roles: string[]; emails: string[]; email_domains: string[] }
 export interface GatewayApp { id: string; network_id: string; node_id: string; host: string; scheme: 'http' | 'https'; target_ip: string; target_port: number; label: string; policy: AppPolicy; enabled: boolean; created_at: number }
+export interface Plugin { id: string; network_id: string; node_id: string; kind: string; name: string; config: { mac: string; broadcast?: string; port?: number }; enabled: boolean; created_at: number }
 export interface DnsRecord { id: string; name: string; type: string; value: string; ttl: number }
 export interface JoinKey { id: string; label: string; network_ids: string[]; tags: string[]; max_uses: number | null; used_count: number; expires_at: number | null; created_at: number }
 export interface AuditLog { id: string; actor_user_id: string | null; action: string; target_kind: string; target_id: string; detail: Record<string, unknown>; created_at: number }
@@ -128,6 +129,13 @@ export const api = {
     updateApp: (org: string, id: string, aid: string, b: { label?: string; enabled?: boolean; policy?: AppPolicy }) =>
         patch<{ ok: boolean }>(`${o(org)}/networks/${id}/apps/${aid}`, b),
     deleteApp: (org: string, id: string, aid: string) => del<{ ok: boolean }>(`${o(org)}/networks/${id}/apps/${aid}`),
+    plugins: (org: string, id: string) => get<{ plugins: Plugin[] }>(`${o(org)}/networks/${id}/plugins`),
+    createPlugin: (org: string, id: string, b: { node_id: string; kind: string; name: string; config: Record<string, unknown> }) =>
+        post<{ id: string }>(`${o(org)}/networks/${id}/plugins`, b),
+    updatePlugin: (org: string, id: string, pid: string, b: { name?: string; enabled?: boolean }) =>
+        patch<{ ok: boolean }>(`${o(org)}/networks/${id}/plugins/${pid}`, b),
+    deletePlugin: (org: string, id: string, pid: string) => del<{ ok: boolean }>(`${o(org)}/networks/${id}/plugins/${pid}`),
+    runPlugin: (org: string, id: string, pid: string) => post<{ id: string; status: string }>(`${o(org)}/networks/${id}/plugins/${pid}/run`, {}),
     grant: (host: string) => post<{ token: string; expires_at: number }>('/gateway/grant', { host }),
     dns: (org: string, id: string) => get<{ records: DnsRecord[] }>(`${o(org)}/networks/${id}/dns`),
     createDns: (org: string, id: string, b: { name: string; type: string; value: string; ttl?: number }) => post<{ id: string }>(`${o(org)}/networks/${id}/dns`, b),

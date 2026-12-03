@@ -97,6 +97,18 @@ impl Applier for ManagerApplier {
         Ok(())
     }
 
+    async fn run_job(&mut self, kind: &str, config: &serde_json::Value) -> Result<String> {
+        match kind {
+            "wol" => {
+                let mac = config["mac"].as_str().context("the plugin has no MAC address")?;
+                let broadcast = config["broadcast"].as_str().unwrap_or("255.255.255.255");
+                let port = config["port"].as_u64().unwrap_or(9) as u16;
+                wake_on_lan(mac, broadcast, port).await
+            }
+            other => anyhow::bail!("plugin kind {other} is not supported by this node"),
+        }
+    }
+
     fn publish(&mut self, networks: &[NetworkMap]) {
         if let Some(gateway) = &self.gateway {
             let apps: Vec<_> = networks.iter().flat_map(|n| n.apps.iter().cloned()).collect();
@@ -157,6 +169,22 @@ pub async fn run(
     }
     let mut runner = Runner::new(state, runner_options, applier)?;
     runner.run(stop).await
+}
+
+/// Sends the standard magic packet: six `0xff` bytes, then the MAC sixteen times.
+async fn wake_on_lan(mac: &str, broadcast: &str, port: u16) -> Result<String> {
+    let digits = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>();
+    anyhow::ensure!(digits.len() == 12, "{mac} is not a MAC address");
+    let mut packet = vec![0xffu8; 6];
+    let address = (0..6).map(|i| u8::from_str_radix(&digits[i * 2..i * 2 + 2], 16)).collect::<std::result::Result<Vec<_>, _>>()?;
+    for _ in 0..16 {
+        packet.extend_from_slice(&address);
+    }
+    let target = format!("{broadcast}:{port}");
+    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.context("opening a UDP socket")?;
+    socket.set_broadcast(true)?;
+    socket.send_to(&packet, &target).await.with_context(|| format!("sending the magic packet to {target}"))?;
+    Ok(format!("woke {mac} via {target}"))
 }
 
 /// Binds the listener, then serves it and keeps the verification keys current.
@@ -224,4 +252,28 @@ pub fn spawn(options: PlatformOptions, manager: Arc<NativeInstanceManager>) -> J
             tracing::error!(error = %format_args!("{error:#}"), "platform link stopped");
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wake_on_lan;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn magic_packets_repeat_the_address_sixteen_times() {
+        let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let note = wake_on_lan("AA-BB-CC-DD-EE-01", "127.0.0.1", port).await.unwrap();
+        assert!(note.contains("aa-bb-cc-dd-ee-01") || note.contains("AA-BB-CC-DD-EE-01"), "{note}");
+
+        let mut packet = [0u8; 128];
+        let (read, _) = tokio::time::timeout(Duration::from_secs(5), listener.recv_from(&mut packet))
+            .await
+            .expect("a packet arrives")
+            .unwrap();
+        assert_eq!(read, 102);
+        assert_eq!(&packet[..6], &[0xff; 6]);
+        assert_eq!(&packet[6..12], &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+        assert_eq!(&packet[96..102], &packet[6..12]);
+    }
 }
