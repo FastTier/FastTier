@@ -122,6 +122,9 @@ jobs:
           cache-targets: "true"
           save-if: ${{ github.event_name != 'pull_request' }}
 
+      - name: Mobile VPN unit tests
+        run: pnpm --filter easytier-gui run test:mobile-vpn
+
       - name: Check Android ARM64
         if: needs.pre_job.outputs.full_build != 'true'
         run: cargo check --locked --lib --target "$TARGET" --package easytier-gui --features custom-protocol

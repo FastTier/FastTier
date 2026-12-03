@@ -90,6 +90,9 @@ jobs:
       - name: Check GUI
         run: cargo check --locked --all-targets --package easytier-gui --features custom-protocol
 
+      - name: Mobile VPN tests
+        run: pnpm --filter easytier-gui run test:mobile-vpn
+
   build-gui:
     strategy:
       fail-fast: true

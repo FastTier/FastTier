@@ -95,6 +95,32 @@ state is **not** proof that Android has attached a TUN. Native VPN reconciliatio
 still belongs to the existing UI path. The generic `RemoteClientManager` mutation
 defaults are not used by these application commands; other consumers are unchanged.
 
+## One TUN for several profiles
+
+Every profile a node runs is a separate EasyTier instance, but Android only
+grants one `VpnService` interface per app. The GUI therefore reconciles a single
+TUN from all running members:
+
+- `ManagementHost::shared_tun()` is `true` on Android, so each instance created
+  by the instance manager waits for an externally attached descriptor instead of
+  opening its own device. This includes instances started by the per-profile
+  platform links (`spawn_managed`), because they use the same manager.
+- `get_mobile_tun_config` collects the claims of every running TUN member and
+  merges addresses, proxy routes and Magic DNS into one `MobileTunConfig`. A
+  member whose address or route is already owned by another member is rejected
+  and reported to the UI; the accepted members keep running.
+- `set_tun_fd` opens the descriptor once and attaches it to all accepted
+  members, so stopping one profile only detaches that member. The VPN stops after
+  the last TUN member leaves and stays up while a new member waits for DHCP.
+- `mobile_vpn.ts` reconciles on instance changes and reattaches when the member
+  set or the merged configuration changes, and it keeps the current VPN alive
+  while a member is unavailable instead of tearing everything down.
+
+`cargo test -p easytier --lib mobile_tun` covers the merge and conflict rules;
+`pnpm --filter easytier-gui run test:mobile-vpn` covers the reconciliation queue,
+member union and attach/stop ordering. Both run in CI. A physical device is still
+required to confirm the `VpnService` descriptor itself.
+
 ## Follow-up boundaries
 
 Still required by #2538:

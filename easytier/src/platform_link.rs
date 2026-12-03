@@ -69,7 +69,17 @@ pub struct ManagerApplier {
 
 impl ManagerApplier {
     pub fn new(manager: Arc<NativeInstanceManager>, flags: FlagsPatch) -> Self {
-        Self { manager, flags, gateway: None, started: Arc::new(tokio::sync::Mutex::new(BTreeSet::new())) }
+        Self::new_with_started(manager, flags, Arc::new(tokio::sync::Mutex::new(BTreeSet::new())))
+    }
+
+    /// `started` is shared with the caller, so a mobile host can follow the
+    /// instances this link runs and attach them to its single TUN.
+    pub fn new_with_started(
+        manager: Arc<NativeInstanceManager>,
+        flags: FlagsPatch,
+        started: Arc<tokio::sync::Mutex<BTreeSet<uuid::Uuid>>>,
+    ) -> Self {
+        Self { manager, flags, gateway: None, started }
     }
 
     pub fn with_gateway(mut self, gateway: Arc<Gateway>) -> Self {
@@ -207,6 +217,16 @@ pub async fn run(
     manager: Arc<NativeInstanceManager>,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
+    run_with_started(options, manager, stop, Arc::new(tokio::sync::Mutex::new(BTreeSet::new()))).await
+}
+
+/// [`run`], publishing the instances this link runs into `started`.
+pub async fn run_with_started(
+    options: PlatformOptions,
+    manager: Arc<NativeInstanceManager>,
+    stop: impl std::future::Future<Output = ()>,
+    started: Arc<tokio::sync::Mutex<BTreeSet<uuid::Uuid>>>,
+) -> Result<()> {
     let path = state_path(options.state_dir.as_deref());
     let state: State = match State::load(&path)? {
         Some(existing) => {
@@ -225,8 +245,7 @@ pub async fn run(
     };
     let mut runner_options = Options::new(path);
     runner_options.public_host = options.public_host;
-    let mut applier = ManagerApplier::new(manager.clone(), options.flags);
-    let started = applier.started();
+    let mut applier = ManagerApplier::new_with_started(manager.clone(), options.flags, started.clone());
     if let Some(gateway) = options.gateway {
         applier = applier.with_gateway(start_gateway(gateway, &state.control_url).await?);
     }
@@ -395,11 +414,25 @@ impl Handle {
 
 /// Like [`spawn`], but the caller can take the machine off the platform again.
 pub fn spawn_managed(options: PlatformOptions, manager: Arc<NativeInstanceManager>) -> Handle {
+    spawn_managed_tracked(options, manager).0
+}
+
+/// [`spawn_managed`], also returning the instances the link runs. A host that
+/// owns one shared TUN (Android) polls this set to attach new members; a link
+/// started outside it never emits the GUI's instance events.
+pub fn spawn_managed_tracked(
+    options: PlatformOptions,
+    manager: Arc<NativeInstanceManager>,
+) -> (Handle, Arc<tokio::sync::Mutex<BTreeSet<uuid::Uuid>>>) {
+    let started: Arc<tokio::sync::Mutex<BTreeSet<uuid::Uuid>>> = Arc::new(tokio::sync::Mutex::new(BTreeSet::new()));
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let handle = spawn_stoppable(options, manager, async move {
-        let _ = stopped.await;
+    let running = started.clone();
+    let handle = tokio::spawn(async move {
+        if let Err(error) = run_with_started(options, manager, async move { let _ = stopped.await; }, running).await {
+            tracing::error!(error = %format_args!("{error:#}"), "platform link stopped");
+        }
     });
-    Handle { handle, stop: Some(stop) }
+    (Handle { handle, stop: Some(stop) }, started)
 }
 
 #[cfg(test)]
