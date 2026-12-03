@@ -30,5 +30,7 @@ base64.workspace = true
 rand.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 anyhow.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls-no-provider"] }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter", "ansi"] }

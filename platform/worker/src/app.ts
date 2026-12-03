@@ -511,6 +511,7 @@ export function createApp(deps: Deps) {
     const invite = await usableInvite(str(body, "code", { required: true })!);
     await consumeInvite(invite, user.id);
     const org = await one<any>(db, "SELECT * FROM organizations WHERE id = ?", invite.org_id);
+    background(c, emitWebhook(org.id, "member.joined", { user_id: user.id, email: user.email, role: invite.role }));
     return c.json({ org: orgView(org), role: invite.role });
   });
 
@@ -922,6 +923,7 @@ export function createApp(deps: Deps) {
     );
     await bump(org.id);
     await audit(org.id, user.id, "app.grant", "gateway_app", c.req.param("aid"), { email, expires_at: expiresAt });
+    background(c, emitWebhook(org.id, "app.grant", { app: c.req.param("aid"), email, expires_at: expiresAt }));
     return c.json({ id: grantId, email, expires_at: expiresAt }, 201);
   });
 
@@ -1032,6 +1034,7 @@ export function createApp(deps: Deps) {
     await exec(db, "INSERT INTO plugin_jobs (id, org_id, plugin_id, action, status, created_at) VALUES (?,?,?,?,'pending',?)", jobId, org.id, row.id, action, now());
     await bump(org.id);
     await audit(org.id, user.id, "plugin.run", "plugin", row.id, { action, job: jobId });
+    background(c, emitWebhook(org.id, "plugin.run", { plugin: row.id, action, job: jobId }));
     return c.json({ id: jobId, status: "pending" });
   });
 
@@ -1047,6 +1050,143 @@ export function createApp(deps: Deps) {
     const res = await exec(db, "UPDATE plugin_jobs SET status = ?, detail = ?, finished_at = ? WHERE id = ? AND status = 'pending'", status, detail, now(), row.id);
     if (!res.meta.changes) throw new HttpError(409, "job_finished");
     return c.json({ ok: true });
+  });
+
+  // --------------------------------------------------------------- webhooks
+  const WEBHOOK_EVENTS = ["member.joined", "node.enrolled", "terminal.enrolled", "plugin.run", "app.grant", "payment.paid"];
+
+  const hmacHex = async (secret: string, message: string) => {
+    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+    return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  };
+
+  async function sendWebhook(hook: any, event: string, data: unknown) {
+    const timestamp = String(now());
+    const body = JSON.stringify({ event, org_id: hook.org_id, at: now(), data });
+    const signature = `sha256=${await hmacHex(hook.secret, `${timestamp}.${body}`)}`;
+    let status = "failed";
+    let code: number | null = null;
+    let error = "";
+    try {
+      const response = await fetch(hook.url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-fasttier-event": event,
+          "x-fasttier-timestamp": timestamp,
+          "x-fasttier-signature": signature,
+        },
+        body,
+      });
+      code = response.status;
+      if (response.ok) status = "ok";
+      else error = `HTTP ${code}`;
+    } catch (caught: any) {
+      error = String(caught?.message ?? caught);
+    }
+    await exec(
+      db,
+      "INSERT INTO webhook_deliveries (id, org_id, webhook_id, event, status, response_code, error, created_at) VALUES (?,?,?,?,?,?,?,?)",
+      uuid(), hook.org_id, hook.id, event, status, code, error.slice(0, 500), now(),
+    );
+    return { status, response_code: code, error };
+  }
+
+  async function emitWebhook(orgId: string, event: string, data: unknown) {
+    for (const hook of await many<any>(db, "SELECT * FROM webhooks WHERE org_id = ? AND enabled = 1", orgId)) {
+      const events = json(hook.events, []) as string[];
+      if (events.length && !events.includes(event)) continue;
+      await sendWebhook(hook, event, data);
+    }
+  }
+
+  /** Deliveries happen after the response; fall back to awaiting where waitUntil is absent. */
+  function background(c: any, task: Promise<unknown>) {
+    const settled = task.catch(() => {});
+    try {
+      c.executionCtx.waitUntil(settled);
+    } catch {
+      /* nothing left to wait for */
+    }
+  }
+
+  const webhookView = (r: any) => ({ id: r.id, url: r.url, events: json(r.events, []), enabled: !!r.enabled, created_at: r.created_at });
+
+  const webhookUrl = (value: string) => {
+    let url: URL;
+    try { url = new URL(value); } catch { throw bad("invalid_url"); }
+    if (url.protocol !== "http:" && url.protocol !== "https:") throw bad("invalid_url");
+    return url.toString();
+  };
+
+  const webhookEvents = (value: unknown): string[] => {
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value) || value.length > WEBHOOK_EVENTS.length) throw bad("invalid_request", "events must be a list");
+    for (const event of value) if (!WEBHOOK_EVENTS.includes(String(event))) throw bad("invalid_event");
+    return value.map(String);
+  };
+
+  api.get("/orgs/:org/webhooks", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"));
+    const rows = await many(db, "SELECT * FROM webhooks WHERE org_id = ? ORDER BY created_at", org.id);
+    return c.json({ webhooks: rows.map(webhookView) });
+  });
+
+  api.post("/orgs/:org/webhooks", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const body = await c.req.json().catch(() => ({}));
+    const url = webhookUrl(str(body, "url", { required: true, max: 2048 })!);
+    const events = webhookEvents(body.events);
+    const id = uuid();
+    const secret = `whsec_${randomToken(32)}`;
+    await exec(db, "INSERT INTO webhooks (id, org_id, url, secret, events, created_at) VALUES (?,?,?,?,?,?)", id, org.id, url, secret, JSON.stringify(events), now());
+    await bump(org.id);
+    await audit(org.id, user.id, "webhook.create", "webhook", id, { url, events });
+    return c.json({ id, secret }, 201);
+  });
+
+  api.patch("/orgs/:org/webhooks/:wid", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const row = await one<any>(db, "SELECT * FROM webhooks WHERE id = ? AND org_id = ?", c.req.param("wid"), org.id);
+    if (!row) throw notFound();
+    const body = await c.req.json().catch(() => ({}));
+    const url = body.url === undefined || body.url === null ? row.url : webhookUrl(str(body, "url", { required: true, max: 2048 })!);
+    const events = body.events === undefined || body.events === null ? json(row.events, []) : webhookEvents(body.events);
+    const enabled = flag(body, "enabled") ?? row.enabled;
+    await exec(db, "UPDATE webhooks SET url = ?, events = ?, enabled = ? WHERE id = ?", url, JSON.stringify(events), enabled, row.id);
+    await bump(org.id);
+    await audit(org.id, user.id, "webhook.update", "webhook", row.id, { url, enabled: !!enabled });
+    return c.json({ ok: true });
+  });
+
+  api.delete("/orgs/:org/webhooks/:wid", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const res = await exec(db, "DELETE FROM webhooks WHERE id = ? AND org_id = ?", c.req.param("wid"), org.id);
+    if (!res.meta.changes) throw notFound();
+    await exec(db, "DELETE FROM webhook_deliveries WHERE webhook_id = ?", c.req.param("wid"));
+    await bump(org.id);
+    await audit(org.id, user.id, "webhook.delete", "webhook", c.req.param("wid"));
+    return c.json({ ok: true });
+  });
+
+  api.get("/orgs/:org/webhooks/:wid/deliveries", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"));
+    const rows = await many(
+      db,
+      "SELECT id, event, status, response_code, error, created_at FROM webhook_deliveries WHERE webhook_id = ? AND org_id = ? ORDER BY created_at DESC LIMIT 50",
+      c.req.param("wid"), org.id,
+    );
+    return c.json({ deliveries: rows });
+  });
+
+  api.post("/orgs/:org/webhooks/:wid/test", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const row = await one<any>(db, "SELECT * FROM webhooks WHERE id = ? AND org_id = ?", c.req.param("wid"), org.id);
+    if (!row) throw notFound();
+    const result = await sendWebhook(row, "test", { message: "FastTier webhook test" });
+    await audit(org.id, user.id, "webhook.test", "webhook", row.id, { status: result.status });
+    return c.json(result);
   });
 
   api.post("/gateway/grant", async (c) => {
@@ -1238,6 +1378,7 @@ export function createApp(deps: Deps) {
     }
     await bump(org.id);
     await audit(org.id, user.id, "node.approve", "node", node.id, { owner });
+    background(c, emitWebhook(org.id, "node.enrolled", { device_id: node.id, name: node.name, status: "active", approved: true }));
     return c.json(nodeView((await one(db, "SELECT * FROM nodes WHERE id = ?", node.id))!));
   });
 
@@ -1678,6 +1819,7 @@ export function createApp(deps: Deps) {
         throw error;
       }
       await audit(payment.org_id, payment.user_id, "billing.paid", "payment", payment.id, { cents: payment.amount_cents });
+      background(c, emitWebhook(payment.org_id, "payment.paid", { payment_id: payment.id, amount_cents: payment.amount_cents, provider: "epay", channel: payment.channel }));
     }
     return c.text("success");
   }
@@ -1969,6 +2111,9 @@ export function createApp(deps: Deps) {
     }
     await bump(org.id);
     await audit(org.id, owner?.id ?? null, "device.enroll", kind, id, { method });
+    if (status === "active") {
+      background(c, emitWebhook(org.id, kind === "node" ? "node.enrolled" : "terminal.enrolled", { device_id: id, name, status }));
+    }
     const issued: Record<string, unknown> = { device_id: id, kind, org_id: org.id, status, device_token: token };
     if (wgPrivateKey) {
       issued.wg_private_key = wgPrivateKey;

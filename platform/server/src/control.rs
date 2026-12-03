@@ -241,6 +241,10 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
     }
     bump(&app, &org_id).await?;
     audit(&app, Some(&org_id), owner.as_ref().map(|u| s(u, "id")), "device.enroll", &kind, &id, json!({ "method": method })).await?;
+    if status == "active" {
+        let event = if kind == "node" { "node.enrolled" } else { "terminal.enrolled" };
+        crate::webhooks::emit(&app, &org_id, event, json!({ "device_id": &id, "name": &name, "status": status }));
+    }
     let mut issued = json!({ "device_id": id, "kind": kind, "org_id": org_id, "status": status, "device_token": token });
     if let Some(private_key) = wg_private_key {
         issued["wg_config"] = if status == "active" { render_wg_config(&app, &json!({ "id": id, "org_id": org_id, "node_id": null }), &private_key).await?.map_or(Value::Null, Value::String) } else { Value::Null };

@@ -88,6 +88,8 @@ export interface Payment { id: string; provider: string; channel: string; amount
 export interface RedeemCode { id: string; cents: number; max_uses: number; used_count: number; expires_at: number | null; note: string; created_at: number }
 export interface Acl { default_action: 'allow' | 'deny'; rules: unknown[] }
 export interface DiscoveredOrg { id: string; slug: string; name: string; self_enroll: boolean; allow_pending: boolean }
+export interface Webhook { id: string; url: string; events: string[]; enabled: boolean; created_at: number }
+export interface WebhookDelivery { id: string; event: string; status: 'ok' | 'failed'; response_code: number | null; error: string; created_at: number }
 
 const o = (org: string) => `/orgs/${org}`;
 
@@ -202,4 +204,11 @@ export const api = {
     deleteRedeemCode: (id: string) => del<{ ok: boolean }>(`/admin/redeem-codes/${id}`),
 
     audit: (org: string, limit = 100) => get<{ logs: AuditLog[] }>(`${o(org)}/audit?limit=${limit}`),
+
+    webhooks: (org: string) => get<{ webhooks: Webhook[] }>(`${o(org)}/webhooks`),
+    createWebhook: (org: string, b: { url: string; events: string[] }) => post<{ id: string; secret: string }>(`${o(org)}/webhooks`, b),
+    updateWebhook: (org: string, id: string, b: { url?: string; events?: string[]; enabled?: boolean }) => patch<{ ok: boolean }>(`${o(org)}/webhooks/${id}`, b),
+    deleteWebhook: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/webhooks/${id}`),
+    webhookDeliveries: (org: string, id: string) => get<{ deliveries: WebhookDelivery[] }>(`${o(org)}/webhooks/${id}/deliveries`),
+    testWebhook: (org: string, id: string) => post<{ status: string; response_code: number | null; error: string }>(`${o(org)}/webhooks/${id}/test`),
 };

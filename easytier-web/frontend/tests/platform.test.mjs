@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { mkdir } from 'node:fs/promises';
 import { createHash, createHmac } from 'node:crypto';
+import { createServer } from 'node:http';
 import { chromium } from 'playwright';
 
 const base = process.env.WEB_TEST_URL;
@@ -482,6 +483,72 @@ test('an admin wakes a machine through the plugins tab', async () => {
     await row.locator('button').last().click();
     await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
     await page.locator('[data-testid=plugin-table]').waitFor({ state: 'detached', timeout: 8000 });
+});
+
+test('an admin registers a webhook and verifies a signed test delivery', async () => {
+    const received = [];
+    const receiver = createServer((request, response) => {
+        let body = '';
+        request.on('data', chunk => { body += chunk; });
+        request.on('end', () => {
+            received.push({
+                event: request.headers['x-fasttier-event'],
+                timestamp: request.headers['x-fasttier-timestamp'],
+                signature: request.headers['x-fasttier-signature'],
+                body,
+            });
+            response.writeHead(204).end();
+        });
+    });
+    await new Promise(resolve => receiver.listen(0, '127.0.0.1', resolve));
+    const endpoint = `http://127.0.0.1:${receiver.address().port}/hook`;
+    try {
+        await page.locator('[data-nav=p-webhooks]').click();
+        await page.locator('[data-testid=webhook-add]').click();
+        const dialog = page.getByRole('dialog');
+        await dialog.locator('[data-testid=webhook-url]').fill(endpoint);
+        for (const event of ['member.joined', 'node.enrolled', 'terminal.enrolled', 'app.grant', 'payment.paid']) {
+            await dialog.locator(`[data-testid="webhook-event-${event}"]`).uncheck();
+        }
+        await dialog.locator('[data-testid=webhook-create]').click();
+
+        const secretDialog = page.getByRole('dialog').filter({ has: page.locator('[data-testid=webhook-secret]') });
+        const secret = await secretDialog.locator('[data-testid=webhook-secret]').inputValue();
+        assert.match(secret, /^whsec_/);
+        await secretDialog.getByRole('button', { name: 'Close' }).last().click();
+        await secretDialog.waitFor({ state: 'hidden' });
+
+        const row = page.locator('[data-testid=webhook-table] tr', { hasText: endpoint });
+        await row.waitFor({ timeout: 8000 });
+        assert.match(await row.innerText(), /plugin\.run/);
+        await shot('webhooks');
+
+        await row.locator('[data-testid=webhook-test]').click();
+        for (let i = 0; i < 40 && received.length === 0; i++) {
+            if (received.length === 0) await page.waitForTimeout(100);
+        }
+        assert.equal(received.length, 1);
+        const [hit] = received;
+        assert.equal(hit.event, 'test');
+        const expected = `sha256=${createHmac('sha256', secret).update(`${hit.timestamp}.${hit.body}`).digest('hex')}`;
+        assert.equal(hit.signature, expected);
+        assert.equal(JSON.parse(hit.body).event, 'test');
+
+        await row.locator('[data-testid=webhook-deliveries]').click();
+        const deliveries = page.getByRole('dialog').filter({ has: page.locator('[data-testid=webhook-delivery-table]') });
+        const deliveryRow = deliveries.locator('[data-testid=webhook-delivery-table] tr', { hasText: 'test' });
+        await deliveryRow.waitFor({ timeout: 8000 });
+        assert.match(await deliveryRow.innerText(), /ok/);
+        await deliveries.getByRole('button', { name: 'Close' }).click();
+        await deliveries.waitFor({ state: 'hidden' });
+
+        await row.locator('[data-testid=webhook-delete]').click();
+        await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
+        await page.locator('[data-testid=webhook-table]').waitFor({ state: 'detached', timeout: 8000 });
+        await page.getByText('No webhook yet.').waitFor();
+    } finally {
+        receiver.close();
+    }
 });
 
 test('an admin turns on two-factor authentication and signs in with a code', async () => {

@@ -178,6 +178,7 @@ pub async fn approve_node(State(app): State<App>, headers: HeaderMap, Path((org,
     }
     bump(&app, &org_id).await?;
     audit(&app, Some(&org_id), Some(s(&a.user, "id")), "node.approve", "node", &id, json!({ "owner": owner })).await?;
+    crate::webhooks::emit(&app, &org_id, "node.enrolled", json!({ "device_id": &id, "name": s(&node, "name"), "status": "active", "approved": true }));
     let n = first(&app.pool, "SELECT * FROM nodes WHERE id = ?", p![&id]).await?.unwrap();
     ok(node_view(&n))
 }

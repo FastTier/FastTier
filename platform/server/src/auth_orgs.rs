@@ -502,6 +502,7 @@ pub async fn accept_invitation(State(app): State<App>, headers: HeaderMap, bytes
     let invite = usable_invite(&app, &str_req(&b, "code", 256)?).await?;
     consume_invite(&app, &invite, s(user, "id")).await?;
     let org = first(&app.pool, "SELECT * FROM organizations WHERE id = ?", p![s(&invite, "org_id")]).await?.unwrap();
+    crate::webhooks::emit(&app, s(&org, "id"), "member.joined", json!({ "user_id": s(user, "id"), "email": user["email"], "role": invite["role"] }));
     ok(json!({ "org": org_view(&org), "role": invite["role"] }))
 }
 

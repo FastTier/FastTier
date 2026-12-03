@@ -147,6 +147,7 @@ pub async fn run_plugin(State(app): State<App>, headers: HeaderMap, Path((org, i
     .await?;
     bump(&app, &org_id).await?;
     audit(&app, Some(&org_id), Some(s(&a.user, "id")), "plugin.run", "plugin", &pid, json!({ "action": action, "job": job_id })).await?;
+    crate::webhooks::emit(&app, &org_id, "plugin.run", json!({ "plugin": pid, "action": action, "job": job_id }));
     ok(json!({ "id": job_id, "status": "pending" }))
 }
 

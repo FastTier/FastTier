@@ -606,6 +606,7 @@ pub async fn epay_notify(State(app): State<App>, axum::extract::Form(params): ax
             return Err(error);
         }
         audit(&app, Some(s(&payment, "org_id")), Some(s(&payment, "user_id")), "billing.paid", "payment", s(&payment, "id"), json!({ "cents": i(&payment, "amount_cents") })).await?;
+        crate::webhooks::emit(&app, s(&payment, "org_id"), "payment.paid", json!({ "payment_id": s(&payment, "id"), "amount_cents": i(&payment, "amount_cents"), "provider": "epay", "channel": s(&payment, "channel") }));
     }
     Ok((StatusCode::OK, "success"))
 }

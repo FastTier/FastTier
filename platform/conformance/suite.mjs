@@ -6,7 +6,8 @@
 // becomes the super admin.
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
-import { before, describe, it } from "node:test";
+import { createServer } from "node:http";
+import { after, before, describe, it } from "node:test";
 
 const BASE = (process.env.BASE_URL ?? "http://127.0.0.1:8787").replace(/\/$/, "");
 const P = `${BASE}/api/platform/v1`;
@@ -784,6 +785,114 @@ describe("temporary access grants (JIT)", () => {
     await fails("POST", "/gateway/grant", { token: guest.token, body: { host: "jit.example.com" } }, 403, "access_denied");
     assert.deepEqual((await ok("GET", `${base()}/${appId}/grants`, { token: state.bob })).grants, []);
     await ok("DELETE", `${base()}/${appId}`, { token: state.bob });
+  });
+});
+
+describe("webhooks", () => {
+  const base = () => `/orgs/${state.org}/webhooks`;
+  const received = [];
+  let server;
+  let endpoint;
+
+  before(async () => {
+    server = createServer((request, response) => {
+      let body = "";
+      request.on("data", (chunk) => (body += chunk));
+      request.on("end", () => {
+        received.push({
+          event: request.headers["x-fasttier-event"],
+          signature: request.headers["x-fasttier-signature"],
+          timestamp: request.headers["x-fasttier-timestamp"],
+          body,
+        });
+        response.writeHead(204).end();
+      });
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    endpoint = `http://127.0.0.1:${server.address().port}/hook`;
+  });
+
+  after(() => server.close());
+
+  it("validates the request and keeps secrets out of the list", async () => {
+    await fails("POST", base(), { token: state.bob, body: { url: "ftp://example.com/hook" } }, 400, "invalid_url");
+    await fails("POST", base(), { token: state.bob, body: { url: "not a url" } }, 400, "invalid_url");
+    await fails("POST", base(), { token: state.bob, body: { url: endpoint, events: ["nope"] } }, 400, "invalid_event");
+    await fails("GET", base(), { token: state.carol }, 404);
+
+    const created = await ok("POST", base(), { token: state.bob, body: { url: endpoint, events: ["plugin.run", "app.grant", "member.joined"] } }, 201);
+    assert.match(created.secret, /^whsec_/);
+    const listed = await ok("GET", base(), { token: state.bob });
+    const hook = listed.webhooks.find((item) => item.id === created.id);
+    assert.deepEqual([hook.url, hook.enabled, hook.secret], [endpoint, true, undefined]);
+    assert.deepEqual(hook.events, ["plugin.run", "app.grant", "member.joined"]);
+    state.webhook = created;
+  });
+
+  it("signs the test delivery with the webhook secret", async () => {
+    const sent = await ok("POST", `${base()}/${state.webhook.id}/test`, { token: state.bob });
+    assert.deepEqual([sent.status, sent.response_code], ["ok", 204]);
+    const hook = received.at(-1);
+    assert.equal(hook.event, "test");
+    const expected = `sha256=${createHmac("sha256", state.webhook.secret).update(`${hook.timestamp}.${hook.body}`).digest("hex")}`;
+    assert.equal(hook.signature, expected);
+    const payload = JSON.parse(hook.body);
+    assert.deepEqual([payload.event, payload.org_id], ["test", state.org]);
+    const deliveries = await ok("GET", `${base()}/${state.webhook.id}/deliveries`, { token: state.bob });
+    assert.deepEqual(deliveries.deliveries.map((item) => [item.event, item.status, item.response_code]), [["test", "ok", 204]]);
+  });
+
+  it("delivers subscribed events from the API", async () => {
+    const plugin = await ok(
+      "POST",
+      `/orgs/${state.org}/networks/${state.net}/plugins`,
+      { token: state.bob, body: { node_id: state.nodeA.device_id, kind: "wol", name: "hook-pc", config: { mac: "aabbccddee02" } } },
+      201,
+    );
+    await ok("POST", `/orgs/${state.org}/networks/${state.net}/plugins/${plugin.id}/run`, { token: state.bob, body: {} });
+    let delivered = [];
+    for (let i = 0; i < 40; i++) {
+      delivered = (await ok("GET", `${base()}/${state.webhook.id}/deliveries`, { token: state.bob })).deliveries;
+      if (delivered.some((item) => item.event === "plugin.run")) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const run = delivered.find((item) => item.event === "plugin.run");
+    assert.equal(run?.status, "ok", JSON.stringify(delivered));
+    assert.equal(received.at(-1).event, "plugin.run");
+    await ok("DELETE", `/orgs/${state.org}/networks/${state.net}/plugins/${plugin.id}`, { token: state.bob });
+
+    const invite = await ok("POST", `/orgs/${state.org}/invitations`, { token: state.admin, body: { kind: "code", max_uses: 1 } }, 201);
+    const joined = await ok("POST", "/auth/register", { body: { email: "webhook-joined@example.com", password: "joined-password" } }, 201);
+    await ok("POST", "/invitations/accept", { token: joined.token, body: { code: invite.code } });
+    let joinedDelivery;
+    for (let i = 0; i < 40 && !joinedDelivery; i++) {
+      const rows = (await ok("GET", `${base()}/${state.webhook.id}/deliveries`, { token: state.bob })).deliveries;
+      joinedDelivery = rows.find((item) => item.event === "member.joined");
+      if (!joinedDelivery) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(joinedDelivery?.status, "ok", JSON.stringify(received));
+    const joinedPayload = JSON.parse(received.at(-1).body);
+    assert.deepEqual([joinedPayload.event, joinedPayload.data.role, joinedPayload.data.user_id], ["member.joined", "member", joined.user.id]);
+  });
+
+  it("stops delivering when disabled and forgets a deleted hook", async () => {
+    await ok("PATCH", `${base()}/${state.webhook.id}`, { token: state.bob, body: { enabled: false } });
+    const plugin = await ok(
+      "POST",
+      `/orgs/${state.org}/networks/${state.net}/plugins`,
+      { token: state.bob, body: { node_id: state.nodeA.device_id, kind: "wol", name: "hook-off", config: { mac: "aabbccddee03" } } },
+      201,
+    );
+    const before = received.length;
+    await ok("POST", `/orgs/${state.org}/networks/${state.net}/plugins/${plugin.id}/run`, { token: state.bob, body: {} });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(received.length, before, "a disabled hook receives nothing");
+    await ok("DELETE", `/orgs/${state.org}/networks/${state.net}/plugins/${plugin.id}`, { token: state.bob });
+
+    await ok("DELETE", `${base()}/${state.webhook.id}`, { token: state.bob });
+    await fails("DELETE", `${base()}/${state.webhook.id}`, { token: state.bob }, 404);
+    assert.deepEqual((await ok("GET", `${base()}/${state.webhook.id}/deliveries`, { token: state.bob })).deliveries, []);
+    assert.deepEqual((await ok("GET", base(), { token: state.bob })).webhooks, []);
   });
 });
 

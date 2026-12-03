@@ -221,6 +221,7 @@ pub async fn create_grant(State(app): State<App>, headers: HeaderMap, Path((org,
     .await?;
     bump(&app, &org_id).await?;
     audit(&app, Some(&org_id), Some(s(&a.user, "id")), "app.grant", "gateway_app", &aid, json!({ "email": email, "expires_at": expires_at })).await?;
+    crate::webhooks::emit(&app, &org_id, "app.grant", json!({ "app": aid, "email": email, "expires_at": expires_at }));
     created(json!({ "id": grant_id, "email": email, "expires_at": expires_at }))
 }
 

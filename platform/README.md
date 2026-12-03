@@ -76,6 +76,33 @@ address, so it can be copied into a LAN discovery service.
 The `usb` job reports the tool's own message, including "not installed", so a
 node without USB/IP says so instead of failing silently.
 
+## Webhooks
+
+An organisation can point FastTier at HTTPS endpoints:
+
+```
+GET    /orgs/{org}/webhooks
+POST   /orgs/{org}/webhooks                      {url, events}
+PATCH  /orgs/{org}/webhooks/{id}                 {url?, events?, enabled?}
+DELETE /orgs/{org}/webhooks/{id}
+GET    /orgs/{org}/webhooks/{id}/deliveries
+POST   /orgs/{org}/webhooks/{id}/test
+```
+
+Events are `member.joined`, `node.enrolled`, `terminal.enrolled`,
+`plugin.run`, `app.grant` and `payment.paid`; an empty list subscribes to all of
+them, and an event nobody subscribes to is never sent. The secret is returned
+only by `POST`; every other response omits it.
+
+A delivery is a JSON body `{event, org_id, at, data}` with
+`X-Fasttier-Event`, `X-Fasttier-Timestamp` and `X-Fasttier-Signature` headers.
+The signature is `sha256=` plus the hex HMAC-SHA256 of
+`<timestamp>.<raw body>` under the webhook secret, so a receiver can reject
+replays by checking the timestamp. Backends give an endpoint five seconds and
+record the outcome (`ok`/`failed`, response code, error) for the deliveries
+view; `POST …/test` sends a `test` event synchronously and reports the answer.
+The console has a Webhooks page for the same operations.
+
 ## Access gateway
 
 An application published on a network is served by the node named as its

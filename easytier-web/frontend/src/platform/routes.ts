@@ -11,6 +11,7 @@ import UsagePage from './pages/UsagePage.vue';
 import BillingPage from './pages/BillingPage.vue';
 import AdminPage from './pages/AdminPage.vue';
 import AuditPage from './pages/AuditPage.vue';
+import WebhooksPage from './pages/WebhooksPage.vue';
 import OrgSettingsPage from './pages/OrgSettingsPage.vue';
 import OrgsPage from './pages/OrgsPage.vue';
 import GatewaySigninPage from './pages/GatewaySigninPage.vue';
@@ -35,6 +36,7 @@ export const platformRoutes: RouteRecordRaw[] = [
             { path: 'billing', name: 'p-billing', component: BillingPage },
             { path: 'admin', name: 'p-admin', component: AdminPage },
             { path: 'audit', name: 'p-audit', component: AuditPage },
+            { path: 'webhooks', name: 'p-webhooks', component: WebhooksPage },
             { path: 'organization', name: 'p-org', component: OrgSettingsPage },
             { path: 'organizations', name: 'p-orgs', component: OrgsPage },
         ],

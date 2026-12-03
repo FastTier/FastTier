@@ -22,6 +22,7 @@ mod gateway;
 mod plugins;
 mod limits;
 mod networks;
+mod webhooks;
 pub mod util;
 
 #[derive(Clone)]
@@ -42,6 +43,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0009_totp.sql", include_str!("../../migrations/0009_totp.sql")),
     ("0010_api_tokens.sql", include_str!("../../migrations/0010_api_tokens.sql")),
     ("0011_access_grants.sql", include_str!("../../migrations/0011_access_grants.sql")),
+    ("0012_webhooks.sql", include_str!("../../migrations/0012_webhooks.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -87,6 +89,7 @@ pub fn router(app: App) -> Router {
     use plugins as pl;
     use limits as lim;
     use networks as n;
+    use webhooks as w;
     let api = Router::new()
         .route("/health", get(health))
         .route("/auth/register", post(a::register))
@@ -119,6 +122,10 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/networks/{id}/apps/{aid}", patch(g::patch_app).delete(g::delete_app))
         .route("/orgs/{org}/networks/{id}/apps/{aid}/grants", get(g::list_grants).post(g::create_grant))
         .route("/orgs/{org}/networks/{id}/apps/{aid}/grants/{gid}", delete(g::delete_grant))
+        .route("/orgs/{org}/webhooks", get(w::list_webhooks).post(w::create_webhook))
+        .route("/orgs/{org}/webhooks/{wid}", patch(w::patch_webhook).delete(w::delete_webhook))
+        .route("/orgs/{org}/webhooks/{wid}/deliveries", get(w::list_deliveries))
+        .route("/orgs/{org}/webhooks/{wid}/test", post(w::test_webhook))
         .route("/orgs/{org}/networks/{id}/plugins", get(pl::list_plugins).post(pl::create_plugin))
         .route("/orgs/{org}/networks/{id}/plugins/{pid}", patch(pl::patch_plugin).delete(pl::delete_plugin))
         .route("/orgs/{org}/networks/{id}/plugins/{pid}/run", post(pl::run_plugin))

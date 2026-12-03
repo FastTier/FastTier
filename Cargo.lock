@@ -3386,6 +3386,8 @@ dependencies = [
  "futures",
  "hmac 0.12.1",
  "rand 0.8.8",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
