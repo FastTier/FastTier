@@ -73,6 +73,17 @@ signature counter. `GET /auth/passkeys/meta`,
 `GET /auth/passkeys` and `DELETE /auth/passkeys/{id}` behave identically on both
 backends.
 
+## Platform directory
+
+The super administrator sees every tenant, account and order at
+`GET /admin/orgs`, `GET /admin/users` and `GET /admin/orders`; each accepts `q`,
+`limit` and `offset` and reports a `total`. Organisations carry their member,
+network, node and terminal counts plus the wallet balance. `PATCH
+/admin/users/{id}` with `{status: "disabled"}` suspends an account and revokes
+its sessions and tokens, while `{status: "active"}` restores it; the caller and
+the last active super administrator cannot be disabled. The console shows the
+three tables, each with a search box, on the platform admin page.
+
 ## Command line
 
 `easytier-cli platform login --control-url … --org-id … --identifier … --password …`

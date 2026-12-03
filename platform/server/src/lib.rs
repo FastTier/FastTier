@@ -19,6 +19,7 @@ mod auth_orgs;
 mod billing;
 mod control;
 mod devices;
+mod directory;
 mod gateway;
 mod plugins;
 mod limits;
@@ -175,6 +176,10 @@ pub fn router(app: App) -> Router {
         .route("/admin/products", get(bil::admin_products).post(bil::create_product))
         .route("/admin/mail", get(account::list_mail))
         .route("/admin/sms", get(account::list_sms))
+        .route("/admin/orgs", get(directory::orgs))
+        .route("/admin/users", get(directory::users))
+        .route("/admin/users/{id}", patch(directory::patch_user))
+        .route("/admin/orders", get(directory::orders))
         .route("/admin/products/{id}", patch(bil::patch_product))
         .route("/admin/settings", get(bil::get_settings).put(bil::put_setting))
         .route("/admin/orgs/{org}/wallet", post(bil::adjust_wallet))

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { onMounted, ref, watch } from 'vue';
 import Button from 'primevue/button';
 import Checkbox from 'primevue/checkbox';
 import Dialog from 'primevue/dialog';
@@ -8,8 +8,8 @@ import InputText from 'primevue/inputtext';
 import Select from 'primevue/select';
 import Textarea from 'primevue/textarea';
 import ToggleSwitch from 'primevue/toggleswitch';
-import { api, type AddonPayload, type MailMessage, type PlanPayload, type Product, type RedeemCode, type SmsMessage } from '../api';
-import { can } from '../session';
+import { api, type AddonPayload, type AdminOrder, type AdminOrg, type AdminUser, type MailMessage, type PlanPayload, type Product, type RedeemCode, type SmsMessage } from '../api';
+import { can, session } from '../session';
 import { tr, type MessageKey } from '../i18n';
 import { formatTime, money, useConfirmDelete, useNotify } from '../use';
 
@@ -28,6 +28,12 @@ const captcha = ref({ provider: 'off', site_key: '', secret: '', verify_url: '',
 const passkey = ref({ rp_id: '', rp_name: '', origin: '' });
 const smsMessages = ref<SmsMessage[]>([]);
 const messages = ref<MailMessage[]>([]);
+const orgRows = ref<AdminOrg[]>([]);
+const userRows = ref<AdminUser[]>([]);
+const orderRows = ref<AdminOrder[]>([]);
+const orgQuery = ref('');
+const userQuery = ref('');
+const orderQuery = ref('');
 const ready = ref(false);
 const MASK = '********';
 const productDialog = ref(false);
@@ -79,8 +85,36 @@ async function load() {
             origin: s.settings.passkey_origin ?? '',
         };
     } catch (error) { notify.fail(error); } finally { ready.value = true; }
+    void loadDirectory();
 }
 onMounted(load);
+
+async function loadDirectory() {
+    try {
+        const [orgs, users, orders] = await Promise.all([
+            api.adminOrgs(orgQuery.value.trim()),
+            api.adminUsers(userQuery.value.trim()),
+            api.adminOrders(orderQuery.value.trim()),
+        ]);
+        orgRows.value = orgs.orgs;
+        userRows.value = users.users;
+        orderRows.value = orders.orders;
+    } catch (error) { notify.fail(error); }
+}
+
+let searchTimer: ReturnType<typeof setTimeout> | undefined;
+watch([orgQuery, userQuery, orderQuery], () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { void loadDirectory(); }, 250);
+});
+
+async function toggleUser(user: AdminUser) {
+    try {
+        await api.setUserStatus(user.id, user.status === 'active' ? 'disabled' : 'active');
+        await loadDirectory();
+        notify.ok(tr('common.saved'));
+    } catch (error) { notify.fail(error); }
+}
 
 async function saveGateway() {
     try {
@@ -315,6 +349,74 @@ function removeCode(code: RedeemCode) {
                 <small class="ft-muted">{{ tr('passkey.hint') }}</small>
                 <div class="ft-row" style="justify-content: flex-end"><Button type="submit" :label="tr('common.save')" data-testid="passkey-save" /></div>
             </form>
+        </section>
+
+        <section class="ft-card" data-testid="admin-orgs">
+            <div class="ft-row" style="justify-content: space-between; margin-bottom: 12px">
+                <h2 style="margin: 0">{{ tr('dir.orgs') }}</h2>
+                <InputText v-model="orgQuery" :placeholder="tr('dir.search')" style="max-width: 260px" data-testid="org-search" />
+            </div>
+            <div v-if="!orgRows.length" class="ft-empty">{{ tr('dir.empty') }}</div>
+            <div v-else class="ft-table-wrap"><table class="ft-table">
+                <thead><tr>
+                    <th>{{ tr('dir.name') }}</th><th>{{ tr('dir.slug') }}</th><th>{{ tr('dir.members') }}</th>
+                    <th>{{ tr('dir.networks') }}</th><th>{{ tr('dir.nodes') }}</th><th>{{ tr('dir.balance') }}</th>
+                    <th>{{ tr('dir.created') }}</th>
+                </tr></thead>
+                <tbody><tr v-for="row in orgRows" :key="row.id" :data-org="row.slug">
+                    <td>{{ row.name }} <span v-if="row.hidden" class="ft-tag">{{ tr('dir.hidden') }}</span></td>
+                    <td class="ft-mono">{{ row.slug }}</td>
+                    <td>{{ row.members }}</td><td>{{ row.networks }}</td><td>{{ row.nodes }}</td>
+                    <td class="ft-mono">{{ money(row.balance_cents) }}</td>
+                    <td>{{ formatTime(row.created_at) }}</td>
+                </tr></tbody>
+            </table></div>
+        </section>
+
+        <section class="ft-card" data-testid="admin-users">
+            <div class="ft-row" style="justify-content: space-between; margin-bottom: 12px">
+                <h2 style="margin: 0">{{ tr('dir.users') }}</h2>
+                <InputText v-model="userQuery" :placeholder="tr('dir.search')" style="max-width: 260px" data-testid="user-search" />
+            </div>
+            <div v-if="!userRows.length" class="ft-empty">{{ tr('dir.empty') }}</div>
+            <div v-else class="ft-table-wrap"><table class="ft-table">
+                <thead><tr>
+                    <th>{{ tr('dir.user') }}</th><th>{{ tr('dir.email') }}</th><th>{{ tr('dir.orgs_count') }}</th>
+                    <th>{{ tr('dir.terminals') }}</th><th>{{ tr('dir.status') }}</th><th>{{ tr('dir.created') }}</th><th />
+                </tr></thead>
+                <tbody><tr v-for="row in userRows" :key="row.id" :data-user="row.email ?? row.username ?? row.id">
+                    <td>{{ row.display_name }} <span v-if="row.is_super_admin" class="ft-tag">{{ tr('dir.super_admin') }}</span></td>
+                    <td>{{ row.email ?? row.username ?? '—' }}</td>
+                    <td>{{ row.orgs }}</td><td>{{ row.terminals }}</td>
+                    <td><span class="ft-tag">{{ tr(row.status === 'active' ? 'dir.active' : 'dir.disabled') }}</span></td>
+                    <td>{{ formatTime(row.created_at) }}</td>
+                    <td style="text-align: right">
+                        <Button v-if="row.id !== session.user?.id" size="small" data-testid="toggle-user"
+                            :severity="row.status === 'active' ? 'danger' : 'secondary'"
+                            :label="tr(row.status === 'active' ? 'dir.disable' : 'dir.enable')" @click="toggleUser(row)" />
+                    </td>
+                </tr></tbody>
+            </table></div>
+        </section>
+
+        <section class="ft-card" data-testid="admin-orders">
+            <div class="ft-row" style="justify-content: space-between; margin-bottom: 12px">
+                <h2 style="margin: 0">{{ tr('dir.orders') }}</h2>
+                <InputText v-model="orderQuery" :placeholder="tr('dir.search')" style="max-width: 260px" data-testid="order-search" />
+            </div>
+            <div v-if="!orderRows.length" class="ft-empty">{{ tr('dir.empty') }}</div>
+            <div v-else class="ft-table-wrap"><table class="ft-table">
+                <thead><tr>
+                    <th>{{ tr('dir.organization') }}</th><th>{{ tr('dir.product') }}</th><th>{{ tr('dir.qty') }}</th>
+                    <th>{{ tr('dir.total') }}</th><th>{{ tr('dir.status') }}</th><th>{{ tr('dir.created') }}</th>
+                </tr></thead>
+                <tbody><tr v-for="row in orderRows" :key="row.id">
+                    <td>{{ row.org_name }}</td><td>{{ row.product_name }}</td><td>{{ row.qty }}</td>
+                    <td class="ft-mono">{{ money(row.total_cents) }}</td>
+                    <td><span class="ft-tag">{{ row.status }}</span></td>
+                    <td>{{ formatTime(row.created_at) }}</td>
+                </tr></tbody>
+            </table></div>
         </section>
 
         <section class="ft-card">

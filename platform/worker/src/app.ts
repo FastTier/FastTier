@@ -2356,6 +2356,121 @@ export function createApp(deps: Deps) {
     });
   });
 
+  // ----------------------------------------------------- platform directory
+  const directoryQuery = (c: Context<{ Variables: Vars }>) => {
+    const pattern = `%${(c.req.query("q") ?? "").trim().toLowerCase()}%`;
+    const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 50) || 50, 1), 200);
+    const offset = Math.max(Number(c.req.query("offset") ?? 0) || 0, 0);
+    return { pattern, limit, offset };
+  };
+
+  api.get("/admin/orgs", async (c) => {
+    requireSuper(c);
+    const { pattern, limit, offset } = directoryQuery(c);
+    const rows = await many<any>(
+      db,
+      `SELECT o.id, o.slug, o.name, o.hidden, o.created_at,
+              (SELECT COUNT(*) FROM org_members m WHERE m.org_id = o.id) AS members,
+              (SELECT COUNT(*) FROM networks n WHERE n.org_id = o.id) AS networks,
+              (SELECT COUNT(*) FROM nodes d WHERE d.org_id = o.id) AS nodes,
+              (SELECT COUNT(*) FROM terminals t WHERE t.org_id = o.id) AS terminals,
+              COALESCE((SELECT balance_cents FROM wallets w WHERE w.org_id = o.id), 0) AS balance_cents
+         FROM organizations o
+        WHERE lower(o.name) LIKE ? OR lower(o.slug) LIKE ?
+        ORDER BY o.created_at DESC, o.rowid
+        LIMIT ? OFFSET ?`,
+      pattern, pattern, limit, offset,
+    );
+    const total = await one<{ n: number }>(db, "SELECT COUNT(*) AS n FROM organizations WHERE lower(name) LIKE ? OR lower(slug) LIKE ?", pattern, pattern);
+    return c.json({
+      orgs: rows.map((row) => ({
+        id: row.id, slug: row.slug, name: row.name, hidden: !!row.hidden, created_at: row.created_at,
+        members: row.members, networks: row.networks, nodes: row.nodes, terminals: row.terminals,
+        balance_cents: row.balance_cents,
+      })),
+      total: total?.n ?? 0,
+    });
+  });
+
+  api.get("/admin/users", async (c) => {
+    requireSuper(c);
+    const { pattern, limit, offset } = directoryQuery(c);
+    const rows = await many<any>(
+      db,
+      `SELECT u.id, u.email, u.username, u.phone, u.display_name, u.is_super_admin, u.status, u.created_at,
+              (SELECT COUNT(*) FROM org_members m WHERE m.user_id = u.id) AS orgs,
+              (SELECT COUNT(*) FROM terminals t WHERE t.user_id = u.id) AS terminals
+         FROM users u
+        WHERE lower(COALESCE(u.email, '')) LIKE ? OR lower(COALESCE(u.username, '')) LIKE ? OR lower(u.display_name) LIKE ?
+        ORDER BY u.created_at DESC, u.rowid
+        LIMIT ? OFFSET ?`,
+      pattern, pattern, pattern, limit, offset,
+    );
+    const total = await one<{ n: number }>(
+      db,
+      "SELECT COUNT(*) AS n FROM users WHERE lower(COALESCE(email, '')) LIKE ? OR lower(COALESCE(username, '')) LIKE ? OR lower(display_name) LIKE ?",
+      pattern, pattern, pattern,
+    );
+    return c.json({
+      users: rows.map((row) => ({
+        id: row.id, email: row.email, username: row.username, phone: row.phone,
+        display_name: row.display_name, is_super_admin: !!row.is_super_admin, status: row.status,
+        created_at: row.created_at, orgs: row.orgs, terminals: row.terminals,
+      })),
+      total: total?.n ?? 0,
+    });
+  });
+
+  api.patch("/admin/users/:id", async (c) => {
+    const actor = requireSuper(c);
+    const id = c.req.param("id");
+    const body = await c.req.json().catch(() => ({}));
+    const status = str(body, "status", { required: true, max: 16 })!;
+    if (!["active", "disabled"].includes(status)) throw bad("invalid_request", "status must be active or disabled");
+    if (id === actor.id) throw bad("self_target");
+    const target = await one<any>(db, "SELECT * FROM users WHERE id = ?", id);
+    if (!target) throw notFound("user_not_found");
+    if (status === "disabled" && target.is_super_admin) {
+      const remaining = await one<{ n: number }>(db, "SELECT COUNT(*) AS n FROM users WHERE is_super_admin = 1 AND status = 'active' AND id != ?", id);
+      if ((remaining?.n ?? 0) === 0) throw bad("last_super_admin");
+    }
+    await exec(db, "UPDATE users SET status = ? WHERE id = ?", status, id);
+    if (status === "disabled") {
+      await exec(db, "DELETE FROM sessions WHERE user_id = ?", id);
+      await exec(db, "DELETE FROM api_tokens WHERE user_id = ?", id);
+    }
+    await audit(null, actor.id, status === "disabled" ? "user.disable" : "user.enable", "user", id);
+    return c.json({ user: { id, status } });
+  });
+
+  api.get("/admin/orders", async (c) => {
+    requireSuper(c);
+    const { pattern, limit, offset } = directoryQuery(c);
+    const rows = await many<any>(
+      db,
+      `SELECT o.id, o.org_id, g.name AS org_name, o.user_id, o.product_name, o.qty, o.periods,
+              o.total_cents, o.status, o.created_at
+         FROM orders o JOIN organizations g ON g.id = o.org_id
+        WHERE lower(g.name) LIKE ? OR lower(o.product_name) LIKE ?
+        ORDER BY o.created_at DESC, o.rowid DESC
+        LIMIT ? OFFSET ?`,
+      pattern, pattern, limit, offset,
+    );
+    const total = await one<{ n: number }>(
+      db,
+      "SELECT COUNT(*) AS n FROM orders o JOIN organizations g ON g.id = o.org_id WHERE lower(g.name) LIKE ? OR lower(o.product_name) LIKE ?",
+      pattern, pattern,
+    );
+    return c.json({
+      orders: rows.map((row) => ({
+        id: row.id, org_id: row.org_id, org_name: row.org_name, user_id: row.user_id,
+        product_name: row.product_name, qty: row.qty, periods: row.periods,
+        total_cents: row.total_cents, status: row.status, created_at: row.created_at,
+      })),
+      total: total?.n ?? 0,
+    });
+  });
+
   api.get("/admin/settings", async (c) => {
     requireSuper(c);
     const rows = await many<{ key: string; value: string }>(db, "SELECT key, value FROM settings");

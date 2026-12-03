@@ -1751,6 +1751,54 @@ describe("payment gateway (epay)", () => {
   });
 });
 
+describe("platform directory", () => {
+  it("lists tenants, accounts and orders for the super admin only", async () => {
+    for (const path of ["/admin/orgs", "/admin/users", "/admin/orders"]) {
+      await fails("GET", path, {}, 401);
+      await fails("GET", path, { token: state.bob }, 403);
+    }
+    const orgs = await ok("GET", "/admin/orgs", { token: state.admin });
+    const org = orgs.orgs.find((row) => row.id === state.org);
+    assert.ok(org, JSON.stringify(orgs.orgs));
+    assert.deepEqual([org.slug, org.name, org.hidden], ["acme", "Acme", false]);
+    assert.ok(org.members >= 1);
+    assert.ok(org.networks >= 1, "the network count follows the tenant");
+    assert.ok(org.balance_cents >= 0);
+    assert.ok(orgs.orgs.some((row) => row.slug === "secret-lab" && row.hidden === true), "hidden tenants are listed too");
+    assert.deepEqual((await ok("GET", "/admin/orgs?q=secret", { token: state.admin })).orgs.map((row) => row.slug), ["secret-lab"]);
+    assert.equal((await ok("GET", "/admin/orgs?q=nothing", { token: state.admin })).total, 0);
+
+    const users = await ok("GET", "/admin/users", { token: state.admin });
+    assert.equal(users.users.find((row) => row.id === state.adminId).is_super_admin, true);
+    assert.ok(users.users.some((row) => row.id === state.bobId));
+    assert.deepEqual((await ok("GET", "/admin/users?q=bob@example.com", { token: state.admin })).users.map((row) => row.id), [state.bobId]);
+    assert.equal((await ok("GET", "/admin/users?q=nobody-here", { token: state.admin })).total, 0);
+
+    const orders = await ok("GET", "/admin/orders", { token: state.admin });
+    assert.ok(orders.orders.some((row) => row.org_id === state.org && row.org_name === "Acme" && row.product_name === "Team"));
+    const searched = await ok("GET", "/admin/orders?q=team", { token: state.admin });
+    assert.ok(searched.orders.length >= 1);
+    assert.ok(searched.orders.every((row) => row.product_name === "Team"));
+  });
+
+  it("suspends an account and revokes its access", async () => {
+    const created = await ok("POST", "/auth/register", { body: { email: "suspend@example.com", password: "suspend-pass-1" } }, 201);
+    await fails("PATCH", `/admin/users/${created.user.id}`, { token: state.bob, body: { status: "disabled" } }, 403);
+    await fails("PATCH", `/admin/users/${created.user.id}`, { token: state.admin, body: { status: "gone" } }, 400, "invalid_request");
+    await fails("PATCH", `/admin/users/${state.adminId}`, { token: state.admin, body: { status: "disabled" } }, 400, "self_target");
+    await fails("PATCH", "/admin/users/missing", { token: state.admin, body: { status: "disabled" } }, 404, "user_not_found");
+
+    assert.deepEqual((await ok("PATCH", `/admin/users/${created.user.id}`, { token: state.admin, body: { status: "disabled" } })).user.status, "disabled");
+    await fails("GET", "/me", { token: created.token }, 401);
+    await fails("POST", "/auth/login", { body: { identifier: "suspend@example.com", password: "suspend-pass-1" } }, 401, "invalid_credentials");
+    const suspended = (await ok("GET", "/admin/users?q=suspend@example.com", { token: state.admin })).users;
+    assert.deepEqual(suspended.map((row) => row.status), ["disabled"]);
+
+    await ok("PATCH", `/admin/users/${created.user.id}`, { token: state.admin, body: { status: "active" } });
+    await ok("POST", "/auth/login", { body: { identifier: "suspend@example.com", password: "suspend-pass-1" } });
+  });
+});
+
 describe("audit log and cleanup", () => {
   it("records administrative actions for admins and auditors only", async () => {
     const logs = await ok("GET", `/orgs/${state.org}/audit?limit=200`, { token: state.admin });

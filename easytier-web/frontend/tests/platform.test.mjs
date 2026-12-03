@@ -993,6 +993,41 @@ test('a user registers a passkey and signs in with it', async () => {
     }
 });
 
+test('the platform admin suspends a user from the directory', async () => {
+    const email = `suspend-${suffix}@example.com`;
+    const created = await fetch(`${base}/api/platform/v1/auth/register`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email, password: 'suspend-password-1' }),
+    });
+    assert.equal(created.status, 201);
+
+    await page.goto(`${base}/#/p`);
+    await page.goto(`${base}/#/p/admin`);
+    const orgs = page.locator('[data-testid=admin-orgs]');
+    await orgs.getByText(`Acme ${suffix}`).waitFor({ timeout: 10000 });
+    await page.locator('[data-testid=admin-orders] tbody tr').first().waitFor({ timeout: 10000 });
+    const users = page.locator('[data-testid=admin-users]');
+    const row = users.locator('tr', { hasText: email });
+    await row.waitFor({ timeout: 10000 });
+    await row.locator('[data-testid=toggle-user]').click();
+    await row.getByText('Disabled').waitFor({ timeout: 10000 });
+    if (screenshotDir) await page.screenshot({ path: `${screenshotDir}/admin-directory.png` });
+
+    const blocked = await fetch(`${base}/api/platform/v1/auth/login`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ identifier: email, password: 'suspend-password-1' }),
+    });
+    assert.equal(blocked.status, 401);
+
+    await row.locator('[data-testid=toggle-user]').click();
+    await row.getByText('Active').waitFor({ timeout: 10000 });
+    const allowed = await fetch(`${base}/api/platform/v1/auth/login`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ identifier: email, password: 'suspend-password-1' }),
+    });
+    assert.equal(allowed.status, 200);
+});
+
 test('collapsing the sidebar keeps two-character labels', async () => {
     await page.goto(`${base}/#/p`);
     await page.locator('[data-nav=collapse]').click();

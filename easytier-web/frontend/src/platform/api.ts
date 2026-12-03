@@ -122,6 +122,9 @@ export interface Webhook { id: string; url: string; events: string[]; enabled: b
 export interface WebhookDelivery { id: string; event: string; status: 'ok' | 'failed'; response_code: number | null; error: string; created_at: number }
 export interface MailMessage { id: string; to: string; subject: string; body: string; provider: string; error: string; created_at: number }
 export interface SmsMessage { id: string; to: string; body: string; provider: string; error: string; created_at: number }
+export interface AdminOrg { id: string; slug: string; name: string; hidden: boolean; created_at: number; members: number; networks: number; nodes: number; terminals: number; balance_cents: number }
+export interface AdminUser { id: string; email: string | null; username: string | null; phone: string | null; display_name: string; is_super_admin: boolean; status: string; created_at: number; orgs: number; terminals: number }
+export interface AdminOrder { id: string; org_id: string; org_name: string; user_id: string | null; product_name: string; qty: number; periods: number; total_cents: number; status: string; created_at: number }
 
 const o = (org: string) => `/orgs/${org}`;
 
@@ -251,6 +254,10 @@ export const api = {
     deleteRedeemCode: (id: string) => del<{ ok: boolean }>(`/admin/redeem-codes/${id}`),
     mail: (limit = 50) => get<{ messages: MailMessage[] }>(`/admin/mail?limit=${limit}`),
     sms: (limit = 50) => get<{ messages: SmsMessage[] }>(`/admin/sms?limit=${limit}`),
+    adminOrgs: (q = '') => get<{ orgs: AdminOrg[]; total: number }>(`/admin/orgs?q=${encodeURIComponent(q)}`),
+    adminUsers: (q = '') => get<{ users: AdminUser[]; total: number }>(`/admin/users?q=${encodeURIComponent(q)}`),
+    adminOrders: (q = '') => get<{ orders: AdminOrder[]; total: number }>(`/admin/orders?q=${encodeURIComponent(q)}`),
+    setUserStatus: (id: string, status: 'active' | 'disabled') => patch<{ user: { id: string; status: string } }>(`/admin/users/${id}`, { status }),
 
     audit: (org: string, limit = 100) => get<{ logs: AuditLog[] }>(`${o(org)}/audit?limit=${limit}`),
 
