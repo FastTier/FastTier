@@ -508,6 +508,172 @@ describe("captcha", () => {
   });
 });
 
+describe("passkeys (WebAuthn)", () => {
+  const host = new URL(BASE).hostname;
+  const origin = new URL(BASE).origin;
+  const setting = (key, value) => ok("PUT", "/admin/settings", { token: state.admin, body: { key, value } });
+  let authenticator;
+  let passkeyId;
+
+  const b64u = (data) => Buffer.from(data).toString("base64url");
+  const u16 = (value) => { const out = Buffer.alloc(2); out.writeUInt16BE(value); return out; };
+  const u32 = (value) => { const out = Buffer.alloc(4); out.writeUInt32BE(value); return out; };
+  const cborHead = (major, length) => {
+    const head = major << 5;
+    if (length < 24) return Buffer.from([head | length]);
+    if (length < 256) return Buffer.from([head | 24, length]);
+    if (length < 65536) { const out = Buffer.alloc(3); out[0] = head | 25; out.writeUInt16BE(length, 1); return out; }
+    const out = Buffer.alloc(5); out[0] = head | 26; out.writeUInt32BE(length, 1); return out;
+  };
+  /** Minimal CBOR encoder: integers, bytes, text, arrays, maps and plain objects. */
+  const cbor = (value) => {
+    if (typeof value === "number") return cborHead(value >= 0 ? 0 : 1, value >= 0 ? value : -1 - value);
+    if (typeof value === "string") { const bytes = Buffer.from(value); return Buffer.concat([cborHead(3, bytes.length), bytes]); }
+    if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
+      const bytes = Buffer.from(value);
+      return Buffer.concat([cborHead(2, bytes.length), bytes]);
+    }
+    if (Array.isArray(value)) return Buffer.concat([cborHead(4, value.length), ...value.map(cbor)]);
+    if (value instanceof Map) {
+      return Buffer.concat([cborHead(5, value.size), ...[...value].flatMap(([key, item]) => [cbor(key), cbor(item)])]);
+    }
+    const entries = Object.entries(value);
+    return Buffer.concat([cborHead(5, entries.length), ...entries.flatMap(([key, item]) => [cbor(key), cbor(item)])]);
+  };
+
+  /** A software authenticator: ES256 credential, `none` attestation, DER signatures. */
+  const newAuthenticator = () => {
+    const pair = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const jwk = pair.publicKey.export({ format: "jwk" });
+    const credentialId = randomBytes(16);
+    const cose = cbor(new Map([
+      [1, 2], [3, -7], [-1, 1],
+      [-2, Buffer.from(jwk.x, "base64url")], [-3, Buffer.from(jwk.y, "base64url")],
+    ]));
+    const rpIdHash = createHash("sha256").update(host).digest();
+    let counter = 0;
+    return {
+      id: b64u(credentialId),
+      get count() { return counter; },
+      registration(challenge, clientOrigin = origin, flags = 0x45) {
+        const authData = Buffer.concat([
+          rpIdHash, Buffer.from([flags]), u32(counter), Buffer.alloc(16), u16(credentialId.length), credentialId, cose,
+        ]);
+        const clientDataJSON = Buffer.from(JSON.stringify({ type: "webauthn.create", challenge, origin: clientOrigin, crossOrigin: false }));
+        return {
+          id: b64u(credentialId),
+          client_data_json: b64u(clientDataJSON),
+          attestation_object: b64u(cbor({ fmt: "none", attStmt: {}, authData })),
+        };
+      },
+      assertion(challenge, clientOrigin = origin, options = {}) {
+        const count = options.counter ?? ++counter;
+        counter = Math.max(counter, count);
+        const authData = Buffer.concat([rpIdHash, Buffer.from([options.flags ?? 0x05]), u32(count)]);
+        const clientDataJSON = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge, origin: clientOrigin, crossOrigin: false }));
+        const signature = sign("sha256", Buffer.concat([authData, createHash("sha256").update(clientDataJSON).digest()]), pair.privateKey);
+        return {
+          id: b64u(credentialId),
+          client_data_json: b64u(clientDataJSON),
+          authenticator_data: b64u(authData),
+          signature: b64u(signature),
+        };
+      },
+    };
+  };
+
+  it("refuses to register before a relying party is configured", async () => {
+    assert.equal((await ok("GET", "/auth/passkeys/meta")).enabled, false);
+    await fails("POST", "/auth/passkeys/options/register", { token: state.bob }, 400, "passkey_unavailable");
+    await fails("PUT", "/admin/settings", { token: state.admin, body: { key: "passkey_origin", value: "not-a-url" } }, 400, "invalid_request");
+    for (const [key, value] of [["passkey_rp_id", host], ["passkey_rp_name", "FastTier test"], ["passkey_origin", origin]]) {
+      await setting(key, value);
+    }
+    const meta = await ok("GET", "/auth/passkeys/meta");
+    assert.deepEqual([meta.enabled, meta.rp_id, meta.rp_name], [true, host, "FastTier test"]);
+    await fails("POST", "/auth/passkeys/options/register", {}, 401);
+  });
+
+  it("registers a credential once and rejects replays and duplicates", async () => {
+    authenticator = newAuthenticator();
+    const first = await ok("POST", "/auth/passkeys/options/register", { token: state.bob });
+    assert.equal(first.rp.id, host);
+    assert.deepEqual(first.exclude, []);
+    const wrongOrigin = authenticator.registration(first.challenge, "https://evil.example");
+    await fails("POST", "/auth/passkeys/register", { token: state.bob, body: { challenge_id: first.challenge_id, ...wrongOrigin } }, 400, "invalid_origin");
+    await fails("POST", "/auth/passkeys/register", {
+      token: state.bob, body: { challenge_id: first.challenge_id, ...authenticator.registration(first.challenge) },
+    }, 400, "invalid_challenge");
+
+    const second = await ok("POST", "/auth/passkeys/options/register", { token: state.bob });
+    const stored = await ok("POST", "/auth/passkeys/register", {
+      token: state.bob,
+      body: { challenge_id: second.challenge_id, ...authenticator.registration(second.challenge), name: "Test key" },
+    }, 201);
+    assert.equal(stored.passkey.name, "Test key");
+    assert.equal(stored.passkey.sign_count, 0);
+    passkeyId = stored.passkey.id;
+
+    const third = await ok("POST", "/auth/passkeys/options/register", { token: state.bob });
+    assert.deepEqual(third.exclude.map((key) => key.id), [authenticator.id]);
+    await fails("POST", "/auth/passkeys/register", {
+      token: state.bob, body: { challenge_id: third.challenge_id, ...authenticator.registration(third.challenge) },
+    }, 409, "credential_taken");
+  });
+
+  it("lists credentials per account", async () => {
+    const listed = await ok("GET", "/auth/passkeys", { token: state.bob });
+    assert.deepEqual(listed.passkeys.map((key) => [key.id, key.name, key.sign_count]), [[passkeyId, "Test key", 0]]);
+    assert.deepEqual((await ok("GET", "/auth/passkeys", { token: state.admin })).passkeys, []);
+  });
+
+  it("signs in without a password, including a discoverable credential", async () => {
+    const options = await ok("POST", "/auth/passkeys/options/authenticate", { body: { identifier: "bob@example.com" } });
+    assert.equal(options.rp_id, host);
+    assert.deepEqual(options.allow.map((key) => key.id), [authenticator.id]);
+    const signed = await ok("POST", "/auth/passkeys/authenticate", {
+      body: { challenge_id: options.challenge_id, ...authenticator.assertion(options.challenge) },
+    });
+    assert.equal(signed.user.id, state.bobId);
+    await ok("GET", "/me", { token: signed.token });
+
+    const discoverable = await ok("POST", "/auth/passkeys/options/authenticate", {});
+    assert.deepEqual(discoverable.allow, [], "an unknown account reveals no credentials");
+    const second = await ok("POST", "/auth/passkeys/authenticate", {
+      body: { challenge_id: discoverable.challenge_id, ...authenticator.assertion(discoverable.challenge) },
+    });
+    assert.equal(second.user.id, state.bobId);
+  });
+
+  it("rejects forged signatures, reused challenges and stale counters", async () => {
+    const options = await ok("POST", "/auth/passkeys/options/authenticate", { body: { identifier: "bob@example.com" } });
+    const assertion = authenticator.assertion(options.challenge);
+    const raw = Buffer.from(assertion.signature, "base64url");
+    const forged = { ...assertion, signature: b64u(Buffer.concat([raw.subarray(0, 8), Buffer.alloc(Math.max(1, raw.length - 8))])) };
+    await fails("POST", "/auth/passkeys/authenticate", { body: { challenge_id: options.challenge_id, ...forged } }, 401, "invalid_assertion");
+
+    const replay = await ok("POST", "/auth/passkeys/options/authenticate", { body: { identifier: "bob@example.com" } });
+    const used = authenticator.assertion(replay.challenge);
+    await ok("POST", "/auth/passkeys/authenticate", { body: { challenge_id: replay.challenge_id, ...used } });
+    await fails("POST", "/auth/passkeys/authenticate", { body: { challenge_id: replay.challenge_id, ...used } }, 400, "invalid_challenge");
+
+    const stale = await ok("POST", "/auth/passkeys/options/authenticate", { body: { identifier: "bob@example.com" } });
+    const repeated = authenticator.assertion(stale.challenge, origin, { counter: authenticator.count });
+    await fails("POST", "/auth/passkeys/authenticate", { body: { challenge_id: stale.challenge_id, ...repeated } }, 401, "invalid_assertion");
+  });
+
+  it("removes a credential and refuses it afterwards", async () => {
+    await fails("DELETE", `/auth/passkeys/${passkeyId}`, { token: state.admin }, 404, "passkey_not_found");
+    await ok("DELETE", `/auth/passkeys/${passkeyId}`, { token: state.bob });
+    assert.deepEqual((await ok("GET", "/auth/passkeys", { token: state.bob })).passkeys, []);
+    const options = await ok("POST", "/auth/passkeys/options/authenticate", { body: { identifier: "bob@example.com" } });
+    assert.deepEqual(options.allow, []);
+    await fails("POST", "/auth/passkeys/authenticate", {
+      body: { challenge_id: options.challenge_id, ...authenticator.assertion(options.challenge) },
+    }, 401, "invalid_assertion");
+  });
+});
+
 describe("networks, ACL, routes and DNS", () => {
   it("creates networks and rejects overlapping ranges", async () => {
     const n = await ok("POST", `/orgs/${state.org}/networks`, { token: state.bob, body: { name: "office", cidr: "10.144.0.0/24" } }, 201);

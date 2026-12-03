@@ -54,6 +54,25 @@ the outbox and does not fail the request. Opening the link as a signed-in user
 accepts the invitation and lands on the overview, and an anonymous visitor is
 sent to sign in first and then returned to the same link.
 
+## Passkeys
+
+An account may sign in with a WebAuthn passkey instead of a password. The super
+administrator sets the relying party under "Platform admin → Passkeys":
+`passkey_rp_id` is the console host name (for example `fasttier.example.com`)
+and `passkey_origin` optionally pins the exact console origin; leaving it empty
+accepts any origin on that host. Registration is offered from the avatar menu
+("Passkeys") and sign-in from "Sign in with a passkey" on the login page.
+
+Only `none` attestation and ES256 (P-256) credentials are accepted. Each
+ceremony gets a five-minute single-use challenge; the server checks
+`clientDataJSON`, the rpId hash, the user-presence and user-verification flags,
+the signature over `authenticatorData || SHA-256(clientDataJSON)` and the
+signature counter. `GET /auth/passkeys/meta`,
+`POST /auth/passkeys/options/register`, `POST /auth/passkeys/register`,
+`POST /auth/passkeys/options/authenticate`, `POST /auth/passkeys/authenticate`,
+`GET /auth/passkeys` and `DELETE /auth/passkeys/{id}` behave identically on both
+backends.
+
 ## Command line
 
 `easytier-cli platform login --control-url … --org-id … --identifier … --password …`

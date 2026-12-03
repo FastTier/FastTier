@@ -24,6 +24,7 @@ mod plugins;
 mod limits;
 mod networks;
 mod oidc;
+mod passkey;
 mod webhooks;
 pub mod util;
 
@@ -51,6 +52,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0015_password_reset.sql", include_str!("../../migrations/0015_password_reset.sql")),
     ("0016_oidc.sql", include_str!("../../migrations/0016_oidc.sql")),
     ("0017_sms.sql", include_str!("../../migrations/0017_sms.sql")),
+    ("0018_passkey.sql", include_str!("../../migrations/0018_passkey.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -114,6 +116,13 @@ pub fn router(app: App) -> Router {
         .route("/auth/oidc/start", post(oidc::start))
         .route("/auth/oidc/callback", get(oidc::callback))
         .route("/auth/oidc/exchange", post(oidc::exchange))
+        .route("/auth/passkeys", get(passkey::list))
+        .route("/auth/passkeys/meta", get(passkey::meta))
+        .route("/auth/passkeys/options/register", post(passkey::register_options))
+        .route("/auth/passkeys/register", post(passkey::register))
+        .route("/auth/passkeys/options/authenticate", post(passkey::authenticate_options))
+        .route("/auth/passkeys/authenticate", post(passkey::authenticate))
+        .route("/auth/passkeys/{id}", delete(passkey::remove))
         .route("/me", get(a::me))
         .route("/orgs/discover", get(a::discover))
         .route("/orgs", post(a::create_org))

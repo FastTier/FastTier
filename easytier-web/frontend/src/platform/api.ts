@@ -65,6 +65,35 @@ export interface AppPolicy { require: 'public' | 'login' | 'org' | 'rules'; role
 export interface GatewayApp { id: string; network_id: string; node_id: string; host: string; scheme: 'http' | 'https'; target_ip: string; target_port: number; label: string; policy: AppPolicy; enabled: boolean; created_at: number }
 export interface AccessGrant { id: string; email: string; expires_at: number; created_at: number }
 export interface ApiToken { id: string; name: string; prefix: string; expires_at: number | null; created_at: number; last_used_at: number | null }
+export interface Passkey { id: string; name: string; aaguid: string; transports: string[]; sign_count: number; created_at: number; last_used_at: number | null }
+export interface PasskeyRegistrationOptions {
+    challenge_id: string;
+    challenge: string;
+    rp: { id: string; name: string };
+    user: { id: string; name: string; display_name: string };
+    exclude: { id: string; transports: string[] }[];
+}
+export interface PasskeyAssertionOptions {
+    challenge_id: string;
+    challenge: string;
+    rp_id: string;
+    allow: { id: string; transports: string[] }[];
+}
+export interface PasskeyRegistration {
+    challenge_id: string;
+    id: string;
+    client_data_json: string;
+    attestation_object: string;
+    transports: string[];
+    name?: string;
+}
+export interface PasskeyAssertion {
+    challenge_id: string;
+    id: string;
+    client_data_json: string;
+    authenticator_data: string;
+    signature: string;
+}
 export interface PluginConfig { mac?: string; broadcast?: string; port?: number; host?: string; protocol?: 'raw' | 'ipp' | 'rdp' | 'vnc'; display_name?: string; busid?: string }
 export interface DnsSd { service: string; instance: string; ptr: string; fqdn: string; srv: { target: string; port: number }; txt: string[] }
 export interface DesktopLink { protocol: 'rdp' | 'vnc'; address: string; uri: string }
@@ -101,6 +130,13 @@ export const api = {
     register: (b: { email?: string; username?: string; password: string; invite_code?: string; captcha_token?: string }) => post<{ token: string; user: User }>('/auth/register', b),
     login: (identifier: string, password: string, totp?: string, captchaToken?: string) => post<{ token: string; user: User }>('/auth/login', { identifier, password, ...(totp ? { totp } : {}), ...(captchaToken ? { captcha_token: captchaToken } : {}) }),
     captchaMeta: () => get<{ enabled: boolean; site_key: string; script_url: string }>('/auth/captcha'),
+    passkeyMeta: () => get<{ enabled: boolean; rp_id: string; rp_name: string }>('/auth/passkeys/meta'),
+    passkeys: () => get<{ passkeys: Passkey[] }>('/auth/passkeys'),
+    passkeyRegisterOptions: () => post<PasskeyRegistrationOptions>('/auth/passkeys/options/register'),
+    addPasskey: (b: PasskeyRegistration) => post<{ passkey: Passkey }>('/auth/passkeys/register', b),
+    passkeyAssertionOptions: (identifier?: string) => post<PasskeyAssertionOptions>('/auth/passkeys/options/authenticate', identifier ? { identifier } : {}),
+    passkeyLogin: (b: PasskeyAssertion) => post<{ token: string; user: User }>('/auth/passkeys/authenticate', b),
+    deletePasskey: (id: string) => del<{ ok: boolean }>(`/auth/passkeys/${id}`),
     totpSetup: () => post<{ secret: string; otpauth_url: string }>('/auth/totp/setup'),
     totpEnable: (code: string) => post<{ ok: boolean }>('/auth/totp/enable', { code }),
     totpDisable: (password: string) => post<{ ok: boolean }>('/auth/totp/disable', { password }),

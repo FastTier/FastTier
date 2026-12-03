@@ -25,6 +25,7 @@ const mail = ref({ provider: 'capture', from: '', key: '' });
 const oidc = ref({ issuer: '', client_id: '', secret: '', label: '' });
 const sms = ref({ provider: 'capture', url: '', token: '' });
 const captcha = ref({ provider: 'off', site_key: '', secret: '', verify_url: '', script_url: '' });
+const passkey = ref({ rp_id: '', rp_name: '', origin: '' });
 const smsMessages = ref<SmsMessage[]>([]);
 const messages = ref<MailMessage[]>([]);
 const ready = ref(false);
@@ -71,6 +72,11 @@ async function load() {
             secret: s.settings.turnstile_secret ?? '',
             verify_url: s.settings.turnstile_verify_url ?? '',
             script_url: s.settings.turnstile_script_url ?? '',
+        };
+        passkey.value = {
+            rp_id: s.settings.passkey_rp_id ?? '',
+            rp_name: s.settings.passkey_rp_name ?? '',
+            origin: s.settings.passkey_origin ?? '',
         };
     } catch (error) { notify.fail(error); } finally { ready.value = true; }
 }
@@ -128,6 +134,16 @@ async function saveCaptcha() {
         if (captcha.value.verify_url) await api.saveSetting('turnstile_verify_url', captcha.value.verify_url.trim());
         if (captcha.value.script_url) await api.saveSetting('turnstile_script_url', captcha.value.script_url.trim());
         if (captcha.value.secret && captcha.value.secret !== MASK) await api.saveSetting('turnstile_secret', captcha.value.secret.trim());
+        notify.ok(tr('common.saved'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+async function savePasskey() {
+    try {
+        if (passkey.value.rp_id) await api.saveSetting('passkey_rp_id', passkey.value.rp_id.trim());
+        if (passkey.value.rp_name) await api.saveSetting('passkey_rp_name', passkey.value.rp_name.trim());
+        if (passkey.value.origin) await api.saveSetting('passkey_origin', passkey.value.origin.trim());
         notify.ok(tr('common.saved'));
         await load();
     } catch (error) { notify.fail(error); }
@@ -287,6 +303,17 @@ function removeCode(code: RedeemCode) {
                 <div class="ft-field"><label>{{ tr('captcha.script_url') }}</label><InputText v-model="captcha.script_url" data-testid="captcha-script" /></div>
                 <small class="ft-muted">{{ tr('captcha.hint') }}</small>
                 <div class="ft-row" style="justify-content: flex-end"><Button type="submit" :label="tr('common.save')" data-testid="captcha-save" /></div>
+            </form>
+        </section>
+
+        <section class="ft-card">
+            <h2>{{ tr('passkey.title') }}</h2>
+            <form class="ft-form" style="max-width: 560px" @submit.prevent="savePasskey">
+                <div class="ft-field"><label>{{ tr('passkey.rp_id') }}</label><InputText v-model="passkey.rp_id" placeholder="fasttier.example.com" data-testid="passkey-rp-id" /></div>
+                <div class="ft-field"><label>{{ tr('passkey.rp_name') }}</label><InputText v-model="passkey.rp_name" data-testid="passkey-rp-name" /></div>
+                <div class="ft-field"><label>{{ tr('passkey.origin') }}</label><InputText v-model="passkey.origin" placeholder="https://fasttier.example.com" data-testid="passkey-origin" /></div>
+                <small class="ft-muted">{{ tr('passkey.hint') }}</small>
+                <div class="ft-row" style="justify-content: flex-end"><Button type="submit" :label="tr('common.save')" data-testid="passkey-save" /></div>
             </form>
         </section>
 

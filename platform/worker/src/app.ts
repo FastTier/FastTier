@@ -298,6 +298,323 @@ export function createApp(deps: Deps) {
   const otpauthUrl = (secret: string, account: string) =>
     `otpauth://totp/${encodeURIComponent(`FastTier:${account}`)}?secret=${secret}&issuer=FastTier&algorithm=SHA1&digits=6&period=30`;
 
+  // ---------------------------------------------------------------- passkeys
+  // Registration and sign-in ceremonies: the browser speaks WebAuthn, both
+  // backends verify the CBOR attestation and the ES256 assertion themselves.
+  type CborValue = number | string | boolean | null | Uint8Array | CborValue[] | Map<CborValue, CborValue>;
+
+  function cborAt(bytes: Uint8Array, offset: number): { value: CborValue; offset: number } {
+    const initial = bytes[offset];
+    if (initial === undefined) throw bad("invalid_attestation", "truncated CBOR");
+    const major = initial >> 5;
+    const info = initial & 0x1f;
+    const read = (size: number) => {
+      if (offset + size >= bytes.length) throw bad("invalid_attestation", "truncated CBOR");
+      let value = 0;
+      for (let index = 1; index <= size; index++) value = value * 256 + bytes[offset + index];
+      return value;
+    };
+    if (major === 7) {
+      if (info === 20) return { value: false, offset: offset + 1 };
+      if (info === 21) return { value: true, offset: offset + 1 };
+      if (info === 22 || info === 23) return { value: null, offset: offset + 1 };
+      throw bad("invalid_attestation", "unsupported CBOR value");
+    }
+    let length: number;
+    let position: number;
+    if (info < 24) { length = info; position = offset + 1; }
+    else if (info === 24) { length = read(1); position = offset + 2; }
+    else if (info === 25) { length = read(2); position = offset + 3; }
+    else if (info === 26) { length = read(4); position = offset + 5; }
+    else if (info === 27) { length = read(8); position = offset + 9; }
+    else throw bad("invalid_attestation", "unsupported CBOR length");
+    switch (major) {
+      case 0:
+        return { value: length, offset: position };
+      case 1:
+        return { value: -1 - length, offset: position };
+      case 2:
+        if (position + length > bytes.length) throw bad("invalid_attestation", "truncated CBOR");
+        return { value: bytes.slice(position, position + length), offset: position + length };
+      case 3:
+        if (position + length > bytes.length) throw bad("invalid_attestation", "truncated CBOR");
+        return { value: new TextDecoder().decode(bytes.slice(position, position + length)), offset: position + length };
+      case 4: {
+        const items: CborValue[] = [];
+        let cursor = position;
+        for (let index = 0; index < length; index++) {
+          const item = cborAt(bytes, cursor);
+          items.push(item.value);
+          cursor = item.offset;
+        }
+        return { value: items, offset: cursor };
+      }
+      case 5: {
+        const entries = new Map<CborValue, CborValue>();
+        let cursor = position;
+        for (let index = 0; index < length; index++) {
+          const key = cborAt(bytes, cursor);
+          const item = cborAt(bytes, key.offset);
+          entries.set(key.value, item.value);
+          cursor = item.offset;
+        }
+        return { value: entries, offset: cursor };
+      }
+      case 6:
+        return cborAt(bytes, position);
+      default:
+        throw bad("invalid_attestation", "unsupported CBOR tag");
+    }
+  }
+
+  function concatBytes(...parts: Uint8Array[]): Uint8Array {
+    const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+    let offset = 0;
+    for (const part of parts) { out.set(part, offset); offset += part.length; }
+    return out;
+  }
+
+  function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+    return a.length === b.length && a.every((value, index) => value === b[index]);
+  }
+
+  function hostOf(origin: string): string | null {
+    const rest = origin.split("://")[1];
+    if (!rest) return null;
+    const host = rest.split(/[/?#]/)[0] ?? "";
+    if (!host || host.startsWith("[")) return null;
+    return host.split(":")[0] ?? null;
+  }
+
+  async function passkeyConfig() {
+    const rpId = await setting("passkey_rp_id");
+    if (!rpId) throw bad("passkey_unavailable");
+    return {
+      rpId,
+      rpName: (await setting("passkey_rp_name")) || "FastTier",
+      origin: await setting("passkey_origin"),
+    };
+  }
+
+  async function newChallenge(userId: string | null, kind: string) {
+    await exec(db, "DELETE FROM passkey_challenges WHERE expires_at < ?", now());
+    const id = uuid();
+    const challenge = randomToken();
+    await exec(
+      db,
+      "INSERT INTO passkey_challenges (id, user_id, kind, challenge, expires_at, created_at) VALUES (?,?,?,?,?,?)",
+      id, userId, kind, challenge, now() + 300, now(),
+    );
+    return { challengeId: id, challenge };
+  }
+
+  /** Challenges are single use: taken even when they turn out to be expired. */
+  async function takeChallenge(id: string, kind: string) {
+    const row = await one<any>(db, "SELECT * FROM passkey_challenges WHERE id = ? AND kind = ?", id, kind);
+    await exec(db, "DELETE FROM passkey_challenges WHERE id = ?", id);
+    if (!row || row.expires_at < now()) throw bad("invalid_challenge");
+    return { userId: (row.user_id as string | null) ?? null, challenge: row.challenge as string };
+  }
+
+  function checkClientData(raw: Uint8Array, expected: string, challenge: string, rpId: string, origin: string | null) {
+    let data: any;
+    try { data = JSON.parse(new TextDecoder().decode(raw)); } catch { throw bad("invalid_client_data"); }
+    if (data?.type !== expected) throw bad("invalid_client_data");
+    if (data?.challenge !== challenge) throw bad("invalid_challenge");
+    if (typeof data?.origin !== "string") throw bad("invalid_client_data");
+    const seen = data.origin as string;
+    const allowed = origin
+      ? seen.replace(/\/+$/, "").toLowerCase() === origin.replace(/\/+$/, "").toLowerCase()
+      : (hostOf(seen) ?? "").toLowerCase() === rpId.toLowerCase();
+    if (!allowed) throw bad("invalid_origin");
+  }
+
+  async function parseAuthData(bytes: Uint8Array, rpId: string) {
+    if (bytes.length < 37) throw bad("invalid_attestation");
+    const expected = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rpId)));
+    if (!sameBytes(bytes.slice(0, 32), expected)) throw bad("invalid_rp_id");
+    const flags = bytes[32];
+    const count = (bytes[33] << 24) | (bytes[34] << 16) | (bytes[35] << 8) | bytes[36];
+    let credential: Uint8Array | null = null;
+    let cose: Map<CborValue, CborValue> | null = null;
+    if (flags & 0x40) {
+      if (bytes.length < 55) throw bad("invalid_attestation");
+      const length = (bytes[53] << 8) | bytes[54];
+      const start = 55;
+      if (!length || bytes.length <= start + length) throw bad("invalid_attestation");
+      credential = bytes.slice(start, start + length);
+      const parsed = cborAt(bytes, start + length).value;
+      if (!(parsed instanceof Map)) throw bad("invalid_attestation");
+      cose = parsed;
+    }
+    return { flags, count, credential, cose };
+  }
+
+  function cosePublicKey(entries: Map<CborValue, CborValue>) {
+    const kty = entries.get(1);
+    const alg = entries.get(3);
+    const curve = entries.get(-1);
+    if (kty !== 2 || alg !== -7 || curve !== 1) throw bad("unsupported_algorithm", "only ES256 P-256 credentials are accepted");
+    const x = entries.get(-2);
+    const y = entries.get(-3);
+    if (!(x instanceof Uint8Array) || x.length !== 32 || !(y instanceof Uint8Array) || y.length !== 32) throw bad("invalid_attestation");
+    return { x, y };
+  }
+
+  const passkeyView = (row: any) => ({
+    id: row.id, name: row.name, aaguid: row.aaguid, transports: json(row.transports, []),
+    sign_count: row.sign_count, created_at: row.created_at, last_used_at: row.last_used_at,
+  });
+
+  api.get("/auth/passkeys/meta", async (c) => {
+    const rpId = (await setting("passkey_rp_id")) ?? "";
+    return c.json({ enabled: rpId !== "", rp_id: rpId, rp_name: (await setting("passkey_rp_name")) || "FastTier" });
+  });
+
+  api.get("/auth/passkeys", async (c) => {
+    const user = requireUser(c);
+    const rows = await many<any>(db, "SELECT * FROM passkeys WHERE user_id = ? ORDER BY created_at, rowid", user.id);
+    return c.json({ passkeys: rows.map(passkeyView) });
+  });
+
+  api.post("/auth/passkeys/options/register", async (c) => {
+    const user = requireUser(c);
+    const { rpId, rpName } = await passkeyConfig();
+    const challenge = await newChallenge(user.id, "register");
+    const rows = await many<any>(db, "SELECT credential_id, transports FROM passkeys WHERE user_id = ?", user.id);
+    return c.json({
+      challenge_id: challenge.challengeId,
+      challenge: challenge.challenge,
+      rp: { id: rpId, name: rpName },
+      user: {
+        id: b64url(new TextEncoder().encode(user.id)),
+        name: user.email ?? user.username ?? "account",
+        display_name: user.display_name,
+      },
+      exclude: rows.map((row) => ({ id: row.credential_id, transports: json(row.transports, []) })),
+    });
+  });
+
+  api.post("/auth/passkeys/register", async (c) => {
+    const user = requireUser(c);
+    const body = await c.req.json().catch(() => ({}));
+    const { rpId, origin } = await passkeyConfig();
+    const pending = await takeChallenge(str(body, "challenge_id", { required: true, max: 64 })!, "register");
+    if (pending.userId !== user.id) throw bad("invalid_challenge");
+    const client = unb64url(str(body, "client_data_json", { required: true, max: 8192 })!);
+    const attestation = unb64url(str(body, "attestation_object", { required: true, max: 8192 })!);
+    checkClientData(client, "webauthn.create", pending.challenge, rpId, origin);
+
+    const top = cborAt(attestation, 0).value;
+    if (!(top instanceof Map)) throw bad("invalid_attestation");
+    if (top.get("fmt") !== "none") throw bad("invalid_attestation", "only the none attestation is accepted");
+    const statement = top.get("attStmt");
+    if (!(statement instanceof Map) || statement.size !== 0) throw bad("invalid_attestation");
+    const raw = top.get("authData");
+    if (!(raw instanceof Uint8Array)) throw bad("invalid_attestation");
+    const parsed = await parseAuthData(raw, rpId);
+    if (!(parsed.flags & 0x01) || !(parsed.flags & 0x04)) throw bad("invalid_attestation", "user presence and verification are required");
+    if (!parsed.credential || !parsed.cose) throw bad("invalid_attestation");
+    const { x, y } = cosePublicKey(parsed.cose);
+
+    const credentialId = b64url(parsed.credential);
+    if (await one(db, "SELECT 1 FROM passkeys WHERE credential_id = ?", credentialId)) throw new HttpError(409, "credential_taken");
+    const total = await one<{ n: number }>(db, "SELECT COUNT(*) AS n FROM passkeys WHERE user_id = ?", user.id);
+    if ((total?.n ?? 0) >= 10) throw bad("too_many_passkeys");
+    const transports = Array.isArray(body?.transports)
+      ? body.transports.filter((value: unknown) => typeof value === "string").slice(0, 8)
+      : ["internal"];
+    const id = uuid();
+    await exec(
+      db,
+      "INSERT INTO passkeys (id, user_id, credential_id, public_key, sign_count, aaguid, transports, name, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+      id, user.id, credentialId, b64url(concatBytes(x, y)), parsed.count, hex(raw.slice(37, 53)),
+      JSON.stringify(transports), str(body, "name", { max: 120 }) ?? "Passkey", now(),
+    );
+    await audit(null, user.id, "user.passkey_add", "passkey", id);
+    const row = await one<any>(db, "SELECT * FROM passkeys WHERE id = ?", id);
+    return c.json({ passkey: passkeyView(row) }, 201);
+  });
+
+  api.post("/auth/passkeys/options/authenticate", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const { rpId } = await passkeyConfig();
+    const identifier = str(body, "identifier", { max: 256 })?.toLowerCase();
+    const user = identifier
+      ? await one<any>(db, "SELECT * FROM users WHERE (email = ? OR username = ?) AND status = 'active'", identifier, identifier)
+      : null;
+    const challenge = await newChallenge(user?.id ?? null, "authenticate");
+    // An unknown account still receives an empty list, so the endpoint cannot
+    // be used to probe which addresses are registered.
+    const allow = user
+      ? (await many<any>(db, "SELECT credential_id, transports FROM passkeys WHERE user_id = ?", user.id))
+        .map((row) => ({ id: row.credential_id, transports: json(row.transports, []) }))
+      : [];
+    return c.json({ challenge_id: challenge.challengeId, challenge: challenge.challenge, rp_id: rpId, allow });
+  });
+
+  /** WebAuthn signatures are DER; WebCrypto wants the raw r||s pair. */
+  function derToRaw(der: Uint8Array): Uint8Array {
+    const invalid = () => new HttpError(401, "invalid_assertion");
+    if (der[0] !== 0x30) throw invalid();
+    let offset = 2;
+    if (der[1] & 0x80) offset += der[1] & 0x7f;
+    const readInteger = () => {
+      if (der[offset++] !== 0x02) throw invalid();
+      const length = der[offset++];
+      let value = der.slice(offset, offset + length);
+      offset += length;
+      while (value.length > 32 && value[0] === 0) value = value.slice(1);
+      if (value.length > 32) throw invalid();
+      const out = new Uint8Array(32);
+      out.set(value, 32 - value.length);
+      return out;
+    };
+    const r = readInteger();
+    const s = readInteger();
+    return concatBytes(r, s);
+  }
+
+  api.post("/auth/passkeys/authenticate", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const { rpId, origin } = await passkeyConfig();
+    const pending = await takeChallenge(str(body, "challenge_id", { required: true, max: 64 })!, "authenticate");
+    const client = unb64url(str(body, "client_data_json", { required: true, max: 8192 })!);
+    const raw = unb64url(str(body, "authenticator_data", { required: true, max: 8192 })!);
+    const signature = unb64url(str(body, "signature", { required: true, max: 2048 })!);
+    const credentialId = b64url(unb64url(str(body, "id", { required: true, max: 512 })!));
+    checkClientData(client, "webauthn.get", pending.challenge, rpId, origin);
+
+    const passkey = await one<any>(db, "SELECT * FROM passkeys WHERE credential_id = ?", credentialId);
+    if (!passkey) throw new HttpError(401, "invalid_assertion");
+    let parsed: Awaited<ReturnType<typeof parseAuthData>>;
+    try { parsed = await parseAuthData(raw, rpId); } catch { throw new HttpError(401, "invalid_assertion"); }
+    if (!(parsed.flags & 0x01) || !(parsed.flags & 0x04)) throw new HttpError(401, "invalid_assertion");
+    const stored = unb64url(passkey.public_key as string);
+    const jwk = { kty: "EC", crv: "P-256", x: b64url(stored.slice(0, 32)), y: b64url(stored.slice(32)), ext: true };
+    const key = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    const message = concatBytes(raw, new Uint8Array(await crypto.subtle.digest("SHA-256", client)));
+    const valid = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, derToRaw(signature), message);
+    if (!valid) throw new HttpError(401, "invalid_assertion");
+    const previous = passkey.sign_count as number;
+    if (previous !== 0 && parsed.count <= previous) throw new HttpError(401, "invalid_assertion", "the credential counter did not advance");
+
+    const user = await one<UserRow>(db, "SELECT * FROM users WHERE id = ? AND status = 'active'", passkey.user_id);
+    if (!user) throw new HttpError(401, "invalid_assertion");
+    await exec(db, "UPDATE passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?", parsed.count, now(), passkey.id);
+    const token = await createSession(user.id, c.req.header("user-agent") ?? "");
+    await audit(null, user.id, "auth.passkey_login", "passkey", passkey.id);
+    return c.json({ token, user: publicUser(user) });
+  });
+
+  api.delete("/auth/passkeys/:id", async (c) => {
+    const user = requireUser(c);
+    const res = await exec(db, "DELETE FROM passkeys WHERE id = ? AND user_id = ?", c.req.param("id"), user.id);
+    if (!res.meta.changes) throw notFound("passkey_not_found");
+    await audit(null, user.id, "user.passkey_remove", "passkey", c.req.param("id"));
+    return c.json({ ok: true });
+  });
+
   api.get("/auth/tokens", async (c) => {
     const user = requireUser(c);
     const tokens = await many(db, "SELECT id, name, prefix, expires_at, created_at, last_used_at FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC", user.id);
@@ -1734,7 +2051,7 @@ export function createApp(deps: Deps) {
   });
 
   // ----------------------------------------------------------------- billing
-  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url"];
+  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url", "passkey_rp_id", "passkey_rp_name", "passkey_origin"];
   const SECRET_SETTINGS = ["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token", "turnstile_secret"];
   const MASK = "********";
   const cents = (value: unknown, key: string, min = 0) => {
@@ -2056,7 +2373,7 @@ export function createApp(deps: Deps) {
     if (key === "registration" && !["open", "closed", "invite_only"].includes(value)) throw bad("invalid_request", "value");
     if (key === "billing_enforce" && !["0", "1"].includes(value)) throw bad("invalid_request", "value");
     if (key === "billing_default_entitlements") call("pricing.entitlements", { plans: [json(value, null)] });
-    if ((key === "public_url" || key === "epay_url" || key === "oidc_issuer" || key === "sms_webhook_url" || key === "turnstile_verify_url" || key === "turnstile_script_url") && !/^https?:\/\/[^\s/]+[^\s]*$/.test(value)) throw bad("invalid_request", "value must be an http(s) URL");
+    if ((key === "public_url" || key === "epay_url" || key === "oidc_issuer" || key === "sms_webhook_url" || key === "turnstile_verify_url" || key === "turnstile_script_url" || key === "passkey_origin") && !/^https?:\/\/[^\s/]+[^\s]*$/.test(value)) throw bad("invalid_request", "value must be an http(s) URL");
     if (key === "mail_provider" && !["capture", "resend"].includes(value)) throw bad("invalid_request", "value");
     if (key === "sms_provider" && !["capture", "webhook"].includes(value)) throw bad("invalid_request", "value");
     if (key === "captcha_provider" && !["off", "turnstile"].includes(value)) throw bad("invalid_request", "value");

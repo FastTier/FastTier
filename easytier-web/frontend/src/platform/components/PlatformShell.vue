@@ -10,6 +10,7 @@ import Icon from '../../assets/fasttier.svg';
 import AppearancePanel from './AppearancePanel.vue';
 import TotpDialog from './TotpDialog.vue';
 import TokensDialog from './TokensDialog.vue';
+import PasskeysDialog from './PasskeysDialog.vue';
 import { appearance, THEME_MODES } from '../theme';
 import { can, currentOrg, selectOrg, session, signOut } from '../session';
 import { locale, setLocale, tr, type MessageKey } from '../i18n';
@@ -23,6 +24,7 @@ const mobileOpen = ref(false);
 const appearanceOpen = ref(false);
 const totpOpen = ref(false);
 const tokensOpen = ref(false);
+const passkeysOpen = ref(false);
 const orgMenu = ref();
 const userMenu = ref();
 
@@ -71,6 +73,7 @@ const userItems = computed(() => [
     { label: session.user?.display_name ?? '', icon: 'pi pi-user', disabled: true },
     { separator: true },
     { label: tr('auth.two_factor'), icon: 'pi pi-shield', command: () => { totpOpen.value = true; } },
+    { label: tr('auth.passkeys'), icon: 'pi pi-fingerprint', command: () => { passkeysOpen.value = true; } },
     { label: tr('auth.tokens'), icon: 'pi pi-key', command: () => { tokensOpen.value = true; } },
     { label: tr('nav.legacy'), icon: 'pi pi-external-link', command: () => router.push({ name: 'dashboard' }) },
     {
@@ -135,6 +138,7 @@ const initial = computed(() => Array.from(session.user?.display_name || '?')[0]?
                 <button type="button" class="ft-avatar" style="border: 0; cursor: pointer" @click="userMenu.toggle($event)">{{ initial }}</button>
                 <Menu ref="userMenu" :model="userItems" popup />
                 <TotpDialog v-model:visible="totpOpen" />
+                <PasskeysDialog v-model:visible="passkeysOpen" />
                 <TokensDialog v-model:visible="tokensOpen" />
             </header>
             <main class="ft-content"><router-view /></main>

@@ -783,7 +783,7 @@ test('an invited user joins through the emailed deep link', async () => {
         await guest.waitForURL(/#\/p\/login/);
         await guest.locator('input[autocomplete=username]').fill(email);
         await guest.locator('input[type=password]').fill('invited-password-1');
-        await guest.getByRole('button', { name: 'Sign in' }).click();
+        await guest.getByRole('button', { name: 'Sign in', exact: true }).click();
         await guest.waitForURL(/#\/p$/, { timeout: 15000 });
         await guest.locator('[data-testid=org-switch]').getByText(org.name).waitFor({ timeout: 8000 });
         if (screenshotDir) await guest.screenshot({ path: `${screenshotDir}/join-deep-link.png` });
@@ -936,6 +936,60 @@ test('a configured captcha guards the sign-in form', async () => {
         await save('captcha_provider', 'off');
         await guest.close();
         mock.close();
+    }
+});
+
+test('a user registers a passkey and signs in with it', async () => {
+    // WebAuthn refuses an IP address as the relying party ID, so this page runs
+    // on the `localhost` alias of the same Vite server.
+    const url = new URL(base);
+    const passkeyBase = `${url.protocol}//localhost${url.port ? `:${url.port}` : ''}`;
+    const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
+    const save = async (key, value) => {
+        const response = await fetch(`${base}/api/platform/v1/admin/settings`, {
+            method: 'PUT', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+            body: JSON.stringify({ key, value }),
+        });
+        assert.equal(response.status, 200, `${key} -> ${response.status}`);
+    };
+    await save('passkey_rp_id', 'localhost');
+    await save('passkey_origin', passkeyBase);
+
+    const guest = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    try {
+        const cdp = await guest.context().newCDPSession(guest);
+        await cdp.send('WebAuthn.enable');
+        await cdp.send('WebAuthn.addVirtualAuthenticator', {
+            options: {
+                protocol: 'ctap2', transport: 'internal', hasResidentKey: true,
+                hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
+            },
+        });
+        await guest.addInitScript(() => { try { localStorage.setItem('ft-locale', 'en'); } catch { /* opaque origin */ } });
+        await guest.goto(`${passkeyBase}/#/p/login`);
+        await guest.locator('input[autocomplete=username]').fill(`admin-${suffix}@example.com`);
+        await guest.locator('input[type=password]').fill('correct-horse-battery');
+        await guest.getByRole('button', { name: 'Sign in', exact: true }).click();
+        await guest.waitForURL(/#\/p$/, { timeout: 15000 });
+
+        await guest.locator('.ft-avatar').click();
+        await guest.getByRole('menuitem', { name: 'Passkeys' }).click();
+        const dialog = guest.getByRole('dialog');
+        await dialog.locator('[data-testid=passkey-name]').fill('Test key');
+        await dialog.locator('[data-testid=passkey-add]').click();
+        await dialog.locator('[data-testid=passkey-table]').getByText('Test key').waitFor({ timeout: 20000 });
+        if (screenshotDir) await guest.screenshot({ path: `${screenshotDir}/passkeys.png` });
+
+        await guest.keyboard.press('Escape');
+        await guest.locator('.ft-avatar').click();
+        await guest.getByRole('menuitem', { name: 'Sign out' }).click();
+        await guest.waitForURL(/#\/p\/login/);
+        await guest.locator('[data-testid=passkey-login]').waitFor({ timeout: 10000 });
+        await guest.locator('[data-testid=passkey-login]').click();
+        await guest.waitForURL(/#\/p$/, { timeout: 20000 });
+        await cdp.detach();
+    } finally {
+        await guest.close();
     }
 });
 

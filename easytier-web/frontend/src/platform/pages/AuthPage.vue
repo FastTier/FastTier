@@ -8,6 +8,7 @@ import Toast from 'primevue/toast';
 import Icon from '../../assets/fasttier.svg';
 import { ApiError, api } from '../api';
 import { refreshSession, startSession } from '../session';
+import { assertPasskey, passkeysSupported } from '../webauthn';
 import { locale, setLocale, tr } from '../i18n';
 import { appearance, THEME_MODES } from '../theme';
 import { useNotify } from '../use';
@@ -30,6 +31,8 @@ const resetEmail = ref('');
 const resetCode = ref('');
 const newPassword = ref('');
 const sso = ref({ enabled: false, label: '' });
+const passkey = ref({ enabled: false, rp_id: '', rp_name: '' });
+const passkeySupported = passkeysSupported();
 const captcha = ref({ enabled: false, site_key: '', script_url: '' });
 const captchaToken = ref('');
 const captchaHost = ref<HTMLElement | null>(null);
@@ -81,6 +84,7 @@ function resetCaptcha() {
 
 onMounted(() => {
     try { api.oidcMeta().then(meta => { sso.value = meta; }).catch(() => {}); } catch { /* single sign-on stays hidden */ }
+    try { api.passkeyMeta().then(meta => { passkey.value = meta; }).catch(() => {}); } catch { /* passkeys stay hidden */ }
     setupCaptcha();
 });
 
@@ -96,6 +100,18 @@ async function startSso() {
         const { url } = await api.oidcStart(targetPath());
         window.location.href = url;
     } catch (error) { notify.fail(error); busy.value = false; }
+}
+
+async function signInWithPasskey() {
+    if (busy.value) return;
+    busy.value = true;
+    try {
+        const options = await api.passkeyAssertionOptions(identifier.value.trim() || undefined);
+        const result = await api.passkeyLogin(await assertPasskey(options));
+        startSession(result.token, result.user);
+        await refreshSession();
+        router.replace(targetPath());
+    } catch (error) { notify.fail(error); } finally { busy.value = false; }
 }
 
 const canSubmit = computed(() => (props.registering ? email.value.trim() !== '' : identifier.value.trim() !== '') && password.value.length > 0 && (!needsTotp.value || totp.value.trim().length === 6) && (!captcha.value.enabled || captchaToken.value !== ''));
@@ -220,6 +236,7 @@ function cycleMode() {
                     </router-link>
                     <Button v-if="!registering" type="button" :label="tr('auth.forgot')" severity="secondary" text size="small" data-testid="forgot-link" @click="openRecovery" />
                     <Button v-if="!registering && sso.enabled" type="button" :label="sso.label || tr('auth.sso')" icon="pi pi-key" severity="secondary" outlined data-testid="oidc-login" @click="startSso" />
+                    <Button v-if="!registering && passkey.enabled && passkeySupported" type="button" :label="tr('auth.passkey_login')" icon="pi pi-fingerprint" severity="secondary" outlined data-testid="passkey-login" @click="signInWithPasskey" />
                 </template>
             </div>
         </form>
