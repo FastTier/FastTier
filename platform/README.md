@@ -43,6 +43,16 @@ in `domain/`, so both backends agree.
 authenticates like a session token on every endpoint but cannot be logged out;
 `DELETE /auth/tokens/{id}` revokes it.
 
+## Command line
+
+`easytier-cli platform login --control-url … --org-id … --identifier … --password …`
+writes `fasttier-platform.json` into `--state-dir`; `platform status`,
+`platform orgs`, `platform devices` and `platform network list|join|leave` read
+it. A node may add itself to any network of its own organisation — and leave it
+again — through `POST /control/v2/networks/{id}/join` and
+`DELETE /control/v2/networks/{id}/leave`, both authenticated with the device
+token. Joining returns the address IPAM assigned.
+
 ## Plugins
 
 A plugin belongs to one network and one node. The console queues an action, the

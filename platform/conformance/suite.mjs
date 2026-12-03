@@ -722,6 +722,27 @@ describe("plugins (USB/IP)", () => {
   });
 });
 
+describe("a node joins and leaves a network on its own", () => {
+  it("uses the device token and the organisation's networks only", async () => {
+    const extra = await ok("POST", `/orgs/${state.org}/networks`, { token: state.bob, body: { name: "lab", cidr: "10.146.0.0/24" } }, 201);
+    await fails("POST", `/control/v2/networks/${extra.id}/join`, { token: state.terminal.device_token, body: {} }, 403, "nodes_only");
+    await fails("POST", "/control/v2/networks/nope/join", { token: state.nodeA.device_token, body: {} }, 404, "network_not_found");
+
+    const joined = await ok("POST", `/control/v2/networks/${extra.id}/join`, { token: state.nodeA.device_token, body: {} }, 201);
+    assert.match(joined.ip, /^10\.146\.0\./);
+    const again = await ok("POST", `/control/v2/networks/${extra.id}/join`, { token: state.nodeA.device_token, body: {} }, 201);
+    assert.equal(again.ip, joined.ip);
+    const map = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.deepEqual(map.networks.map((network) => network.name).sort(), ["lab", "office"]);
+
+    await ok("DELETE", `/control/v2/networks/${extra.id}/leave`, { token: state.nodeA.device_token });
+    await fails("DELETE", `/control/v2/networks/${extra.id}/leave`, { token: state.nodeA.device_token }, 404, "not_member");
+    const after = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.deepEqual(after.networks.map((network) => network.name), ["office"]);
+    await ok("DELETE", `/orgs/${state.org}/networks/${extra.id}`, { token: state.bob });
+  });
+});
+
 describe("pending approval and device replacement", () => {
   it("only allows pending enrollment when the organization enables it", async () => {
     await fails("POST", "/control/v2/enroll", { body: { kind: "node", method: "pending", org_id: state.org, name: "lab-pc" } }, 403, "pending_disabled");

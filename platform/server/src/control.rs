@@ -2,7 +2,7 @@
 
 use axum::{
     body::Bytes,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::HeaderMap,
     response::sse::{Event, Sse},
 };
@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::time::sleep;
 
-use crate::{App, access::*, auth_orgs::authenticate, limits, p, util::*};
+use crate::{App, access::*, auth_orgs::authenticate, limits, networks::get_network, p, util::*};
 
 /// Longest a long-poll or event stream stays open; clients simply reconnect.
 const MAX_WAIT: i64 = 25;
@@ -304,6 +304,41 @@ pub async fn wg_config(State(app): State<App>, headers: HeaderMap, bytes: Bytes)
         Some(config) => ok(json!({ "config": config })),
         None => Err(conflict("no_node_available")),
     }
+}
+
+/// A node adds itself to a network of its own organisation, for
+/// `easytier-cli platform network join`.
+pub async fn self_join(State(app): State<App>, headers: HeaderMap, Path(network): Path<String>, bytes: Bytes) -> Out {
+    let device = device_auth(&app, &headers).await?;
+    if device.kind != "node" {
+        return Err(forbidden("nodes_only"));
+    }
+    if s(&device.row, "status") != "active" {
+        return Err(forbidden("device_not_active"));
+    }
+    let org_id = s(&device.row, "org_id").to_string();
+    let network = get_network(&app, &org_id, &network).await?;
+    let b = body(&bytes);
+    let ip = join_device(&app, "node", s(&device.row, "id"), &network, str_opt(&b, "ip", 64)?).await?;
+    bump(&app, &org_id).await?;
+    audit(&app, Some(&org_id), None, "node.self_join", "node", s(&device.row, "id"), json!({ "network": network["id"], "ip": ip })).await?;
+    created(json!({ "ip": ip }))
+}
+
+/// A node removes itself from a network, for `easytier-cli platform network leave`.
+pub async fn self_leave(State(app): State<App>, headers: HeaderMap, Path(network): Path<String>) -> Out {
+    let device = device_auth(&app, &headers).await?;
+    if device.kind != "node" {
+        return Err(forbidden("nodes_only"));
+    }
+    let org_id = s(&device.row, "org_id").to_string();
+    let network = get_network(&app, &org_id, &network).await?;
+    if run(&app.pool, "DELETE FROM node_networks WHERE node_id = ? AND network_id = ?", p![s(&device.row, "id"), s(&network, "id")]).await? == 0 {
+        return Err(not_found("not_member"));
+    }
+    bump(&app, &org_id).await?;
+    audit(&app, Some(&org_id), None, "node.self_leave", "node", s(&device.row, "id"), json!({ "network": network["id"] })).await?;
+    ok(json!({ "ok": true }))
 }
 
 pub(crate) struct Device {

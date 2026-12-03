@@ -129,6 +129,20 @@ impl ControlClient {
         self.send::<_, _>(reqwest::Method::POST, &format!("/control/v2/jobs/{id}"), Some(&body), Duration::from_secs(30)).await
     }
 
+    /// Adds this node to one of its organisation's networks; answers the assigned IP.
+    pub async fn join_network(&self, network: &str, ip: Option<&str>) -> Result<Value> {
+        let mut body = serde_json::json!({});
+        if let Some(ip) = ip {
+            body["ip"] = serde_json::json!(ip);
+        }
+        self.send::<_, _>(reqwest::Method::POST, &format!("/control/v2/networks/{network}/join"), Some(&body), Duration::from_secs(30)).await
+    }
+
+    /// Removes this node from a network.
+    pub async fn leave_network(&self, network: &str) -> Result<Value> {
+        self.send::<(), _>(reqwest::Method::DELETE, &format!("/control/v2/networks/{network}/leave"), None, Duration::from_secs(30)).await
+    }
+
     pub async fn report(&self, report: &Report) -> Result<Value> {
         self.send(reqwest::Method::POST, "/control/v2/report", Some(report), Duration::from_secs(30)).await
     }

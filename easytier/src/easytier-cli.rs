@@ -401,6 +401,48 @@ enum PlatformSubCommand {
         )]
         state_dir: PathBuf,
     },
+    #[command(about = "list, join and leave the networks this node serves")]
+    Network {
+        #[command(subcommand)]
+        sub_command: PlatformNetworkSubCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum PlatformNetworkSubCommand {
+    #[command(about = "list the networks this node serves")]
+    List {
+        #[arg(
+            long,
+            default_value = ".",
+            help = "directory holding fasttier-platform.json"
+        )]
+        state_dir: PathBuf,
+    },
+    #[command(about = "add this node to another network of its organisation")]
+    Join {
+        #[arg(help = "network id, as shown by `platform network list`")]
+        network: String,
+        #[arg(long, help = "ask for a specific address in the network")]
+        ip: Option<String>,
+        #[arg(
+            long,
+            default_value = ".",
+            help = "directory holding fasttier-platform.json"
+        )]
+        state_dir: PathBuf,
+    },
+    #[command(about = "remove this node from a network")]
+    Leave {
+        #[arg(help = "network id, as shown by `platform network list`")]
+        network: String,
+        #[arg(
+            long,
+            default_value = ".",
+            help = "directory holding fasttier-platform.json"
+        )]
+        state_dir: PathBuf,
+    },
 }
 
 async fn handle_platform_login(
@@ -529,6 +571,100 @@ async fn handle_platform_devices(
             device["id"].as_str().unwrap_or_default(),
         );
     }
+    Ok(())
+}
+
+async fn platform_client(
+    state_dir: &std::path::Path,
+) -> Result<(fasttier_platform_client::State, fasttier_platform_client::ControlClient), Error> {
+    use fasttier_platform_client::{ControlClient, State};
+    let path = state_dir.join("fasttier-platform.json");
+    let state = State::load(&path)?.with_context(|| {
+        format!(
+            "{} not found; run `easytier-cli platform login` first",
+            path.display()
+        )
+    })?;
+    let client = ControlClient::new(&state.control_url, Some(state.device_token.clone()))?;
+    Ok((state, client))
+}
+
+async fn handle_platform_networks(
+    state_dir: &std::path::Path,
+    format: &OutputFormat,
+) -> Result<(), Error> {
+    let (state, client) = platform_client(state_dir).await?;
+    let map = client
+        .map(None, 0)
+        .await
+        .with_context(|| format!("asking {} for this node's network map", state.control_url))?;
+    if matches!(format, OutputFormat::Json) {
+        let networks: Vec<_> = map
+            .networks
+            .iter()
+            .map(|network| {
+                serde_json::json!({
+                    "id": network.id, "name": network.name, "cidr": network.cidr, "ip": network.ip,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "device_id": state.device_id, "networks": networks,
+            }))?
+        );
+        return Ok(());
+    }
+    if map.networks.is_empty() {
+        println!("networks : none");
+    }
+    for network in &map.networks {
+        println!(
+            "{:<38} {:<24} {:<18} {}",
+            network.id, network.name, network.cidr, network.ip
+        );
+    }
+    Ok(())
+}
+
+async fn handle_platform_join(
+    state_dir: &std::path::Path,
+    network: &str,
+    ip: Option<&str>,
+    format: &OutputFormat,
+) -> Result<(), Error> {
+    let (state, client) = platform_client(state_dir).await?;
+    let answer = client
+        .join_network(network, ip)
+        .await
+        .with_context(|| format!("joining {network} through {}", state.control_url))?;
+    if matches!(format, OutputFormat::Json) {
+        println!("{}", serde_json::to_string_pretty(&answer)?);
+        return Ok(());
+    }
+    println!(
+        "joined {network} as {}",
+        answer["ip"].as_str().unwrap_or_default()
+    );
+    Ok(())
+}
+
+async fn handle_platform_leave(
+    state_dir: &std::path::Path,
+    network: &str,
+    format: &OutputFormat,
+) -> Result<(), Error> {
+    let (state, client) = platform_client(state_dir).await?;
+    let answer = client
+        .leave_network(network)
+        .await
+        .with_context(|| format!("leaving {network} through {}", state.control_url))?;
+    if matches!(format, OutputFormat::Json) {
+        println!("{}", serde_json::to_string_pretty(&answer)?);
+        return Ok(());
+    }
+    println!("left {network}");
     Ok(())
 }
 
@@ -1111,6 +1247,35 @@ mod tests {
 
         Cli::try_parse_from(["easytier-cli", "--instance-id", id, "peer"]).unwrap();
         Cli::try_parse_from(["easytier-cli", "--instance-name", "mesh", "peer"]).unwrap();
+    }
+
+    #[test]
+    fn platform_network_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "easytier-cli",
+            "platform",
+            "network",
+            "join",
+            "net-1",
+            "--ip",
+            "10.144.0.9",
+        ])
+        .unwrap();
+        match cli.sub_command {
+            SubCommand::Platform(args) => match args.sub_command {
+                Some(PlatformSubCommand::Network { sub_command }) => match sub_command {
+                    PlatformNetworkSubCommand::Join { network, ip, .. } => {
+                        assert_eq!(network, "net-1");
+                        assert_eq!(ip.as_deref(), Some("10.144.0.9"));
+                    }
+                    _ => panic!("expected network join"),
+                },
+                _ => panic!("expected platform network"),
+            },
+            _ => panic!("expected platform"),
+        }
+        Cli::try_parse_from(["easytier-cli", "platform", "network", "leave", "net-1"]).unwrap();
+        Cli::try_parse_from(["easytier-cli", "platform", "network", "list"]).unwrap();
     }
 
     #[test]
@@ -4344,6 +4509,27 @@ async fn main() -> Result<(), Error> {
             Some(PlatformSubCommand::Devices { state_dir }) => {
                 handle_platform_devices(&state_dir, handler.output_format).await?;
             }
+            Some(PlatformSubCommand::Network { sub_command }) => match sub_command {
+                PlatformNetworkSubCommand::List { state_dir } => {
+                    handle_platform_networks(&state_dir, handler.output_format).await?;
+                }
+                PlatformNetworkSubCommand::Join {
+                    network,
+                    ip,
+                    state_dir,
+                } => {
+                    handle_platform_join(
+                        &state_dir,
+                        &network,
+                        ip.as_deref(),
+                        handler.output_format,
+                    )
+                    .await?;
+                }
+                PlatformNetworkSubCommand::Leave { network, state_dir } => {
+                    handle_platform_leave(&state_dir, &network, handler.output_format).await?;
+                }
+            },
             None => {
                 handle_platform_status(std::path::Path::new("."), handler.output_format).await?;
             }

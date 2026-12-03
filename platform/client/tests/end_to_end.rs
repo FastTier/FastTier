@@ -308,6 +308,34 @@ async fn organisations_that_allow_self_enrolment_are_discoverable() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_node_joins_and_leaves_a_network_with_its_own_token() {
+    let fx = fixture().await;
+    let http = reqwest::Client::new();
+    let dir = std::env::temp_dir().join(format!("ft-e2e-{}", uuid::Uuid::new_v4()));
+    let state_path = dir.join("state.json");
+    let state = enroll_node(&fx.url, "lab-node", EnrollMethod::JoinKey { join_key: fx.join_key.clone() }, &state_path).await.unwrap();
+    let extra = post(
+        &http,
+        &format!("{}/orgs/{}/networks", fx.api, fx.org),
+        Some(&fx.token),
+        json!({ "name": "lab", "cidr": "10.147.0.0/24" }),
+    )
+    .await;
+    let extra_id = extra["id"].as_str().unwrap();
+
+    let client = ControlClient::new(&fx.url, Some(state.device_token.clone())).unwrap();
+    let joined = client.join_network(extra_id, None).await.unwrap();
+    assert!(joined["ip"].as_str().unwrap().starts_with("10.147.0."), "{joined}");
+    let map = client.map(None, 0).await.unwrap();
+    assert!(map.networks.iter().any(|network| network.id == extra_id), "the joined network is in the map");
+
+    client.leave_network(extra_id).await.unwrap();
+    let map = client.map(None, 0).await.unwrap();
+    assert!(!map.networks.iter().any(|network| network.id == extra_id), "the network is gone after leaving");
+    assert_eq!(map.networks.len(), 1, "the join key network is untouched");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn plugin_actions_run_once_and_are_reported_back() {
     let fx = fixture().await;
     let http = reqwest::Client::new();

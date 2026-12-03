@@ -1930,6 +1930,29 @@ export function createApp(deps: Deps) {
     return c.json(issued, 201);
   });
 
+  api.post("/control/v2/networks/:id/join", async (c) => {
+    const { kind, device } = await deviceAuth(c);
+    if (kind !== "node") throw forbidden("nodes_only");
+    if (device.status !== "active") throw forbidden("device_not_active");
+    const network = await getNetwork(device.org_id, c.req.param("id"));
+    const body = await c.req.json().catch(() => ({}));
+    const ip = await joinDevice("node", device.id, network, str(body, "ip", { max: 64 }));
+    await bump(device.org_id);
+    await audit(device.org_id, null, "node.self_join", "node", device.id, { network: network.id, ip });
+    return c.json({ ip }, 201);
+  });
+
+  api.delete("/control/v2/networks/:id/leave", async (c) => {
+    const { kind, device } = await deviceAuth(c);
+    if (kind !== "node") throw forbidden("nodes_only");
+    const network = await getNetwork(device.org_id, c.req.param("id"));
+    const res = await exec(db, "DELETE FROM node_networks WHERE node_id = ? AND network_id = ?", device.id, network.id);
+    if (!res.meta.changes) throw notFound("not_member");
+    await bump(device.org_id);
+    await audit(device.org_id, null, "node.self_leave", "node", device.id, { network: network.id });
+    return c.json({ ok: true });
+  });
+
   /** A WireGuard client config for a terminal, or null while no suitable node can serve it. */
   async function renderWgConfig(terminal: any, privateKey: string): Promise<string | null> {
     const nodeId = await scheduleTerminal(terminal);

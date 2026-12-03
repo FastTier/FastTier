@@ -156,6 +156,8 @@ pub fn router(app: App) -> Router {
         .route("/control/v2/enroll", post(c::enroll))
         .route("/control/v2/events", get(c::events))
         .route("/control/v2/map", get(c::map))
+        .route("/control/v2/networks/{id}/join", post(c::self_join))
+        .route("/control/v2/networks/{id}/leave", delete(c::self_leave))
         .route("/control/v2/wg-config", post(c::wg_config))
         .route("/control/v2/report", post(c::report));
     Router::new().nest("/api/platform/v1", api).with_state(app)
