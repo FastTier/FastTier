@@ -84,6 +84,20 @@ its sessions and tokens, while `{status: "active"}` restores it; the caller and
 the last active super administrator cannot be disabled. The console shows the
 three tables, each with a search box, on the platform admin page.
 
+## Limits, usage and traffic
+
+`GET|PUT /orgs/{org}/limits` manages traffic quotas, bandwidth caps, reset cycles
+and the block/throttle action; a device learns the effective rule from the map
+and by reporting usage. `GET /orgs/{org}/usage` lists the cumulative
+`usage_totals` per scope (organisation, network, node, terminal and user), fed by
+the `usage` object of `POST /control/v2/report`.
+
+Every report is also folded into `traffic_hourly`, one row per scope and clock
+hour. `GET /orgs/{org}/traffic?hours=24` (1–168) returns a zero-filled hourly
+series for the organisation plus the ten busiest networks, nodes and terminals in
+that window, so the console can chart it without scanning raw reports. The
+patrol removes rows older than 30 days.
+
 ## Billing and payments
 
 A tenant wallet is topped up either by a manual adjustment or a redeem code from

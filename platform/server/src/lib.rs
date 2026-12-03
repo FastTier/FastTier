@@ -57,6 +57,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0017_sms.sql", include_str!("../../migrations/0017_sms.sql")),
     ("0018_passkey.sql", include_str!("../../migrations/0018_passkey.sql")),
     ("0019_device_alerts.sql", include_str!("../../migrations/0019_device_alerts.sql")),
+    ("0020_traffic_hourly.sql", include_str!("../../migrations/0020_traffic_hourly.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -176,6 +177,7 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/limits", get(lim::list).put(lim::put))
         .route("/orgs/{org}/limits/{id}", delete(lim::delete))
         .route("/orgs/{org}/usage", get(lim::usage))
+        .route("/orgs/{org}/traffic", get(lim::traffic))
         .route("/billing/products", get(bil::public_products))
         .route("/admin/products", get(bil::admin_products).post(bil::create_product))
         .route("/admin/mail", get(account::list_mail))

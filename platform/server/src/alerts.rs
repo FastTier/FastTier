@@ -23,6 +23,8 @@ pub async fn threshold(app: &App) -> Res<i64> {
 pub async fn patrol(State(app): State<App>, headers: HeaderMap) -> Out {
     let c = ctx(&app, &headers).await?;
     require_super(&c)?;
+    // Housekeeping: the dashboard reads at most a week, so a month is plenty.
+    run(&app.pool, "DELETE FROM traffic_hourly WHERE hour < ?", p![now() - 30 * 86400]).await?;
     let seconds = threshold(&app).await?;
     let mut offline = Map::new();
     let mut recovered = Map::new();

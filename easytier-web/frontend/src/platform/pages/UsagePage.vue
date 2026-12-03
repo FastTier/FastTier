@@ -5,7 +5,7 @@ import Dialog from 'primevue/dialog';
 import InputNumber from 'primevue/inputnumber';
 import ProgressBar from 'primevue/progressbar';
 import Select from 'primevue/select';
-import { api, type LimitPolicy, type Member, type Network, type NodeInfo, type OnExceed, type ResetCycle, type TerminalInfo, type UsageTotal } from '../api';
+import { api, type LimitPolicy, type Member, type Network, type NodeInfo, type OnExceed, type ResetCycle, type TerminalInfo, type TrafficPoint, type TrafficSeries, type UsageTotal } from '../api';
 import { can, currentOrg } from '../session';
 import { tr, type MessageKey } from '../i18n';
 import { formatTime, useConfirmDelete, useNotify } from '../use';
@@ -19,6 +19,8 @@ const nodes = ref<NodeInfo[]>([]);
 const terminals = ref<TerminalInfo[]>([]);
 const members = ref<Member[]>([]);
 const dialog = ref(false);
+const trafficHours = ref(24);
+const traffic = ref<TrafficSeries | null>(null);
 
 const kinds = ['org', 'network', 'node', 'terminal', 'user'];
 const cycles = ['never', 'daily', 'weekly', 'monthly'];
@@ -34,8 +36,16 @@ async function load() {
         const [l, u, n, d, t, m] = await Promise.all([api.limits(org.id), api.usage(org.id), api.networks(org.id), api.nodes(org.id), api.terminals(org.id), api.members(org.id)]);
         policies.value = l.policies; totals.value = u.totals; networks.value = n.networks; nodes.value = d.nodes; terminals.value = t.terminals; members.value = m.members;
     } catch (error) { notify.fail(error); }
+    await loadTraffic();
 }
 watch(() => currentOrg.value?.id, load, { immediate: true });
+
+async function loadTraffic() {
+    const org = currentOrg.value;
+    if (!org) return;
+    try { traffic.value = await api.traffic(org.id, trafficHours.value); } catch (error) { notify.fail(error); }
+}
+watch(trafficHours, loadTraffic);
 
 const targets = computed<{ id: string; name: string }[]>(() => {
     switch (form.value.scope_kind) {
@@ -65,6 +75,17 @@ function bytes(n: number): string {
 }
 const rate = (bps: number | null) => bps === null ? '—' : `${(bps / MBIT).toFixed(bps % MBIT === 0 ? 0 : 2)} Mbit/s`;
 const percent = (policy: LimitPolicy) => policy.traffic_bytes ? Math.min(100, Math.round(policy.used_bytes / policy.traffic_bytes * 100)) : 0;
+
+const trafficPeak = computed<TrafficPoint | null>(() => {
+    let peak: TrafficPoint | null = null;
+    for (const point of traffic.value?.series ?? []) {
+        if (peak === null || point.up_bytes + point.down_bytes > peak.up_bytes + peak.down_bytes) peak = point;
+    }
+    return peak && peak.up_bytes + peak.down_bytes > 0 ? peak : null;
+});
+const trafficScale = computed(() => Math.max(1, ...(traffic.value?.series ?? []).map(point => point.up_bytes + point.down_bytes)));
+const barHeight = (point: TrafficPoint) => Math.max(2, Math.round((point.up_bytes + point.down_bytes) / trafficScale.value * 100));
+const trafficRanges = computed(() => [6, 24, 72, 168].map(hours => ({ value: hours, label: tr('traffic.last', { hours }) })));
 
 function cycleOf(): ResetCycle {
     const f = form.value;
@@ -112,6 +133,43 @@ const canSave = computed(() => {
     </div>
     <section v-if="!currentOrg" class="ft-card ft-empty">{{ tr('common.no_org') }}</section>
     <template v-else>
+        <section class="ft-card" data-testid="traffic">
+            <div class="ft-row" style="justify-content: space-between; align-items: center">
+                <h2 style="margin: 0">{{ tr('traffic.title') }}</h2>
+                <Select v-model="trafficHours" :options="trafficRanges" option-label="label" option-value="value" style="width: 160px" data-testid="traffic-hours" />
+            </div>
+            <template v-if="traffic">
+                <div class="ft-row" style="gap: 28px; margin-top: 12px; align-items: flex-end">
+                    <div><small class="ft-muted">{{ tr('traffic.sent') }}</small><div data-testid="traffic-up" style="font-size: 22px; font-weight: 600">{{ bytes(traffic.total.up_bytes) }}</div></div>
+                    <div><small class="ft-muted">{{ tr('traffic.received') }}</small><div data-testid="traffic-down" style="font-size: 22px; font-weight: 600">{{ bytes(traffic.total.down_bytes) }}</div></div>
+                    <div v-if="trafficPeak"><small class="ft-muted">{{ tr('traffic.peak') }}</small><div>{{ formatTime(trafficPeak.hour) }} · {{ bytes(trafficPeak.up_bytes + trafficPeak.down_bytes) }}</div></div>
+                </div>
+                <div v-if="traffic.total.up_bytes + traffic.total.down_bytes === 0" class="ft-empty">{{ tr('traffic.empty') }}</div>
+                <div v-else class="ft-traffic" data-testid="traffic-bars">
+                    <div v-for="point in traffic.series" :key="point.hour" class="ft-traffic-bar" :style="{ height: barHeight(point) + '%' }"
+                        :title="`${formatTime(point.hour)} · ${bytes(point.up_bytes + point.down_bytes)}`" />
+                </div>
+                <template v-if="traffic.top.network.length">
+                    <h3 style="margin: 16px 0 8px">{{ tr('traffic.networks') }}</h3>
+                    <div class="ft-table-wrap"><table class="ft-table">
+                        <thead><tr><th>{{ tr('usage.scope') }}</th><th>{{ tr('traffic.sent') }}</th><th>{{ tr('traffic.received') }}</th></tr></thead>
+                        <tbody><tr v-for="row in traffic.top.network" :key="row.id">
+                            <td>{{ nameOf('network', row.id) }}</td><td>{{ bytes(row.up_bytes) }}</td><td>{{ bytes(row.down_bytes) }}</td>
+                        </tr></tbody>
+                    </table></div>
+                </template>
+                <template v-if="traffic.top.node.length">
+                    <h3 style="margin: 16px 0 8px">{{ tr('traffic.nodes') }}</h3>
+                    <div class="ft-table-wrap"><table class="ft-table">
+                        <thead><tr><th>{{ tr('usage.scope') }}</th><th>{{ tr('traffic.sent') }}</th><th>{{ tr('traffic.received') }}</th></tr></thead>
+                        <tbody><tr v-for="row in traffic.top.node" :key="row.id">
+                            <td>{{ nameOf('node', row.id) }}</td><td>{{ bytes(row.up_bytes) }}</td><td>{{ bytes(row.down_bytes) }}</td>
+                        </tr></tbody>
+                    </table></div>
+                </template>
+            </template>
+        </section>
+
         <section class="ft-card">
             <h2>{{ tr('usage.policies') }}</h2>
             <div v-if="!policies.length" class="ft-empty">{{ tr('common.empty') }}</div>
@@ -191,3 +249,9 @@ const canSave = computed(() => {
         </form>
     </Dialog>
 </template>
+
+<style scoped>
+.ft-traffic { display: flex; align-items: flex-end; gap: 2px; height: 72px; margin: 14px 0 4px; }
+.ft-traffic-bar { flex: 1; min-height: 2px; background: var(--p-primary-color); opacity: .75; border-radius: 2px 2px 0 0; }
+.ft-traffic-bar:hover { opacity: 1; }
+</style>

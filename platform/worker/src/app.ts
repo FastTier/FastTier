@@ -2518,6 +2518,8 @@ export function createApp(deps: Deps) {
 
   api.post("/admin/alerts/patrol", async (c) => {
     requireSuper(c);
+    // Housekeeping: the dashboard reads at most a week, so a month is plenty.
+    await exec(db, "DELETE FROM traffic_hourly WHERE hour < ?", now() - 30 * 86400);
     const seconds = await alertThreshold();
     const offline: Record<string, number> = { node: 0, terminal: 0 };
     const recovered: Record<string, number> = { node: 0, terminal: 0 };
@@ -2963,12 +2965,18 @@ export function createApp(deps: Deps) {
       }
     }
     const policies = await many<any>(db, "SELECT * FROM limit_policies WHERE org_id = ?", device.org_id);
+    const hour = Math.floor(now() / 3600) * 3600;
     for (const [scopeKind, scopeId, addUp, addDown] of entries) {
       if (addUp + addDown === 0) continue;
       await exec(
         db,
         "INSERT INTO usage_totals (org_id, scope_kind, scope_id, up_bytes, down_bytes, updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(scope_kind, scope_id) DO UPDATE SET up_bytes = up_bytes + excluded.up_bytes, down_bytes = down_bytes + excluded.down_bytes, updated_at = excluded.updated_at",
         device.org_id, scopeKind, scopeId, addUp, addDown, now(),
+      );
+      await exec(
+        db,
+        "INSERT INTO traffic_hourly (org_id, scope_kind, scope_id, hour, up_bytes, down_bytes) VALUES (?,?,?,?,?,?) ON CONFLICT(scope_kind, scope_id, hour) DO UPDATE SET up_bytes = up_bytes + excluded.up_bytes, down_bytes = down_bytes + excluded.down_bytes",
+        device.org_id, scopeKind, scopeId, hour, addUp, addDown,
       );
       for (const policy of policies) {
         if (policy.scope_kind !== scopeKind || policy.scope_id !== scopeId) continue;
@@ -3049,6 +3057,33 @@ export function createApp(deps: Deps) {
     const { org } = await orgAccess(c, c.req.param("org"), NETWORK);
     const totals = await many(db, "SELECT scope_kind, scope_id, up_bytes, down_bytes, updated_at FROM usage_totals WHERE org_id = ? ORDER BY scope_kind, scope_id", org.id);
     return c.json({ totals });
+  });
+
+  /** Hourly traffic for the last `hours` (1–168), zero-filled, plus top talkers. */
+  api.get("/orgs/:org/traffic", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"));
+    const raw = new URL(c.req.url).searchParams.get("hours");
+    const hours = raw === null ? 24 : Number(raw);
+    if (!Number.isInteger(hours) || hours < 1 || hours > 168) throw bad("invalid_request", "hours must be between 1 and 168");
+    const to = Math.floor(now() / 3600) * 3600;
+    const from = to - (hours - 1) * 3600;
+    const rows = await many<any>(db, "SELECT hour, SUM(up_bytes) AS up_bytes, SUM(down_bytes) AS down_bytes FROM traffic_hourly WHERE org_id = ? AND scope_kind = 'org' AND hour >= ? GROUP BY hour ORDER BY hour", org.id, from);
+    const buckets = new Map<number, { up: number; down: number }>(rows.map((row) => [row.hour, { up: row.up_bytes, down: row.down_bytes }]));
+    const series: { hour: number; up_bytes: number; down_bytes: number }[] = [];
+    let upTotal = 0;
+    let downTotal = 0;
+    for (let hour = from; hour <= to; hour += 3600) {
+      const point = buckets.get(hour) ?? { up: 0, down: 0 };
+      upTotal += point.up;
+      downTotal += point.down;
+      series.push({ hour, up_bytes: point.up, down_bytes: point.down });
+    }
+    const top: Record<string, unknown> = {};
+    for (const kind of ["network", "node", "terminal"]) {
+      const list = await many<any>(db, "SELECT scope_id, SUM(up_bytes) AS up_bytes, SUM(down_bytes) AS down_bytes FROM traffic_hourly WHERE org_id = ? AND scope_kind = ? AND hour >= ? GROUP BY scope_id ORDER BY SUM(up_bytes) + SUM(down_bytes) DESC LIMIT 10", org.id, kind, from);
+      top[kind] = list.map((row) => ({ id: row.scope_id, up_bytes: row.up_bytes, down_bytes: row.down_bytes }));
+    }
+    return c.json({ hours, from, to, total: { up_bytes: upTotal, down_bytes: downTotal }, series, top });
   });
 
   // ------------------------------------------------------------ control v2

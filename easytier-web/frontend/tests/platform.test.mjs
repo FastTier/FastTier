@@ -123,6 +123,17 @@ test('creates an organisation-wide traffic limit', async () => {
     await shot('usage');
 });
 
+test('the usage page charts the traffic window', async () => {
+    const card = page.locator('[data-testid=traffic]');
+    await card.waitFor();
+    await card.getByText('No usage reported in this period yet.').waitFor();
+    await page.waitForTimeout(400);
+    await shot('usage-traffic');
+    await page.locator('[data-testid=traffic-hours]').click();
+    await page.getByRole('option', { name: 'Last 6 h', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('[data-testid=traffic-hours]')?.textContent?.includes('Last 6 h'), undefined, { timeout: 5000 });
+});
+
 test('the super admin sells a plan and an organisation buys it with a redeem code', async () => {
     await page.locator('[data-nav=p-admin]').click();
     await page.locator('[data-testid=new-product]').click();

@@ -125,6 +125,14 @@ export interface SmsMessage { id: string; to: string; body: string; provider: st
 export interface AdminOrg { id: string; slug: string; name: string; hidden: boolean; created_at: number; members: number; networks: number; nodes: number; terminals: number; balance_cents: number }
 export interface AdminUser { id: string; email: string | null; username: string | null; phone: string | null; display_name: string; is_super_admin: boolean; status: string; created_at: number; orgs: number; terminals: number }
 export interface AdminOrder { id: string; org_id: string; org_name: string; user_id: string | null; product_name: string; qty: number; periods: number; total_cents: number; status: string; created_at: number }
+export interface TrafficPoint { hour: number; up_bytes: number; down_bytes: number }
+export interface TrafficScope { id: string; up_bytes: number; down_bytes: number }
+export interface TrafficSeries {
+    hours: number; from: number; to: number;
+    total: { up_bytes: number; down_bytes: number };
+    series: TrafficPoint[];
+    top: { network: TrafficScope[]; node: TrafficScope[]; terminal: TrafficScope[] };
+}
 
 const o = (org: string) => `/orgs/${org}`;
 
@@ -249,6 +257,7 @@ export const api = {
     settings: () => get<{ settings: Record<string, string> }>('/admin/settings'),
     saveSetting: (key: string, value: string) => put<{ key: string; value: string }>('/admin/settings', { key, value }),
     patrolAlerts: () => post<{ threshold_seconds: number; offline: Record<string, number>; recovered: Record<string, number> }>('/admin/alerts/patrol', {}),
+    traffic: (org: string, hours = 24) => get<TrafficSeries>(`${o(org)}/traffic?hours=${hours}`),
     adjustWallet: (org: string, cents: number, note?: string) => post<{ balance_cents: number }>(`/admin/orgs/${org}/wallet`, { cents, note }),
     redeemCodes: () => get<{ codes: RedeemCode[] }>('/admin/redeem-codes'),
     createRedeemCode: (b: { cents: number; max_uses?: number; expires_in?: number; code?: string; note?: string }) =>

@@ -2,11 +2,11 @@
 
 use axum::{
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::HeaderMap,
 };
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::{App, access::*, p, util::*};
 
@@ -141,6 +141,7 @@ pub async fn credit_usage(app: &App, kind: &str, device: &Value, body: &Value) -
         }
     }
     let policies = all(&app.pool, "SELECT * FROM limit_policies WHERE org_id = ?", p![&org_id]).await?;
+    let hour = now() / 3600 * 3600;
     for (scope_kind, scope_id, add_up, add_down) in entries {
         if add_up + add_down == 0 {
             continue;
@@ -149,6 +150,12 @@ pub async fn credit_usage(app: &App, kind: &str, device: &Value, body: &Value) -
             &app.pool,
             "INSERT INTO usage_totals (org_id, scope_kind, scope_id, up_bytes, down_bytes, updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(scope_kind, scope_id) DO UPDATE SET up_bytes = up_bytes + excluded.up_bytes, down_bytes = down_bytes + excluded.down_bytes, updated_at = excluded.updated_at",
             p![&org_id, &scope_kind, &scope_id, add_up, add_down, now()],
+        )
+        .await?;
+        run(
+            &app.pool,
+            "INSERT INTO traffic_hourly (org_id, scope_kind, scope_id, hour, up_bytes, down_bytes) VALUES (?,?,?,?,?,?) ON CONFLICT(scope_kind, scope_id, hour) DO UPDATE SET up_bytes = up_bytes + excluded.up_bytes, down_bytes = down_bytes + excluded.down_bytes",
+            p![&org_id, &scope_kind, &scope_id, hour, add_up, add_down],
         )
         .await?;
         for policy in policies.iter().filter(|x| s(x, "scope_kind") == scope_kind && s(x, "scope_id") == scope_id) {
@@ -267,4 +274,53 @@ pub async fn usage(State(app): State<App>, headers: HeaderMap, Path(org): Path<S
     )
     .await?;
     ok(json!({ "totals": totals }))
+}
+
+/// Hourly traffic for the last `hours` (1–168) hours, zero-filled, plus top talkers.
+pub async fn traffic(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>, Query(query): Query<HashMap<String, String>>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, None).await?;
+    let org_id = s(&a.org, "id").to_string();
+    let hours = match query.get("hours") {
+        None => 24,
+        Some(value) => value.parse::<i64>().map_err(|_| bad("invalid_request").msg("hours must be between 1 and 168"))?,
+    };
+    if !(1..=168).contains(&hours) {
+        return Err(bad("invalid_request").msg("hours must be between 1 and 168"));
+    }
+    let to = now() / 3600 * 3600;
+    let from = to - (hours - 1) * 3600;
+    let rows = all(
+        &app.pool,
+        "SELECT hour, SUM(up_bytes) AS up_bytes, SUM(down_bytes) AS down_bytes FROM traffic_hourly WHERE org_id = ? AND scope_kind = 'org' AND hour >= ? GROUP BY hour ORDER BY hour",
+        p![&org_id, from],
+    )
+    .await?;
+    let buckets: HashMap<i64, (i64, i64)> = rows.iter().map(|row| (i(&row, "hour"), (i(&row, "up_bytes"), i(&row, "down_bytes")))).collect();
+    let mut series = vec![];
+    let (mut total_up, mut total_down) = (0, 0);
+    for hour in (from..=to).step_by(3600) {
+        let (up, down) = buckets.get(&hour).copied().unwrap_or((0, 0));
+        total_up += up;
+        total_down += down;
+        series.push(json!({ "hour": hour, "up_bytes": up, "down_bytes": down }));
+    }
+    let mut top = serde_json::Map::new();
+    for kind in ["network", "node", "terminal"] {
+        let rows = all(
+            &app.pool,
+            "SELECT scope_id, SUM(up_bytes) AS up_bytes, SUM(down_bytes) AS down_bytes FROM traffic_hourly WHERE org_id = ? AND scope_kind = ? AND hour >= ? GROUP BY scope_id ORDER BY SUM(up_bytes) + SUM(down_bytes) DESC LIMIT 10",
+            p![&org_id, kind, from],
+        )
+        .await?;
+        let list: Vec<Value> = rows.iter().map(|row| json!({
+            "id": s(row, "scope_id"), "up_bytes": i(row, "up_bytes"), "down_bytes": i(row, "down_bytes"),
+        })).collect();
+        top.insert(kind.to_string(), json!(list));
+    }
+    ok(json!({
+        "hours": hours, "from": from, "to": to,
+        "total": { "up_bytes": total_up, "down_bytes": total_down },
+        "series": series, "top": top,
+    }))
 }

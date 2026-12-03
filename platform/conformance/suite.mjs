@@ -1635,6 +1635,27 @@ describe("limits and usage", () => {
     assert.deepEqual((await report(state.nodeA, {})).limit, { action: "allow", up_bps: null, down_bps: null });
     assert.equal((await ok("GET", url(), { token: state.admin })).policies.length, 0);
   });
+
+  it("charts hourly traffic for members and ranks the top networks and nodes", async () => {
+    const before = await ok("GET", `/orgs/${state.org}/traffic?hours=6`, { token: state.bob });
+    assert.deepEqual([before.hours, before.series.length], [6, 6]);
+    assert.equal(before.to - before.from, 5 * 3600);
+    assert.ok(before.series.every((point) => point.hour % 3600 === 0));
+
+    await report(state.nodeA, { up: 120, down: 80, networks: { [state.net]: { up: 100, down: 50 } } });
+    const after = await ok("GET", `/orgs/${state.org}/traffic?hours=6`, { token: state.admin });
+    assert.deepEqual([after.total.up_bytes - before.total.up_bytes, after.total.down_bytes - before.total.down_bytes], [120, 80]);
+    const last = after.series.at(-1);
+    assert.ok(last.up_bytes >= 120 && last.down_bytes >= 80, "the current hour carries the report");
+    assert.ok(after.top.network.find((row) => row.id === state.net).up_bytes >= 100);
+    assert.ok(after.top.node.find((row) => row.id === state.nodeA.device_id).up_bytes >= 120);
+    assert.ok(after.top.network.length <= 10);
+
+    for (const query of ["hours=0", "hours=1000", "hours=soon"]) {
+      await fails("GET", `/orgs/${state.org}/traffic?${query}`, { token: state.bob }, 400);
+    }
+    await fails("GET", `/orgs/${state.org}/traffic`, { token: state.carol }, 404);
+  });
 });
 
 describe("billing", () => {
