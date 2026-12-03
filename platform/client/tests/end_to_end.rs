@@ -287,3 +287,17 @@ async fn published_applications_follow_the_map() {
     handle.await.unwrap();
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn organisations_that_allow_self_enrolment_are_discoverable() {
+    let fx = fixture().await;
+    let http = reqwest::Client::new();
+    let patched = http.patch(format!("{}/orgs/{}", fx.api, fx.org)).bearer_auth(&fx.token).json(&json!({ "self_enroll": true })).send().await.unwrap();
+    assert!(patched.status().is_success());
+
+    let client = ControlClient::new(&fx.url, None).unwrap();
+    let answer = client.orgs("").await.unwrap();
+    assert!(answer["orgs"].as_array().unwrap().iter().any(|org| org["id"] == fx.org.as_str()), "{answer}");
+    let filtered = client.orgs("nothing-matches-this").await.unwrap();
+    assert!(filtered["orgs"].as_array().unwrap().is_empty(), "{filtered}");
+}

@@ -364,6 +364,172 @@ enum PlatformSubCommand {
         )]
         state_dir: PathBuf,
     },
+    #[command(
+        about = "attach this node to an organisation with your platform account"
+    )]
+    Login {
+        #[arg(long, env = "ET_CONTROL_URL", help = "platform base URL")]
+        control_url: String,
+        #[arg(long, help = "organisation id, as shown by `platform orgs`")]
+        org_id: String,
+        #[arg(long, help = "email, username or phone")]
+        identifier: String,
+        #[arg(long, help = "account password")]
+        password: String,
+        #[arg(long, help = "name shown in the console")]
+        name: Option<String>,
+        #[arg(
+            long,
+            default_value = ".",
+            help = "directory that will hold fasttier-platform.json"
+        )]
+        state_dir: PathBuf,
+    },
+    #[command(about = "list organisations that allow self-enrolment")]
+    Orgs {
+        #[arg(long, env = "ET_CONTROL_URL", help = "platform base URL")]
+        control_url: String,
+        #[arg(long, help = "filter by name or slug")]
+        query: Option<String>,
+    },
+    #[command(about = "list this node and its peers per network")]
+    Devices {
+        #[arg(
+            long,
+            default_value = ".",
+            help = "directory holding fasttier-platform.json"
+        )]
+        state_dir: PathBuf,
+    },
+}
+
+async fn handle_platform_login(
+    control_url: &str,
+    org_id: &str,
+    identifier: &str,
+    password: &str,
+    name: Option<String>,
+    state_dir: &std::path::Path,
+) -> Result<(), Error> {
+    use fasttier_platform_client::{enroll::enroll_node, types::EnrollMethod};
+    let name = name.unwrap_or_else(|| "node".to_string());
+    let path = state_dir.join("fasttier-platform.json");
+    let state = enroll_node(
+        control_url,
+        &name,
+        EnrollMethod::UserLogin {
+            identifier: identifier.to_string(),
+            password: password.to_string(),
+            org_id: org_id.to_string(),
+        },
+        &path,
+    )
+    .await?;
+    println!("platform : {}", state.control_url);
+    println!("device   : {} ({})", name, state.device_id);
+    println!("org      : {}", state.org_id);
+    println!("state    : {}", path.display());
+    println!(
+        "next     : start easytier-core with --control-url {} --state-dir {}",
+        state.control_url,
+        state_dir.display()
+    );
+    Ok(())
+}
+
+async fn handle_platform_orgs(
+    control_url: &str,
+    query: Option<&str>,
+    format: &OutputFormat,
+) -> Result<(), Error> {
+    use fasttier_platform_client::ControlClient;
+    let client = ControlClient::new(control_url, None)?;
+    let answer = client
+        .orgs(query.unwrap_or_default())
+        .await
+        .with_context(|| format!("asking {control_url} for its organisations"))?;
+    let orgs = answer
+        .get("orgs")
+        .and_then(|orgs| orgs.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if matches!(format, OutputFormat::Json) {
+        println!("{}", serde_json::to_string_pretty(&orgs)?);
+        return Ok(());
+    }
+    if orgs.is_empty() {
+        println!("no organisation allows self-enrolment");
+    }
+    for org in orgs {
+        let flag = |key: &str| -> String {
+            if org[key].as_bool().unwrap_or(false) {
+                key.to_string()
+            } else {
+                "-".to_string()
+            }
+        };
+        println!(
+            "{:<38} {:<24} {:<24} allow_pending={} hidden={}",
+            org["id"].as_str().unwrap_or_default(),
+            org["slug"].as_str().unwrap_or_default(),
+            org["name"].as_str().unwrap_or_default(),
+            flag("allow_pending"),
+            flag("hidden"),
+        );
+    }
+    Ok(())
+}
+
+async fn handle_platform_devices(
+    state_dir: &std::path::Path,
+    format: &OutputFormat,
+) -> Result<(), Error> {
+    use fasttier_platform_client::{ControlClient, State};
+    let path = state_dir.join("fasttier-platform.json");
+    let state = State::load(&path)?.with_context(|| {
+        format!(
+            "{} not found; run `easytier-cli platform login` first",
+            path.display()
+        )
+    })?;
+    let client = ControlClient::new(&state.control_url, Some(state.device_token.clone()))?;
+    let map = client.map(None, 0).await?;
+    let devices: Vec<_> = map
+        .networks
+        .iter()
+        .flat_map(|network| {
+            network.peers.iter().map(move |peer| {
+                serde_json::json!({
+                    "network": network.name, "network_id": network.id,
+                    "id": peer.id, "name": peer.name, "ip": peer.ip, "endpoints": peer.endpoints,
+                })
+            })
+        })
+        .collect();
+    if matches!(format, OutputFormat::Json) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "self": { "id": state.device_id, "name": map.device.name },
+                "devices": devices,
+            }))?
+        );
+        return Ok(());
+    }
+    println!("self     : {} ({})", map.device.name, state.device_id);
+    if devices.is_empty() {
+        println!("devices  : none");
+    }
+    for device in devices {
+        println!(
+            "{:<24} {:<16} {:<20} {}",
+            device["name"].as_str().unwrap_or_default(),
+            device["ip"].as_str().unwrap_or_default(),
+            device["network"].as_str().unwrap_or_default(),
+            device["id"].as_str().unwrap_or_default(),
+        );
+    }
+    Ok(())
 }
 
 async fn handle_platform_status(
@@ -4152,6 +4318,31 @@ async fn main() -> Result<(), Error> {
         SubCommand::Platform(args) => match args.sub_command {
             Some(PlatformSubCommand::Status { state_dir }) => {
                 handle_platform_status(&state_dir, handler.output_format).await?;
+            }
+            Some(PlatformSubCommand::Login {
+                control_url,
+                org_id,
+                identifier,
+                password,
+                name,
+                state_dir,
+            }) => {
+                handle_platform_login(
+                    &control_url,
+                    &org_id,
+                    &identifier,
+                    &password,
+                    name,
+                    &state_dir,
+                )
+                .await?;
+            }
+            Some(PlatformSubCommand::Orgs { control_url, query }) => {
+                handle_platform_orgs(&control_url, query.as_deref(), handler.output_format)
+                    .await?;
+            }
+            Some(PlatformSubCommand::Devices { state_dir }) => {
+                handle_platform_devices(&state_dir, handler.output_format).await?;
             }
             None => {
                 handle_platform_status(std::path::Path::new("."), handler.output_format).await?;

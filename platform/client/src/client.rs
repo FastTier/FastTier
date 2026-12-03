@@ -40,6 +40,10 @@ pub enum Watch {
     Closed,
 }
 
+fn urlencode(text: &str) -> String {
+    url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
+}
+
 #[derive(Clone)]
 pub struct ControlClient {
     http: reqwest::Client,
@@ -105,6 +109,13 @@ impl ControlClient {
             _ => "/control/v2/map".to_string(),
         };
         self.send::<(), _>(reqwest::Method::GET, &path, None, Duration::from_secs(wait + 20)).await
+    }
+
+    /// Organisations that allow self-enrolment, optionally filtered by `query`.
+    /// Needs no credential.
+    pub async fn orgs(&self, query: &str) -> Result<Value> {
+        let path = format!("/orgs/discover?q={}", urlencode(query));
+        self.send::<(), _>(reqwest::Method::GET, &path, None, Duration::from_secs(30)).await
     }
 
     /// The platform's grant-verification keys (a JWK set). Needs no credential.
