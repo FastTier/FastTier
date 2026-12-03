@@ -58,6 +58,9 @@ jobs:
       - name: Directory sync
         run: cargo test -p fasttier-directory-sync
 
+      - name: OpenVPN bridge
+        run: cargo test -p fasttier-openvpn-bridge
+
       - name: Worker (wasm domain, typecheck, vectors)
         working-directory: platform/worker
         run: |

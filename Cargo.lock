@@ -3336,6 +3336,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fasttier-openvpn-bridge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cidr",
+ "clap",
+ "tokio",
+]
+
+[[package]]
 name = "fasttier-platform-client"
 version = "0.1.0"
 dependencies = [

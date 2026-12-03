@@ -482,6 +482,33 @@ portal can serve the terminal. The portal is TCP-only; the terminal's traffic
 reaches overlay destinations the serving node can route, so schedule or disable
 nodes accordingly.
 
+## OpenVPN bridge
+
+OpenVPN is not spoken by the core: a node runs an external `openvpn` server and
+the host routes the addresses pushed to clients into the EasyTier TUN.
+`fasttier-openvpn-bridge` renders that server configuration and supervises the
+process, so a node does not need hand-written config:
+
+```sh
+cargo run -p fasttier-openvpn-bridge -- \
+  --pki-dir /etc/fasttier/openvpn/pki \
+  --listen 0.0.0.0:1194 --proto udp --subnet 10.8.0.0/24 \
+  --route 10.126.0.0/24 --route 192.168.50.0/24 --dns 10.126.0.1
+```
+
+The PKI directory must hold `ca.crt`, `server.crt`, `server.key` and `dh.pem`.
+Every start rewrites the generated config (in the temp directory, or
+`--config-out`) and runs `openvpn --config <file>`; `--route` emits
+`push "route <network> <netmask>"`, so each client sends overlay traffic to the
+node. The process is restarted with a backoff from 1 to 60 seconds, and Ctrl-C
+stops it. A process that stayed up for a minute resets the backoff.
+
+The node still needs OS-side forwarding: `net.ipv4.ip_forward = 1`, a firewall
+that accepts the tunnel and forwards between the OpenVPN TUN and the EasyTier
+TUN, and a public address/port clients can reach (NAT the return path when the
+overlay is behind one). OpenVPN clients authenticate with certificates from the
+same CA; the bridge does not issue them.
+
 ## Device idempotency
 
 Device writes — `POST /control/v2/report`, `POST /control/v2/jobs/{id}` and a

@@ -1,0 +1,13 @@
+[package]
+name = "fasttier-openvpn-bridge"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Supervises an external openvpn process so OpenVPN terminals can enter a FastTier network."
+license = "LGPL-3.0"
+
+[dependencies]
+anyhow.workspace = true
+cidr.workspace = true
+clap = { workspace = true, features = ["derive", "env"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "time", "signal"] }

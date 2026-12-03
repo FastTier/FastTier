@@ -9,6 +9,7 @@ members = [
     "platform/server",
     "platform/client",
     "platform/directory-sync",
+    "platform/openvpn-bridge",
     "platform/gateway",
     "easytier-gui/src-tauri",
     "easytier-contrib/easytier-mini",
