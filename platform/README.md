@@ -157,6 +157,49 @@ they sign in through SSO or after a password reset. `PATCH` supports `active`,
 `DELETE` revoke the account's sessions and API tokens, and `DELETE` keeps the
 record with `active: false` so the provider can re-enable it.
 
+## Legacy config server
+
+The Rust backend keeps an existing `easytier-web` config server in service. Set
+`legacy_webhook_secret` and `legacy_internal_token` (16+ characters each) on the
+platform admin page, then start the config server with:
+
+```
+easytier-web \
+  --webhook-url https://platform.example.com/api/platform/v1/legacy \
+  --webhook-secret "$LEGACY_WEBHOOK_SECRET" \
+  --internal-auth-token "$LEGACY_INTERNAL_TOKEN" \
+  --web-instance-api-base-url https://web.example.com
+```
+
+The config server POSTs `validate-token` on every heartbeat and calls
+`webhook/node-connected` and `webhook/node-disconnected` when a session comes
+and goes. Every call carries `X-Internal-Auth`, compared against
+`legacy_webhook_secret` in constant time:
+
+```
+POST /legacy/validate-token              {token, machine_id, hostname, …}
+POST /legacy/webhook/node-connected      {machine_id, user_id, token, …}
+POST /legacy/webhook/node-disconnected   {machine_id, token, …}
+```
+
+The first `validate-token` treats `token` as a join key (or as a platform device
+token), creates the node with the legacy `machine_id` as its id, joins the
+networks named by the key and answers `{valid: true, pre_approved: true,
+binding_version: 1, config_revision: ""}`. The empty revision lets the legacy
+session authorise without managed configs; the subsequent `node-connected`
+teaches the bridge the config server's user id, and from then on the bridge
+pushes the node's networks to
+`PUT {web_instance_api_base_url}/api/internal/users/{user}/machines/{machine}/networks`
+with `legacy_internal_token` and answers `config_revision: "legacy-<n>"`. A
+heartbeat whose `persisted_config_revision` does not match is re-pushed, so a
+config server that lost its database heals itself. Disabling the node in the
+console makes validation fail.
+
+The managed payload is the core's own `NetworkConfig` shape (instance id,
+`ipv4`, `network_identity`, `peer`, `proxy_network`, `port_forward`,
+`exit_nodes`, `flags`) built from the same network, route, forward and peer rows
+as the control-v2 map. The Worker backend does not implement this protocol.
+
 ## Command line
 
 `easytier-cli platform login --control-url … --org-id … --identifier … --password …`

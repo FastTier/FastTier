@@ -23,6 +23,7 @@ mod control;
 mod devices;
 mod directory;
 mod gateway;
+mod legacy;
 mod plugins;
 mod limits;
 mod networks;
@@ -59,6 +60,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0018_passkey.sql", include_str!("../../migrations/0018_passkey.sql")),
     ("0019_device_alerts.sql", include_str!("../../migrations/0019_device_alerts.sql")),
     ("0020_traffic_hourly.sql", include_str!("../../migrations/0020_traffic_hourly.sql")),
+    ("0021_legacy_bridge.sql", include_str!("../../migrations/0021_legacy_bridge.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -103,6 +105,7 @@ pub fn router(app: App) -> Router {
     use gateway as g;
     use plugins as pl;
     use limits as lim;
+    use legacy as lg;
     use networks as n;
     use webhooks as w;
     let api = Router::new()
@@ -213,6 +216,9 @@ pub fn router(app: App) -> Router {
         .route("/control/v2/networks/{id}/join", post(c::self_join))
         .route("/control/v2/networks/{id}/leave", delete(c::self_leave))
         .route("/control/v2/wg-config", post(c::wg_config))
-        .route("/control/v2/report", post(c::report));
+        .route("/control/v2/report", post(c::report))
+        .route("/legacy/validate-token", post(lg::validate))
+        .route("/legacy/webhook/node-connected", post(lg::node_connected))
+        .route("/legacy/webhook/node-disconnected", post(lg::node_disconnected));
     Router::new().nest("/api/platform/v1", api).with_state(app)
 }

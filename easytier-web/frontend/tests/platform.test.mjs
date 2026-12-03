@@ -303,6 +303,14 @@ test('an admin issues a SCIM token and the provider provisions a user', async ()
     assert.deepEqual([gone.status, gone.data.active], [200, false]);
 });
 
+test('the legacy config-server card is offered only by the rust backend', async () => {
+    const health = await (await fetch(`${base}/api/platform/v1/health`)).json();
+    await page.locator('[data-nav=p-admin]').click();
+    await page.locator('[data-testid=scim-save]').waitFor();
+    if (health.backend === 'worker') assert.equal(await page.locator('[data-testid=admin-legacy]').count(), 0);
+    else await page.locator('[data-testid=legacy-save]').waitFor();
+});
+
 test('a user adds a WireGuard terminal and receives a scannable config', async () => {
     const api = async (method, path, body, token) => {
         const response = await fetch(`${base}/api/platform/v1${path}`, {

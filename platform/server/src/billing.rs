@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use crate::{App, access::*, p, util::*};
 
 const BILLING: &[&str] = &["owner", "admin", "billing_admin"];
-const SETTINGS: &[&str] = &["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url", "passkey_rp_id", "passkey_rp_name", "passkey_origin", "stripe_secret", "stripe_webhook_secret", "stripe_base_url", "stripe_currency", "alert_offline_seconds", "brand_name", "brand_logo_url", "scim_token"];
-const SECRET_SETTINGS: &[&str] = &["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token", "turnstile_secret", "stripe_secret", "stripe_webhook_secret", "scim_token"];
+const SETTINGS: &[&str] = &["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url", "passkey_rp_id", "passkey_rp_name", "passkey_origin", "stripe_secret", "stripe_webhook_secret", "stripe_base_url", "stripe_currency", "alert_offline_seconds", "brand_name", "brand_logo_url", "scim_token", "legacy_webhook_secret", "legacy_internal_token"];
+const SECRET_SETTINGS: &[&str] = &["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token", "turnstile_secret", "stripe_secret", "stripe_webhook_secret", "scim_token", "legacy_webhook_secret", "legacy_internal_token"];
 const MASK: &str = "********";
 const MAX_MONEY: i64 = 1_000_000_000_000;
 
@@ -275,6 +275,7 @@ pub async fn put_setting(State(app): State<App>, headers: HeaderMap, bytes: Byte
         "brand_name" if value.chars().count() > 40 => return Err(bad("invalid_request").msg("value must be at most 40 characters")),
         "brand_logo_url" if !is_http_url(&value) => return Err(bad("invalid_request").msg("value must be an http(s) URL")),
         "scim_token" if value.len() < 16 => return Err(bad("invalid_request").msg("value must be at least 16 characters")),
+        "legacy_webhook_secret" | "legacy_internal_token" if value.len() < 16 => return Err(bad("invalid_request").msg("value must be at least 16 characters")),
         _ => {}
     }
     let secret = SECRET_SETTINGS.contains(&key.as_str());

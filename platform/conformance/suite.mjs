@@ -5,7 +5,7 @@
 // It expects a freshly created, empty database: the first registered user
 // becomes the super admin.
 import assert from "node:assert/strict";
-import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
 import { createServer } from "node:http";
 import { after, before, describe, it } from "node:test";
 
@@ -1420,6 +1420,131 @@ describe("SCIM provisioning", () => {
     assert.equal((await scim("GET", `/Users/${userId}`)).data.active, false);
     await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "scim_token", value: "scim-test-token-5678" } });
     assert.equal((await scim("GET", "/Users")).status, 401, "the rotated token retires the old one");
+  });
+});
+
+// The legacy config-server bridge exists on the Rust backend only.
+const legacyBridge = (await fetch(`${P}/legacy/validate-token`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: "{}",
+})).status !== 404 ? describe : describe.skip;
+
+legacyBridge("legacy config-server bridge", () => {
+  const secret = "legacy-bridge-secret-1234";
+  const internal = "legacy-internal-token-1234";
+  const calls = [];
+  const machine = randomUUID();
+  let server;
+  let instance;
+  let key;
+
+  before(async () => {
+    server = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        calls.push({ method: req.method, url: req.url, auth: req.headers["x-internal-auth"], body: raw ? JSON.parse(raw) : null });
+        res.writeHead(204).end();
+      });
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    instance = `http://127.0.0.1:${server.address().port}`;
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "legacy_webhook_secret", value: secret } });
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "legacy_internal_token", value: internal } });
+    assert.equal((await ok("GET", "/admin/settings", { token: state.admin })).settings.legacy_webhook_secret, "********");
+    key = (await ok("POST", `/orgs/${state.org}/join-keys`, { token: state.admin, body: { label: "legacy", network_ids: [state.net], max_uses: 2 } }, 201)).key;
+  });
+  after(() => server?.close());
+
+  const validate = async (body, headers = { "x-internal-auth": secret }) => {
+    const response = await fetch(`${P}/legacy/validate-token`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await response.text();
+    return { status: response.status, data: text ? JSON.parse(text) : null };
+  };
+  const heartbeat = (extra = {}) => ({
+    token: key, machine_id: machine, public_ip: "203.0.113.5", hostname: "legacy-host", version: "2.4.0",
+    os_type: "linux", os_version: "6.8", os_distribution: "debian", web_instance_id: "web-1",
+    web_instance_api_base_url: instance, applied_config_revision_known: true, failed_instance_ids: [], ...extra,
+  });
+
+  it("stays closed without the shared secret and rejects unknown tokens", async () => {
+    assert.equal((await validate(heartbeat(), {})).status, 401);
+    assert.equal((await validate(heartbeat(), { "x-internal-auth": "nope" })).status, 401);
+    assert.equal((await validate(heartbeat({ token: "" }))).data.valid, false);
+    assert.equal((await validate(heartbeat({ token: "ftk_unknown" }))).data.valid, false);
+    assert.equal((await validate(heartbeat({ machine_id: "not-a-uuid" }))).data.valid, false);
+    assert.equal((await fetch(`${P}/legacy/webhook/node-connected`, {
+      method: "POST", headers: { "content-type": "application/json", "x-internal-auth": secret },
+      body: JSON.stringify({ machine_id: randomUUID(), user_id: 1 }),
+    })).status, 404);
+  });
+
+  it("enrols a legacy machine into the networks named by its join key", async () => {
+    const first = await validate(heartbeat());
+    assert.deepEqual([first.status, first.data.valid, first.data.pre_approved], [200, true, true]);
+    assert.equal(first.data.config_revision, "");
+    const nodes = await ok("GET", `/orgs/${state.org}/nodes`, { token: state.admin });
+    const node = nodes.nodes.find((row) => row.id === machine);
+    assert.ok(node, "the machine id becomes the node id");
+    assert.equal(node.name, "legacy-host");
+    assert.equal(node.os, "linux");
+    assert.equal(node.online, true);
+
+    const again = await validate(heartbeat());
+    assert.deepEqual([again.data.valid, again.data.config_revision], [true, ""]);
+    assert.equal((await ok("GET", `/orgs/${state.org}/nodes`, { token: state.admin })).nodes.filter((row) => row.id === machine).length, 1);
+  });
+
+  it("pushes managed configs once the config server names its user", async () => {
+    const connected = await fetch(`${P}/legacy/webhook/node-connected`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-internal-auth": secret },
+      body: JSON.stringify({ machine_id: machine, token: key, user_id: 42, hostname: "legacy-host", version: "2.4.0" }),
+    });
+    assert.equal(connected.status, 204);
+    assert.equal(calls.length, 1, "the bridge pushes as soon as it knows where to push");
+    const put = calls[0];
+    assert.equal(put.method, "PUT");
+    assert.equal(put.url, `/api/internal/users/42/machines/${machine}/networks`);
+    assert.equal(put.auth, internal);
+    assert.match(put.body.config_revision, /^legacy-\d+$/);
+    assert.equal(put.body.managed_network_configs.length, 1);
+    const config = put.body.managed_network_configs[0].network_config;
+    assert.equal(typeof config.instance_name, "string");
+    assert.match(config.ipv4, /^10\.\d+\.\d+\.\d+\/\d+$/);
+    assert.ok(config.network_identity.network_name.startsWith("ft-"));
+    assert.ok(config.network_identity.network_secret.length > 0);
+    assert.ok(Array.isArray(config.peer));
+
+    const settled = await validate(heartbeat({ persisted_config_revision: put.body.config_revision }));
+    assert.deepEqual([settled.data.valid, settled.data.config_revision], [true, put.body.config_revision]);
+    assert.equal(calls.length, 1, "a server that already holds the revision is not pushed again");
+
+    await validate(heartbeat());
+    assert.equal(calls.length, 2, "a server that lost its configs is pushed again");
+    assert.equal(calls[1].body.config_revision, put.body.config_revision);
+  });
+
+  it("stops validating once the node is disabled and resumes when enabled", async () => {
+    await ok("PATCH", `/orgs/${state.org}/nodes/${machine}`, { token: state.admin, body: { status: "disabled" } });
+    assert.equal((await validate(heartbeat())).data.valid, false);
+    await ok("PATCH", `/orgs/${state.org}/nodes/${machine}`, { token: state.admin, body: { status: "active" } });
+    assert.equal((await validate(heartbeat())).data.valid, true);
+  });
+
+  it("accepts a platform device token as the machine credential", async () => {
+    const enrolled = await ok("POST", "/control/v2/enroll", { body: { kind: "node", method: "join_key", join_key: key, name: "v2-node" } }, 201);
+    const token = enrolled.device_token;
+    const other = randomUUID();
+    const result = await validate(heartbeat({ token, machine_id: other }));
+    assert.deepEqual([result.data.valid, result.data.pre_approved], [true, true]);
+    const nodes = await ok("GET", `/orgs/${state.org}/nodes`, { token: state.admin });
+    assert.ok(nodes.nodes.some((row) => row.id === enrolled.device_id));
   });
 });
 
