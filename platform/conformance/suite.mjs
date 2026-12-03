@@ -12,12 +12,13 @@ import { after, before, describe, it } from "node:test";
 const BASE = (process.env.BASE_URL ?? "http://127.0.0.1:8787").replace(/\/$/, "");
 const P = `${BASE}/api/platform/v1`;
 
-async function call(method, path, { token, body } = {}) {
+async function call(method, path, { token, body, headers } = {}) {
   const response = await fetch(`${P}${path}`, {
     method,
     headers: {
       ...(body === undefined ? {} : { "content-type": "application/json" }),
       ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...headers,
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -1970,6 +1971,66 @@ describe("limits and usage", () => {
       await fails("GET", `/orgs/${state.org}/traffic?${query}`, { token: state.bob }, 400);
     }
     await fails("GET", `/orgs/${state.org}/traffic`, { token: state.carol }, 404);
+  });
+});
+
+describe("device idempotency", () => {
+  const key = () => randomUUID();
+  const usageOf = async () => {
+    const usage = await ok("GET", `/orgs/${state.org}/usage`, { token: state.admin });
+    const row = usage.totals.find((t) => t.scope_kind === "node" && t.scope_id === state.nodeB.device_id);
+    return [row?.up_bytes ?? 0, row?.down_bytes ?? 0];
+  };
+
+  it("returns the first response for a repeated report without crediting usage twice", async () => {
+    const start = await usageOf();
+    const nonce = key();
+    const body = { usage: { up: 1234, down: 5678 } };
+    const first = await ok("POST", "/control/v2/report", { token: state.nodeB.device_token, body, headers: { "idempotency-key": nonce } });
+    const replay = await ok("POST", "/control/v2/report", { token: state.nodeB.device_token, body, headers: { "idempotency-key": nonce } });
+    assert.deepEqual(replay, first, "a replay returns the stored body");
+    assert.deepEqual(await usageOf(), [start[0] + 1234, start[1] + 5678], "the retry does not credit usage again");
+    await ok("POST", "/control/v2/report", { token: state.nodeB.device_token, body, headers: { "idempotency-key": key() } });
+    assert.deepEqual(await usageOf(), [start[0] + 2468, start[1] + 11356], "a different key is a fresh report");
+  });
+
+  it("replays a job result instead of reporting a finished job", async () => {
+    const base = `/orgs/${state.org}/networks/${state.net}/plugins`;
+    const plugin = await ok("POST", base, {
+      token: state.bob,
+      body: { node_id: state.nodeA.device_id, kind: "wol", name: "idem-wake", config: { mac: "aa-bb-cc-dd-ee-02" } },
+    }, 201);
+    const job = await ok("POST", `${base}/${plugin.id}/run`, { token: state.bob, body: {} });
+    const nonce = key();
+    const body = { status: "done", detail: "woken" };
+    const first = await ok("POST", `/control/v2/jobs/${job.id}`, { token: state.nodeA.device_token, body, headers: { "idempotency-key": nonce } });
+    assert.deepEqual(await ok("POST", `/control/v2/jobs/${job.id}`, { token: state.nodeA.device_token, body, headers: { "idempotency-key": nonce } }), first);
+    await fails("POST", `/control/v2/jobs/${job.id}`, { token: state.nodeA.device_token, body, headers: { "idempotency-key": key() } }, 409, "job_finished");
+    await ok("DELETE", `${base}/${plugin.id}`, { token: state.bob });
+  });
+
+  it("replays a self-service join and leave", async () => {
+    const network = await ok("POST", `/orgs/${state.org}/networks`, { token: state.bob, body: { name: "idem-lab", cidr: "10.147.0.0/24" } }, 201);
+    const nonce = key();
+    const first = await ok("POST", `/control/v2/networks/${network.id}/join`, { token: state.nodeA.device_token, body: {}, headers: { "idempotency-key": nonce } }, 201);
+    assert.deepEqual(await ok("POST", `/control/v2/networks/${network.id}/join`, { token: state.nodeA.device_token, body: {}, headers: { "idempotency-key": nonce } }, 201), first);
+    const map = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.equal(map.networks.filter((n) => n.id === network.id).length, 1, "a replayed join adds one membership");
+
+    const leave = key();
+    await ok("DELETE", `/control/v2/networks/${network.id}/leave`, { token: state.nodeA.device_token, headers: { "idempotency-key": leave } });
+    await ok("DELETE", `/control/v2/networks/${network.id}/leave`, { token: state.nodeA.device_token, headers: { "idempotency-key": leave } });
+    await fails("DELETE", `/control/v2/networks/${network.id}/leave`, { token: state.nodeA.device_token, headers: { "idempotency-key": key() } }, 404, "not_member");
+    await ok("DELETE", `/orgs/${state.org}/networks/${network.id}`, { token: state.bob });
+  });
+
+  it("rejects malformed keys and keeps keys per device", async () => {
+    await fails("POST", "/control/v2/report", { token: state.nodeB.device_token, body: {}, headers: { "idempotency-key": "short" } }, 400, "invalid_idempotency_key");
+    await fails("POST", "/control/v2/report", { token: state.nodeB.device_token, body: {}, headers: { "idempotency-key": "bad key with spaces" } }, 400, "invalid_idempotency_key");
+    const shared = key();
+    await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: {}, headers: { "idempotency-key": shared } });
+    await ok("POST", "/control/v2/report", { token: state.nodeB.device_token, body: {}, headers: { "idempotency-key": shared } });
+    await ok("POST", "/control/v2/report", { token: state.nodeB.device_token, body: {} });
   });
 });
 

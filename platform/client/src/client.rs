@@ -97,6 +97,17 @@ impl ControlClient {
         Self::decode(request.send().await?).await
     }
 
+    /// A write tagged with an `Idempotency-Key`: if the response is lost and
+    /// the same request is sent again, the platform replays the first answer
+    /// instead of crediting usage or finishing a job a second time.
+    async fn send_idempotent<B: Serialize, T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, body: Option<&B>, timeout: Duration) -> Result<T> {
+        let mut request = self.request(method, path).timeout(timeout).header("idempotency-key", uuid::Uuid::new_v4().to_string());
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        Self::decode(request.send().await?).await
+    }
+
     pub async fn enroll(&self, request: &EnrollRequest) -> Result<EnrollResponse> {
         self.send(reqwest::Method::POST, "/control/v2/enroll", Some(request), Duration::from_secs(30)).await
     }
@@ -126,7 +137,7 @@ impl ControlClient {
     /// Reports the outcome of a plugin action the platform queued for this node.
     pub async fn complete_job(&self, id: &str, status: &str, detail: &str) -> Result<Value> {
         let body = serde_json::json!({ "status": status, "detail": detail });
-        self.send::<_, _>(reqwest::Method::POST, &format!("/control/v2/jobs/{id}"), Some(&body), Duration::from_secs(30)).await
+        self.send_idempotent::<_, _>(reqwest::Method::POST, &format!("/control/v2/jobs/{id}"), Some(&body), Duration::from_secs(30)).await
     }
 
     /// Adds this node to one of its organisation's networks; answers the assigned IP.
@@ -135,16 +146,16 @@ impl ControlClient {
         if let Some(ip) = ip {
             body["ip"] = serde_json::json!(ip);
         }
-        self.send::<_, _>(reqwest::Method::POST, &format!("/control/v2/networks/{network}/join"), Some(&body), Duration::from_secs(30)).await
+        self.send_idempotent::<_, _>(reqwest::Method::POST, &format!("/control/v2/networks/{network}/join"), Some(&body), Duration::from_secs(30)).await
     }
 
     /// Removes this node from a network.
     pub async fn leave_network(&self, network: &str) -> Result<Value> {
-        self.send::<(), _>(reqwest::Method::DELETE, &format!("/control/v2/networks/{network}/leave"), None, Duration::from_secs(30)).await
+        self.send_idempotent::<(), _>(reqwest::Method::DELETE, &format!("/control/v2/networks/{network}/leave"), None, Duration::from_secs(30)).await
     }
 
     pub async fn report(&self, report: &Report) -> Result<Value> {
-        self.send(reqwest::Method::POST, "/control/v2/report", Some(report), Duration::from_secs(30)).await
+        self.send_idempotent(reqwest::Method::POST, "/control/v2/report", Some(report), Duration::from_secs(30)).await
     }
 
     /// Follows `/control/v2/events` until the revision differs from `known`,

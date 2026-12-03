@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::time::sleep;
 
-use crate::{App, access::*, auth_orgs::authenticate, limits, networks::get_network, p, util::*};
+use crate::{App, access::*, auth_orgs::authenticate, idempotency, limits, networks::get_network, p, util::*};
 
 /// Longest a long-poll or event stream stays open; clients simply reconnect.
 const MAX_WAIT: i64 = 25;
@@ -325,10 +325,13 @@ pub async fn self_join(State(app): State<App>, headers: HeaderMap, Path(network)
     let org_id = s(&device.row, "org_id").to_string();
     let network = get_network(&app, &org_id, &network).await?;
     let b = body(&bytes);
-    let ip = join_device(&app, "node", s(&device.row, "id"), &network, str_opt(&b, "ip", 64)?).await?;
-    bump(&app, &org_id).await?;
-    audit(&app, Some(&org_id), None, "node.self_join", "node", s(&device.row, "id"), json!({ "network": network["id"], "ip": ip })).await?;
-    created(json!({ "ip": ip }))
+    idempotency::once(&app, &device, &headers, || async {
+        let ip = join_device(&app, "node", s(&device.row, "id"), &network, str_opt(&b, "ip", 64)?).await?;
+        bump(&app, &org_id).await?;
+        audit(&app, Some(&org_id), None, "node.self_join", "node", s(&device.row, "id"), json!({ "network": network["id"], "ip": ip })).await?;
+        created(json!({ "ip": ip }))
+    })
+    .await
 }
 
 /// A node removes itself from a network, for `easytier-cli platform network leave`.
@@ -339,12 +342,15 @@ pub async fn self_leave(State(app): State<App>, headers: HeaderMap, Path(network
     }
     let org_id = s(&device.row, "org_id").to_string();
     let network = get_network(&app, &org_id, &network).await?;
-    if run(&app.pool, "DELETE FROM node_networks WHERE node_id = ? AND network_id = ?", p![s(&device.row, "id"), s(&network, "id")]).await? == 0 {
-        return Err(not_found("not_member"));
-    }
-    bump(&app, &org_id).await?;
-    audit(&app, Some(&org_id), None, "node.self_leave", "node", s(&device.row, "id"), json!({ "network": network["id"] })).await?;
-    ok(json!({ "ok": true }))
+    idempotency::once(&app, &device, &headers, || async {
+        if run(&app.pool, "DELETE FROM node_networks WHERE node_id = ? AND network_id = ?", p![s(&device.row, "id"), s(&network, "id")]).await? == 0 {
+            return Err(not_found("not_member"));
+        }
+        bump(&app, &org_id).await?;
+        audit(&app, Some(&org_id), None, "node.self_leave", "node", s(&device.row, "id"), json!({ "network": network["id"] })).await?;
+        ok(json!({ "ok": true }))
+    })
+    .await
 }
 
 pub(crate) struct Device {
@@ -535,72 +541,75 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
 pub async fn report(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Out {
     let device = device_auth(&app, &headers).await?;
     let b = body(&bytes);
-    let d = &device.row;
     let health = health_of(&b)?;
-    if device.kind == "node" {
-        let mut sets = vec!["last_seen = ?"];
-        let mut values: Vec<P> = vec![now().into()];
-        if let Some(load) = b["load"].as_f64().filter(|l| (0.0..=1.0).contains(l)) {
-            sets.push("load = ?");
-            values.push(load.into());
-        }
-        let mut addrs_changed = false;
-        if b["public_addrs"].is_array() {
-            let addrs = json!(string_list(&b["public_addrs"])).to_string();
-            addrs_changed = addrs != s(d, "public_addrs");
-            sets.push("public_addrs = ?");
-            values.push(addrs.into());
-        }
-        for (key, sql, max) in [("version", "version = ?", 64), ("os", "os = ?", 64)] {
-            if let Some(v) = b[key].as_str() {
-                sets.push(sql);
-                values.push(v.chars().take(max).collect::<String>().into());
+    idempotency::once(&app, &device, &headers, || async {
+        let d = &device.row;
+        if device.kind == "node" {
+            let mut sets = vec!["last_seen = ?"];
+            let mut values: Vec<P> = vec![now().into()];
+            if let Some(load) = b["load"].as_f64().filter(|l| (0.0..=1.0).contains(l)) {
+                sets.push("load = ?");
+                values.push(load.into());
             }
-        }
-        for (key, sql) in [("lat", "lat = ?"), ("lon", "lon = ?")] {
-            if let Some(v) = b[key].as_f64() {
-                sets.push(sql);
-                values.push(v.into());
+            let mut addrs_changed = false;
+            if b["public_addrs"].is_array() {
+                let addrs = json!(string_list(&b["public_addrs"])).to_string();
+                addrs_changed = addrs != s(d, "public_addrs");
+                sets.push("public_addrs = ?");
+                values.push(addrs.into());
             }
+            for (key, sql, max) in [("version", "version = ?", 64), ("os", "os = ?", 64)] {
+                if let Some(v) = b[key].as_str() {
+                    sets.push(sql);
+                    values.push(v.chars().take(max).collect::<String>().into());
+                }
+            }
+            for (key, sql) in [("lat", "lat = ?"), ("lon", "lon = ?")] {
+                if let Some(v) = b[key].as_f64() {
+                    sets.push(sql);
+                    values.push(v.into());
+                }
+            }
+            let mut wg_changed = false;
+            if let Some(key) = b["public_key"].as_str().filter(|k| k.chars().count() <= 256 && *k != s(d, "public_key")) {
+                sets.push("public_key = ?");
+                values.push(key.into());
+                wg_changed = true;
+            }
+            if let Some(port) = b["wg_port"].as_i64().filter(|p| (1..=65535).contains(p) && *p != i(d, "wg_port")) {
+                sets.push("wg_port = ?");
+                values.push(port.into());
+                wg_changed = true;
+            }
+            if let Some(snapshot) = &health {
+                sets.push("health = ?");
+                sets.push("health_at = ?");
+                values.push(snapshot.to_string().into());
+                values.push(now().into());
+            }
+            values.push(s(d, "id").into());
+            run(&app.pool, &format!("UPDATE nodes SET {} WHERE id = ?", sets.join(", ")), values).await?;
+            if addrs_changed || wg_changed {
+                bump(&app, s(d, "org_id")).await?;
+            }
+        } else {
+            let mut sets = vec!["last_seen = ?"];
+            let mut values: Vec<P> = vec![now().into()];
+            if let Some(snapshot) = &health {
+                sets.push("health = ?");
+                sets.push("health_at = ?");
+                values.push(snapshot.to_string().into());
+                values.push(now().into());
+            }
+            values.push(s(d, "id").into());
+            run(&app.pool, &format!("UPDATE terminals SET {} WHERE id = ?", sets.join(", ")), values).await?;
         }
-        let mut wg_changed = false;
-        if let Some(key) = b["public_key"].as_str().filter(|k| k.chars().count() <= 256 && *k != s(d, "public_key")) {
-            sets.push("public_key = ?");
-            values.push(key.into());
-            wg_changed = true;
-        }
-        if let Some(port) = b["wg_port"].as_i64().filter(|p| (1..=65535).contains(p) && *p != i(d, "wg_port")) {
-            sets.push("wg_port = ?");
-            values.push(port.into());
-            wg_changed = true;
-        }
-        if let Some(snapshot) = &health {
-            sets.push("health = ?");
-            sets.push("health_at = ?");
-            values.push(snapshot.to_string().into());
-            values.push(now().into());
-        }
-        values.push(s(d, "id").into());
-        run(&app.pool, &format!("UPDATE nodes SET {} WHERE id = ?", sets.join(", ")), values).await?;
-        if addrs_changed || wg_changed {
-            bump(&app, s(d, "org_id")).await?;
-        }
-    } else {
-        let mut sets = vec!["last_seen = ?"];
-        let mut values: Vec<P> = vec![now().into()];
-        if let Some(snapshot) = &health {
-            sets.push("health = ?");
-            sets.push("health_at = ?");
-            values.push(snapshot.to_string().into());
-            values.push(now().into());
-        }
-        values.push(s(d, "id").into());
-        run(&app.pool, &format!("UPDATE terminals SET {} WHERE id = ?", sets.join(", ")), values).await?;
-    }
-    let org = first(&app.pool, "SELECT revision FROM organizations WHERE id = ?", p![s(d, "org_id")]).await?.unwrap();
-    limits::credit_usage(&app, device.kind, d, &b).await?;
-    let limit = limits::verdict_for(&app, device.kind, d).await?;
-    ok(json!({ "ok": true, "revision": org["revision"], "limit": limit }))
+        let org = first(&app.pool, "SELECT revision FROM organizations WHERE id = ?", p![s(d, "org_id")]).await?.unwrap();
+        limits::credit_usage(&app, device.kind, d, &b).await?;
+        let limit = limits::verdict_for(&app, device.kind, d).await?;
+        ok(json!({ "ok": true, "revision": org["revision"], "limit": limit }))
+    })
+    .await
 }
 
 /// A self-reported health snapshot; unknown fields are dropped, wrong types rejected.

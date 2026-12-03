@@ -13,7 +13,7 @@ use axum::{
 use fasttier_platform_domain::plugins::{KINDS, action_allowed, default_action};
 use serde_json::{Value, json};
 
-use crate::{App, access::*, control::device_auth, networks::get_network, p, util::*};
+use crate::{App, access::*, control::device_auth, idempotency, networks::get_network, p, util::*};
 
 fn view(row: &Value) -> Value {
     let config = json_col(row, "config");
@@ -160,18 +160,21 @@ pub async fn finish_job(State(app): State<App>, headers: HeaderMap, Path(jid): P
         return Err(bad("invalid_status"));
     }
     let detail = str_opt(&b, "detail", 500)?.unwrap_or_default();
-    let row = first(
-        &app.pool,
-        "SELECT j.id, p.node_id FROM plugin_jobs j JOIN plugins p ON p.id = j.plugin_id WHERE j.id = ?",
-        p![&jid],
-    )
-    .await?
-    .ok_or_else(|| not_found("job_not_found"))?;
-    if s(&row, "node_id") != s(&device.row, "id") {
-        return Err(forbidden("not_job_owner"));
-    }
-    if run(&app.pool, "UPDATE plugin_jobs SET status = ?, detail = ?, finished_at = ? WHERE id = ? AND status = 'pending'", p![&status, &detail, now(), &jid]).await? == 0 {
-        return Err(conflict("job_finished"));
-    }
-    ok(json!({ "ok": true }))
+    idempotency::once(&app, &device, &headers, || async {
+        let row = first(
+            &app.pool,
+            "SELECT j.id, p.node_id FROM plugin_jobs j JOIN plugins p ON p.id = j.plugin_id WHERE j.id = ?",
+            p![&jid],
+        )
+        .await?
+        .ok_or_else(|| not_found("job_not_found"))?;
+        if s(&row, "node_id") != s(&device.row, "id") {
+            return Err(forbidden("not_job_owner"));
+        }
+        if run(&app.pool, "UPDATE plugin_jobs SET status = ?, detail = ?, finished_at = ? WHERE id = ? AND status = 'pending'", p![&status, &detail, now(), &jid]).await? == 0 {
+            return Err(conflict("job_finished"));
+        }
+        ok(json!({ "ok": true }))
+    })
+    .await
 }

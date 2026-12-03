@@ -126,6 +126,39 @@ export function createApp(deps: Deps) {
     return result.ok;
   };
 
+  /**
+   * Runs a device write once per `Idempotency-Key`, replaying the first
+   * response for a day. A retried report must not credit usage twice and a
+   * retried job result must not race the first answer.
+   */
+  async function idempotent(c: Context<{ Variables: Vars }>, kind: string, deviceId: string, work: () => Promise<Response>): Promise<Response> {
+    const nonce = (c.req.header("idempotency-key") ?? c.req.header("x-idempotency-key") ?? "").trim();
+    if (!nonce) return work();
+    if (nonce.length < 8 || nonce.length > 128 || !/^[\x21-\x7e]+$/.test(nonce)) throw bad("invalid_idempotency_key");
+    const at = now();
+    await exec(db, "DELETE FROM device_nonces WHERE expires_at <= ?", at);
+    await exec(db, "DELETE FROM device_nonces WHERE status = 0 AND created_at <= ?", at - 300);
+    const reserved = await exec(db, "INSERT OR IGNORE INTO device_nonces (device_kind, device_id, nonce, status, created_at, expires_at) VALUES (?,?,?,0,?,?)", kind, deviceId, nonce, at, at + 86400);
+    if (!reserved.meta.changes) {
+      const row = await one<any>(db, "SELECT status, response FROM device_nonces WHERE device_kind = ? AND device_id = ? AND nonce = ?", kind, deviceId, nonce);
+      if (!row?.status || typeof row.response !== "string") throw new HttpError(409, "idempotency_in_progress");
+      return new Response(row.response, { status: row.status, headers: { "content-type": "application/json" } });
+    }
+    let response: Response;
+    try {
+      response = await work();
+    } catch (error) {
+      await exec(db, "DELETE FROM device_nonces WHERE device_kind = ? AND device_id = ? AND nonce = ?", kind, deviceId, nonce);
+      throw error;
+    }
+    if (response.ok) {
+      await exec(db, "UPDATE device_nonces SET status = ?, response = ? WHERE device_kind = ? AND device_id = ? AND nonce = ?", response.status, await response.clone().text(), kind, deviceId, nonce);
+    } else {
+      await exec(db, "DELETE FROM device_nonces WHERE device_kind = ? AND device_id = ? AND nonce = ?", kind, deviceId, nonce);
+    }
+    return response;
+  }
+
   async function audit(orgId: string | null, actor: string | null, action: string, kind = "", id = "", detail: unknown = {}) {
     await exec(
       db,
@@ -1574,17 +1607,19 @@ export function createApp(deps: Deps) {
   });
 
   api.post("/control/v2/jobs/:jid", async (c) => {
-    const { device } = await deviceAuth(c);
+    const { kind, device } = await deviceAuth(c);
     const body = await c.req.json().catch(() => ({}));
     const status = str(body, "status", { required: true, max: 16 })!;
     if (status !== "done" && status !== "failed") throw bad("invalid_status");
     const detail = str(body, "detail", { max: 500 }) ?? "";
-    const row = await one<any>(db, "SELECT j.id, p.node_id FROM plugin_jobs j JOIN plugins p ON p.id = j.plugin_id WHERE j.id = ?", c.req.param("jid"));
-    if (!row) throw notFound("job_not_found");
-    if (row.node_id !== device.id) throw new HttpError(403, "not_job_owner");
-    const res = await exec(db, "UPDATE plugin_jobs SET status = ?, detail = ?, finished_at = ? WHERE id = ? AND status = 'pending'", status, detail, now(), row.id);
-    if (!res.meta.changes) throw new HttpError(409, "job_finished");
-    return c.json({ ok: true });
+    return idempotent(c, kind, device.id, async () => {
+      const row = await one<any>(db, "SELECT j.id, p.node_id FROM plugin_jobs j JOIN plugins p ON p.id = j.plugin_id WHERE j.id = ?", c.req.param("jid"));
+      if (!row) throw notFound("job_not_found");
+      if (row.node_id !== device.id) throw new HttpError(403, "not_job_owner");
+      const res = await exec(db, "UPDATE plugin_jobs SET status = ?, detail = ?, finished_at = ? WHERE id = ? AND status = 'pending'", status, detail, now(), row.id);
+      if (!res.meta.changes) throw new HttpError(409, "job_finished");
+      return c.json({ ok: true });
+    });
   });
 
   // --------------------------------------------------------------- webhooks
@@ -3639,21 +3674,25 @@ export function createApp(deps: Deps) {
     if (device.status !== "active") throw forbidden("device_not_active");
     const network = await getNetwork(device.org_id, c.req.param("id"));
     const body = await c.req.json().catch(() => ({}));
-    const ip = await joinDevice("node", device.id, network, str(body, "ip", { max: 64 }));
-    await bump(device.org_id);
-    await audit(device.org_id, null, "node.self_join", "node", device.id, { network: network.id, ip });
-    return c.json({ ip }, 201);
+    return idempotent(c, kind, device.id, async () => {
+      const ip = await joinDevice("node", device.id, network, str(body, "ip", { max: 64 }));
+      await bump(device.org_id);
+      await audit(device.org_id, null, "node.self_join", "node", device.id, { network: network.id, ip });
+      return c.json({ ip }, 201);
+    });
   });
 
   api.delete("/control/v2/networks/:id/leave", async (c) => {
     const { kind, device } = await deviceAuth(c);
     if (kind !== "node") throw forbidden("nodes_only");
     const network = await getNetwork(device.org_id, c.req.param("id"));
-    const res = await exec(db, "DELETE FROM node_networks WHERE node_id = ? AND network_id = ?", device.id, network.id);
-    if (!res.meta.changes) throw notFound("not_member");
-    await bump(device.org_id);
-    await audit(device.org_id, null, "node.self_leave", "node", device.id, { network: network.id });
-    return c.json({ ok: true });
+    return idempotent(c, kind, device.id, async () => {
+      const res = await exec(db, "DELETE FROM node_networks WHERE node_id = ? AND network_id = ?", device.id, network.id);
+      if (!res.meta.changes) throw notFound("not_member");
+      await bump(device.org_id);
+      await audit(device.org_id, null, "node.self_leave", "node", device.id, { network: network.id });
+      return c.json({ ok: true });
+    });
   });
 
   /** A WireGuard client config for a terminal, or null while no suitable node can serve it. */
@@ -3862,31 +3901,33 @@ export function createApp(deps: Deps) {
     const { kind, device } = await deviceAuth(c);
     const body = await c.req.json().catch(() => ({}));
     const health = healthReport(body.health);
-    if (kind === "node") {
-      const sets = ["last_seen = ?"];
-      const values: unknown[] = [now()];
-      if (typeof body.load === "number" && body.load >= 0 && body.load <= 1) (sets.push("load = ?"), values.push(body.load));
-      if (Array.isArray(body.public_addrs)) (sets.push("public_addrs = ?"), values.push(JSON.stringify(body.public_addrs.map(String))));
-      if (typeof body.version === "string") (sets.push("version = ?"), values.push(body.version.slice(0, 64)));
-      if (typeof body.os === "string") (sets.push("os = ?"), values.push(body.os.slice(0, 64)));
-      if (typeof body.lat === "number") (sets.push("lat = ?"), values.push(body.lat));
-      if (typeof body.lon === "number") (sets.push("lon = ?"), values.push(body.lon));
-      let wgChanged = false;
-      if (typeof body.public_key === "string" && body.public_key.length <= 256 && body.public_key !== device.public_key) (sets.push("public_key = ?"), values.push(body.public_key), (wgChanged = true));
-      if (Number.isInteger(body.wg_port) && body.wg_port >= 1 && body.wg_port <= 65535 && body.wg_port !== device.wg_port) (sets.push("wg_port = ?"), values.push(body.wg_port), (wgChanged = true));
-      if (health) (sets.push("health = ?"), sets.push("health_at = ?"), values.push(JSON.stringify(health), now()));
-      const addrsChanged = Array.isArray(body.public_addrs) && JSON.stringify(body.public_addrs.map(String)) !== device.public_addrs;
-      await exec(db, `UPDATE nodes SET ${sets.join(", ")} WHERE id = ?`, ...values, device.id);
-      if (addrsChanged || wgChanged) await bump(device.org_id);
-    } else {
-      const sets = ["last_seen = ?"];
-      const values: unknown[] = [now()];
-      if (health) (sets.push("health = ?"), sets.push("health_at = ?"), values.push(JSON.stringify(health), now()));
-      await exec(db, `UPDATE terminals SET ${sets.join(", ")} WHERE id = ?`, ...values, device.id);
-    }
-    await creditUsage(kind, device, body);
-    const org = (await one<any>(db, "SELECT revision FROM organizations WHERE id = ?", device.org_id))!;
-    return c.json({ ok: true, revision: org.revision, limit: await verdictFor(kind, device) });
+    return idempotent(c, kind, device.id, async () => {
+      if (kind === "node") {
+        const sets = ["last_seen = ?"];
+        const values: unknown[] = [now()];
+        if (typeof body.load === "number" && body.load >= 0 && body.load <= 1) (sets.push("load = ?"), values.push(body.load));
+        if (Array.isArray(body.public_addrs)) (sets.push("public_addrs = ?"), values.push(JSON.stringify(body.public_addrs.map(String))));
+        if (typeof body.version === "string") (sets.push("version = ?"), values.push(body.version.slice(0, 64)));
+        if (typeof body.os === "string") (sets.push("os = ?"), values.push(body.os.slice(0, 64)));
+        if (typeof body.lat === "number") (sets.push("lat = ?"), values.push(body.lat));
+        if (typeof body.lon === "number") (sets.push("lon = ?"), values.push(body.lon));
+        let wgChanged = false;
+        if (typeof body.public_key === "string" && body.public_key.length <= 256 && body.public_key !== device.public_key) (sets.push("public_key = ?"), values.push(body.public_key), (wgChanged = true));
+        if (Number.isInteger(body.wg_port) && body.wg_port >= 1 && body.wg_port <= 65535 && body.wg_port !== device.wg_port) (sets.push("wg_port = ?"), values.push(body.wg_port), (wgChanged = true));
+        if (health) (sets.push("health = ?"), sets.push("health_at = ?"), values.push(JSON.stringify(health), now()));
+        const addrsChanged = Array.isArray(body.public_addrs) && JSON.stringify(body.public_addrs.map(String)) !== device.public_addrs;
+        await exec(db, `UPDATE nodes SET ${sets.join(", ")} WHERE id = ?`, ...values, device.id);
+        if (addrsChanged || wgChanged) await bump(device.org_id);
+      } else {
+        const sets = ["last_seen = ?"];
+        const values: unknown[] = [now()];
+        if (health) (sets.push("health = ?"), sets.push("health_at = ?"), values.push(JSON.stringify(health), now()));
+        await exec(db, `UPDATE terminals SET ${sets.join(", ")} WHERE id = ?`, ...values, device.id);
+      }
+      await creditUsage(kind, device, body);
+      const org = (await one<any>(db, "SELECT revision FROM organizations WHERE id = ?", device.org_id))!;
+      return c.json({ ok: true, revision: org.revision, limit: await verdictFor(kind, device) });
+    });
   });
 
   app.route("/api/platform/v1", api);

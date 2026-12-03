@@ -26,6 +26,7 @@ mod directory;
 mod files;
 mod gateway;
 pub mod import;
+mod idempotency;
 mod legacy;
 mod plugins;
 mod limits;
@@ -68,6 +69,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0022_node_templates.sql", include_str!("../../migrations/0022_node_templates.sql")),
     ("0023_route_mapped_cidr.sql", include_str!("../../migrations/0023_route_mapped_cidr.sql")),
     ("0024_files.sql", include_str!("../../migrations/0024_files.sql")),
+    ("0025_device_nonces.sql", include_str!("../../migrations/0025_device_nonces.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,

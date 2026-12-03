@@ -329,6 +329,19 @@ lists; `warnings` derives `disk_not_encrypted` and `firewall_off` only from
 signals the device explicitly reported as bad, so silence is not a warning.
 The console shows those warnings under the device status.
 
+## Device idempotency
+
+Device writes — `POST /control/v2/report`, `POST /control/v2/jobs/{id}` and a
+node's own `join`/`leave` — accept an optional `Idempotency-Key` header (or
+`X-Idempotency-Key`), 8–128 printable ASCII characters. The first successful
+response is stored per device and key for 24 hours; a replay returns the same
+status and body without running the handler again, so a retry after a lost
+response does not credit usage twice or turn a finished job into a conflict.
+A failed attempt releases its key, a retry that arrives while the first one is
+still running answers 409 `idempotency_in_progress`, and a malformed key
+answers 400 `invalid_idempotency_key`. Requests without a key behave as before.
+The Rust client tags those four calls with a fresh key.
+
 ## Device alerts
 
 `alert_offline_seconds` (0–86400, default 0) turns on the offline patrol. Every
