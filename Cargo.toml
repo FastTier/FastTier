@@ -8,6 +8,7 @@ members = [
     "platform/domain",
     "platform/server",
     "platform/client",
+    "platform/directory-sync",
     "platform/gateway",
     "easytier-gui/src-tauri",
     "easytier-contrib/easytier-mini",

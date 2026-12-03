@@ -223,6 +223,44 @@ they sign in through SSO or after a password reset. `PATCH` supports `active`,
 `DELETE` revoke the account's sessions and API tokens, and `DELETE` keeps the
 record with `active: false` so the provider can re-enable it.
 
+## Directory sync (LDAP)
+
+`platform/directory-sync` is a small bridge that mirrors an LDAP directory into
+one organisation; it reads the directory and writes only through
+`POST /orgs/{org}/members`, so it works against either backend and never stores
+directory credentials in the platform.
+
+```bash
+export FASTTIER_PLATFORM_URL=https://platform.example.com
+export FASTTIER_TOKEN=fta_…            # manager session or personal API token
+export FASTTIER_ORG=<org id>
+export FASTTIER_LDAP_URL=ldaps://ldap.example.com:636
+export FASTTIER_LDAP_BIND_DN='cn=sync,ou=services,dc=example,dc=com'
+export FASTTIER_LDAP_PASSWORD=…
+export FASTTIER_LDAP_BASE_DN='ou=people,dc=example,dc=com'
+
+cargo run -p fasttier-directory-sync -- --dry-run   # preview
+cargo run -p fasttier-directory-sync --             # write
+```
+
+`--filter` (default `(objectClass=person)`), `--email-attribute` (default
+`mail`) and `--name-attribute` (default `cn`) select the people and fields;
+`--role` defaults to `member` and may be any role except `owner`. Entries
+without a usable address are counted and skipped, addresses are deduplicated
+case-insensitively, and an address that is already a member is left untouched,
+so the command is safe to schedule. It is additive: someone removed from the
+directory keeps their account and membership until an administrator removes
+them in the console. New accounts have no password and finish onboarding with
+password recovery. Use a read-only bind account and `ldaps://`
+(or a trusted internal network); the directory's own size limit applies to the
+search, so narrow the base or filter for very large trees.
+
+The mapping and HTTP client are covered by `cargo test -p
+fasttier-directory-sync`; an ignored test reads a real directory when
+`FASTTIER_LDAP_TEST_URL`, `FASTTIER_LDAP_TEST_BIND_DN`,
+`FASTTIER_LDAP_TEST_PASSWORD` and `FASTTIER_LDAP_TEST_BASE_DN` are set (`cargo
+test -p fasttier-directory-sync -- --ignored`).
+
 ## API specification
 
 `GET /api/platform/v1/openapi.json` serves the control protocol v2 as an
