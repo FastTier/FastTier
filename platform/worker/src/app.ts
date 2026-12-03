@@ -1569,7 +1569,7 @@ export function createApp(deps: Deps) {
   });
 
   // --------------------------------------------------------------- webhooks
-  const WEBHOOK_EVENTS = ["member.joined", "node.enrolled", "terminal.enrolled", "plugin.run", "app.grant", "payment.paid"];
+  const WEBHOOK_EVENTS = ["member.joined", "node.enrolled", "terminal.enrolled", "plugin.run", "app.grant", "payment.paid", "node.offline", "node.online", "terminal.offline", "terminal.online"];
 
   const hmacHex = async (secret: string, message: string) => {
     const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -1825,6 +1825,7 @@ export function createApp(deps: Deps) {
     name: n.name,
     status: n.status,
     online: !!n.last_seen && n.last_seen > now() - ONLINE_WINDOW,
+    alerted: n.alert_at !== null && n.alert_at !== undefined,
     last_seen: n.last_seen,
     os: n.os,
     version: n.version,
@@ -1946,6 +1947,7 @@ export function createApp(deps: Deps) {
     node_id: t.node_id,
     status: t.status,
     last_seen: t.last_seen,
+    alerted: t.alert_at !== null && t.alert_at !== undefined,
     key_expires_at: t.key_expires_at,
     health: parseHealth(t.health),
     health_at: t.health_at,
@@ -2051,7 +2053,7 @@ export function createApp(deps: Deps) {
   });
 
   // ----------------------------------------------------------------- billing
-  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url", "passkey_rp_id", "passkey_rp_name", "passkey_origin", "stripe_secret", "stripe_webhook_secret", "stripe_base_url", "stripe_currency"];
+  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url", "passkey_rp_id", "passkey_rp_name", "passkey_origin", "stripe_secret", "stripe_webhook_secret", "stripe_base_url", "stripe_currency", "alert_offline_seconds"];
   const SECRET_SETTINGS = ["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token", "turnstile_secret", "stripe_secret", "stripe_webhook_secret"];
   const MASK = "********";
   const cents = (value: unknown, key: string, min = 0) => {
@@ -2493,10 +2495,51 @@ export function createApp(deps: Deps) {
     if (key === "sms_provider" && !["capture", "webhook"].includes(value)) throw bad("invalid_request", "value");
     if (key === "captcha_provider" && !["off", "turnstile"].includes(value)) throw bad("invalid_request", "value");
     if (key === "stripe_currency" && !/^[a-z]{3}$/.test(value)) throw bad("invalid_request", "value must be a three-letter currency code");
+    if (key === "alert_offline_seconds" && (!/^\d+$/.test(value) || Number(value) > 86400)) throw bad("invalid_request", "value must be seconds between 0 and 86400");
     const secret = SECRET_SETTINGS.includes(key);
     await exec(db, "INSERT INTO settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value);
     await audit(null, user.id, "setting.update", "setting", key, secret ? {} : { value });
     return c.json({ key, value: secret ? MASK : value });
+  });
+
+  /** Offline alerts are off at 0; the sweep is idempotent and run by cron or an admin. */
+  const alertThreshold = async () => {
+    const seconds = Number(await setting("alert_offline_seconds"));
+    return Number.isInteger(seconds) && seconds >= 1 && seconds <= 86400 ? seconds : 0;
+  };
+
+  api.post("/admin/alerts/patrol", async (c) => {
+    requireSuper(c);
+    const seconds = await alertThreshold();
+    const offline: Record<string, number> = { node: 0, terminal: 0 };
+    const recovered: Record<string, number> = { node: 0, terminal: 0 };
+    if (seconds > 0) {
+      for (const [table, kind] of [["nodes", "node"], ["terminals", "terminal"]] as const) {
+        const stale = await many<any>(
+          db,
+          `SELECT id, org_id, name, last_seen FROM ${table} WHERE status = 'active' AND alert_at IS NULL AND COALESCE(last_seen, created_at) <= ?`,
+          now() - seconds,
+        );
+        for (const row of stale) {
+          const claimed = await exec(db, `UPDATE ${table} SET alert_at = ? WHERE id = ? AND alert_at IS NULL`, now(), row.id);
+          if (!claimed.meta.changes) continue;
+          background(c, emitWebhook(row.org_id, `${kind}.offline`, { device_id: row.id, name: row.name, last_seen: row.last_seen }));
+          offline[kind] += 1;
+        }
+        const back = await many<any>(
+          db,
+          `SELECT id, org_id, name, last_seen FROM ${table} WHERE status = 'active' AND alert_at IS NOT NULL AND last_seen IS NOT NULL AND last_seen > ?`,
+          now() - ONLINE_WINDOW,
+        );
+        for (const row of back) {
+          const cleared = await exec(db, `UPDATE ${table} SET alert_at = NULL WHERE id = ? AND alert_at IS NOT NULL`, row.id);
+          if (!cleared.meta.changes) continue;
+          background(c, emitWebhook(row.org_id, `${kind}.online`, { device_id: row.id, name: row.name, last_seen: row.last_seen }));
+          recovered[kind] += 1;
+        }
+      }
+    }
+    return c.json({ threshold_seconds: seconds, offline, recovered });
   });
 
   api.post("/admin/orgs/:org/wallet", async (c) => {

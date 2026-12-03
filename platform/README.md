@@ -167,6 +167,21 @@ lists; `warnings` derives `disk_not_encrypted` and `firewall_off` only from
 signals the device explicitly reported as bad, so silence is not a warning.
 The console shows those warnings under the device status.
 
+## Device alerts
+
+`alert_offline_seconds` (0–86400, default 0) turns on the offline patrol. Every
+sweep marks each active node or terminal whose `last_seen` — or creation time
+when it never reported — is older than the window, and sends one
+`node.offline` / `terminal.offline` webhook with `{device_id, name, last_seen}`.
+A device that reports again is cleared on the next sweep with `node.online` /
+`terminal.online`, so one outage produces one alert per device. The device lists
+also expose `alerted` for the console tag.
+
+`POST /admin/alerts/patrol` runs the sweep on demand (super administrator only)
+and answers `{threshold_seconds, offline: {node, terminal}, recovered: {node,
+terminal}}` counts; a cron trigger or the console's "Scan now" button can call
+it. The platform admin page has the window field and the scan button.
+
 ## Webhooks
 
 An organisation can point FastTier at HTTPS endpoints:
@@ -181,7 +196,8 @@ POST   /orgs/{org}/webhooks/{id}/test
 ```
 
 Events are `member.joined`, `node.enrolled`, `terminal.enrolled`,
-`plugin.run`, `app.grant` and `payment.paid`; an empty list subscribes to all of
+`plugin.run`, `app.grant`, `payment.paid`, `node.offline`, `node.online`,
+`terminal.offline` and `terminal.online`; an empty list subscribes to all of
 them, and an event nobody subscribes to is never sent. The secret is returned
 only by `POST`; every other response omits it.
 

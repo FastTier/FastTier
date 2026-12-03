@@ -15,6 +15,7 @@ use std::str::FromStr;
 
 mod access;
 mod account;
+mod alerts;
 mod auth_orgs;
 mod billing;
 mod control;
@@ -54,6 +55,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0016_oidc.sql", include_str!("../../migrations/0016_oidc.sql")),
     ("0017_sms.sql", include_str!("../../migrations/0017_sms.sql")),
     ("0018_passkey.sql", include_str!("../../migrations/0018_passkey.sql")),
+    ("0019_device_alerts.sql", include_str!("../../migrations/0019_device_alerts.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -182,6 +184,7 @@ pub fn router(app: App) -> Router {
         .route("/admin/orders", get(directory::orders))
         .route("/admin/products/{id}", patch(bil::patch_product))
         .route("/admin/settings", get(bil::get_settings).put(bil::put_setting))
+        .route("/admin/alerts/patrol", post(alerts::patrol))
         .route("/admin/orgs/{org}/wallet", post(bil::adjust_wallet))
         .route("/admin/redeem-codes", get(bil::list_codes).post(bil::create_code))
         .route("/admin/redeem-codes/{id}", delete(bil::delete_code))

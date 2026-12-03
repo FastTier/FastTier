@@ -55,8 +55,8 @@ export interface Org { id: string; slug: string; name: string; hidden: boolean; 
 export interface Network { id: string; org_id: string; name: string; cidr: string; topology: string; discovery: boolean; created_at: number; members?: NetworkMember[] }
 export interface NetworkMember { id: string; name: string; kind: 'node' | 'terminal'; ip: string }
 export interface DeviceHealth { disk_encrypted?: boolean; firewall?: boolean; os_version?: string; agent_version?: string; uptime?: number }
-export interface NodeInfo { id: string; name: string; status: string; online: boolean; last_seen: number | null; os: string; version: string; public_addrs: string[]; tags: string[]; allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; load: number; wg_port: number; owner_user_id: string | null; key_expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
-export interface TerminalInfo { id: string; user_id: string; name: string; protocol: string; node_id: string | null; status: string; last_seen: number | null; key_expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
+export interface NodeInfo { id: string; name: string; status: string; online: boolean; alerted: boolean; last_seen: number | null; os: string; version: string; public_addrs: string[]; tags: string[]; allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; load: number; wg_port: number; owner_user_id: string | null; key_expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
+export interface TerminalInfo { id: string; user_id: string; name: string; protocol: string; node_id: string | null; status: string; alerted: boolean; last_seen: number | null; key_expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
 export interface Member { id: string; email: string | null; username: string | null; display_name: string; role: string; created_at: number }
 export interface Invitation { id: string; code: string; kind: string; target: string | null; role: string; max_uses: number; used_count: number; expires_at: number | null; created_at: number }
 export interface Route { id: string; cidr: string; kind: string; via_node_id: string; backup_node_id: string | null; approved: boolean; enabled: boolean }
@@ -247,6 +247,7 @@ export const api = {
     updateProduct: (id: string, b: Partial<Pick<Product, 'name' | 'description' | 'price_cents' | 'active' | 'sort'>>) => patch<Product>(`/admin/products/${id}`, b),
     settings: () => get<{ settings: Record<string, string> }>('/admin/settings'),
     saveSetting: (key: string, value: string) => put<{ key: string; value: string }>('/admin/settings', { key, value }),
+    patrolAlerts: () => post<{ threshold_seconds: number; offline: Record<string, number>; recovered: Record<string, number> }>('/admin/alerts/patrol', {}),
     adjustWallet: (org: string, cents: number, note?: string) => post<{ balance_cents: number }>(`/admin/orgs/${org}/wallet`, { cents, note }),
     redeemCodes: () => get<{ codes: RedeemCode[] }>('/admin/redeem-codes'),
     createRedeemCode: (b: { cents: number; max_uses?: number; expires_in?: number; code?: string; note?: string }) =>

@@ -137,6 +137,7 @@ async function copyRotated() {
                     <td><strong>{{ node.name }}</strong></td>
                     <td>
                         <span class="ft-tag" :class="stateOf(node)[0]">{{ tr(stateOf(node)[1]) }}</span>
+                        <span v-if="node.alerted" class="ft-tag bad" style="margin-left: 6px">{{ tr('alerts.alerted') }}</span>
                         <div v-for="warning in node.warnings" :key="warning" style="margin-top: 4px"><span class="ft-tag bad">{{ warningText(warning) }}</span></div>
                     </td>
                     <td>{{ node.os || tr('common.none') }}</td>

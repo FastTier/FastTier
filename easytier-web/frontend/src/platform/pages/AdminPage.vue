@@ -26,6 +26,8 @@ const oidc = ref({ issuer: '', client_id: '', secret: '', label: '' });
 const sms = ref({ provider: 'capture', url: '', token: '' });
 const captcha = ref({ provider: 'off', site_key: '', secret: '', verify_url: '', script_url: '' });
 const passkey = ref({ rp_id: '', rp_name: '', origin: '' });
+const alerts = ref({ seconds: 0 });
+const patrolSummary = ref('');
 const smsMessages = ref<SmsMessage[]>([]);
 const messages = ref<MailMessage[]>([]);
 const orgRows = ref<AdminOrg[]>([]);
@@ -93,6 +95,7 @@ async function load() {
             rp_name: s.settings.passkey_rp_name ?? '',
             origin: s.settings.passkey_origin ?? '',
         };
+        alerts.value = { seconds: Number(s.settings.alert_offline_seconds ?? 0) || 0 };
     } catch (error) { notify.fail(error); } finally { ready.value = true; }
     void loadDirectory();
 }
@@ -189,6 +192,25 @@ async function savePasskey() {
         if (passkey.value.rp_name) await api.saveSetting('passkey_rp_name', passkey.value.rp_name.trim());
         if (passkey.value.origin) await api.saveSetting('passkey_origin', passkey.value.origin.trim());
         notify.ok(tr('common.saved'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+async function saveAlerts() {
+    try {
+        await api.saveSetting('alert_offline_seconds', String(alerts.value.seconds ?? 0));
+        notify.ok(tr('common.saved'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+async function scanAlerts() {
+    try {
+        const result = await api.patrolAlerts();
+        const offline = Object.values(result.offline).reduce((sum, n) => sum + n, 0);
+        const recovered = Object.values(result.recovered).reduce((sum, n) => sum + n, 0);
+        patrolSummary.value = tr('alerts.summary', { offline, recovered });
+        notify.ok(tr('alerts.scanned'));
         await load();
     } catch (error) { notify.fail(error); }
 }
@@ -365,6 +387,19 @@ function removeCode(code: RedeemCode) {
                 <div class="ft-field"><label>{{ tr('passkey.origin') }}</label><InputText v-model="passkey.origin" placeholder="https://fasttier.example.com" data-testid="passkey-origin" /></div>
                 <small class="ft-muted">{{ tr('passkey.hint') }}</small>
                 <div class="ft-row" style="justify-content: flex-end"><Button type="submit" :label="tr('common.save')" data-testid="passkey-save" /></div>
+            </form>
+        </section>
+
+        <section class="ft-card">
+            <h2>{{ tr('alerts.title') }}</h2>
+            <form class="ft-form" style="max-width: 560px" @submit.prevent="saveAlerts">
+                <div class="ft-field"><label>{{ tr('alerts.window') }}</label><InputNumber v-model="alerts.seconds" :min="0" :max="86400" fluid data-testid="alerts-window" /></div>
+                <small class="ft-muted">{{ tr('alerts.hint') }}</small>
+                <div class="ft-row" style="justify-content: flex-end; align-items: center">
+                    <span v-if="patrolSummary" class="ft-muted" style="margin-right: auto" data-testid="alerts-summary">{{ patrolSummary }}</span>
+                    <Button type="button" :label="tr('alerts.scan')" severity="secondary" :disabled="!alerts.seconds" data-testid="alerts-scan" @click="scanAlerts" />
+                    <Button type="submit" :label="tr('common.save')" data-testid="alerts-save" />
+                </div>
             </form>
         </section>
 

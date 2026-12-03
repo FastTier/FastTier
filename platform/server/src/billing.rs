@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use crate::{App, access::*, p, util::*};
 
 const BILLING: &[&str] = &["owner", "admin", "billing_admin"];
-const SETTINGS: &[&str] = &["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url", "passkey_rp_id", "passkey_rp_name", "passkey_origin", "stripe_secret", "stripe_webhook_secret", "stripe_base_url", "stripe_currency"];
+const SETTINGS: &[&str] = &["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url", "passkey_rp_id", "passkey_rp_name", "passkey_origin", "stripe_secret", "stripe_webhook_secret", "stripe_base_url", "stripe_currency", "alert_offline_seconds"];
 const SECRET_SETTINGS: &[&str] = &["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token", "turnstile_secret", "stripe_secret", "stripe_webhook_secret"];
 const MASK: &str = "********";
 const MAX_MONEY: i64 = 1_000_000_000_000;
@@ -39,7 +39,7 @@ fn payment_required(code: &str) -> ApiError {
     ApiError::new(StatusCode::PAYMENT_REQUIRED, code)
 }
 
-async fn setting(app: &App, key: &str) -> Res<Option<String>> {
+pub(crate) async fn setting(app: &App, key: &str) -> Res<Option<String>> {
     Ok(first(&app.pool, "SELECT value FROM settings WHERE key = ?", p![key]).await?.map(|r| s(&r, "value").to_string()))
 }
 
@@ -271,6 +271,7 @@ pub async fn put_setting(State(app): State<App>, headers: HeaderMap, bytes: Byte
         "sms_provider" if !["capture", "webhook"].contains(&value.as_str()) => return Err(bad("invalid_request").msg("value")),
         "captcha_provider" if !["off", "turnstile"].contains(&value.as_str()) => return Err(bad("invalid_request").msg("value")),
         "stripe_currency" if value.len() != 3 || !value.bytes().all(|c| c.is_ascii_lowercase()) => return Err(bad("invalid_request").msg("value must be a three-letter currency code")),
+        "alert_offline_seconds" if value.parse::<i64>().map(|seconds| (0..=86400).contains(&seconds)) != Ok(true) => return Err(bad("invalid_request").msg("value must be seconds between 0 and 86400")),
         _ => {}
     }
     let secret = SECRET_SETTINGS.contains(&key.as_str());

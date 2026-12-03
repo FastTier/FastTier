@@ -242,6 +242,18 @@ test('configures stripe in the console and starts a card checkout', async () => 
     }
 });
 
+test('an admin turns on offline alerts and scans the devices', async () => {
+    await page.locator('[data-nav=p-admin]').click();
+    await page.locator('[data-testid=alerts-window]').locator('input').fill('5');
+    await page.locator('[data-testid=alerts-save]').click();
+    await page.waitForFunction(() => document.querySelector('[data-testid=alerts-window] input')?.value === '5', undefined, { timeout: 5000 });
+    await page.locator('[data-testid=alerts-scan]').click();
+    const summary = page.locator('[data-testid=alerts-summary]');
+    await summary.waitFor();
+    assert.match(await summary.innerText(), /newly offline/);
+    await shot('admin-alerts');
+});
+
 test('a user adds a WireGuard terminal and receives a scannable config', async () => {
     const api = async (method, path, body, token) => {
         const response = await fetch(`${base}/api/platform/v1${path}`, {

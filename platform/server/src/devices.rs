@@ -75,6 +75,7 @@ pub fn node_view(n: &Value) -> Value {
     json!({
         "id": n["id"], "org_id": n["org_id"], "owner_user_id": n["owner_user_id"], "name": n["name"], "status": n["status"],
         "online": online, "last_seen": n["last_seen"], "os": n["os"], "version": n["version"],
+        "alerted": !n["alert_at"].is_null(),
         "public_addrs": json_col(n, "public_addrs"), "tags": json_col(n, "tags"),
         "allow_relay": i(n, "allow_relay") != 0, "allow_terminal": i(n, "allow_terminal") != 0,
         "max_terminals": n["max_terminals"], "load": n["load"], "wg_port": n["wg_port"],
@@ -236,6 +237,7 @@ fn terminal_view(t: &Value) -> Value {
     json!({
         "id": t["id"], "user_id": t["user_id"], "org_id": t["org_id"], "name": t["name"], "protocol": t["protocol"],
         "node_id": t["node_id"], "status": t["status"], "last_seen": t["last_seen"],
+        "alerted": !t["alert_at"].is_null(),
         "key_expires_at": t["key_expires_at"],
         "health": health, "health_at": t["health_at"], "warnings": health_warnings(&health),
     })

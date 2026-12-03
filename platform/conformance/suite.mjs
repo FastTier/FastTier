@@ -1267,6 +1267,85 @@ describe("device health", () => {
   });
 });
 
+describe("device alerts", () => {
+  const received = [];
+  let server;
+  let endpoint;
+  let node;
+  let hookId = null;
+  const patrol = (token = state.admin) => call("POST", "/admin/alerts/patrol", { token });
+  const delivered = async (event, deviceId) => {
+    for (let i = 0; i < 50; i++) {
+      const hit = received.find((item) => item.event === event && JSON.parse(item.body).data.device_id === deviceId);
+      if (hit) return JSON.parse(hit.body);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return null;
+  };
+  const alerts = (event, deviceId) => received.filter((item) => item.event === event && JSON.parse(item.body).data.device_id === deviceId).length;
+  const seenNode = async () => (await ok("GET", `/orgs/${state.org}/nodes`, { token: state.bob })).nodes.find((item) => item.id === node.device_id);
+
+  before(async () => {
+    server = createServer((request, response) => {
+      let body = "";
+      request.on("data", (chunk) => (body += chunk));
+      request.on("end", () => {
+        received.push({ event: request.headers["x-fasttier-event"], body });
+        response.writeHead(204).end();
+      });
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    endpoint = `http://127.0.0.1:${server.address().port}/alerts`;
+  });
+
+  after(async () => {
+    if (hookId) await call("DELETE", `/orgs/${state.org}/webhooks/${hookId}`, { token: state.bob });
+    await call("PUT", "/admin/settings", { token: state.admin, body: { key: "alert_offline_seconds", value: "0" } });
+    server.close();
+  });
+
+  it("keeps the patrol to the super admin and validates the window", async () => {
+    await fails("POST", "/admin/alerts/patrol", {}, 401);
+    await fails("POST", "/admin/alerts/patrol", { token: state.bob }, 403);
+    await fails("PUT", "/admin/settings", { token: state.admin, body: { key: "alert_offline_seconds", value: "soon" } }, 400);
+    await fails("PUT", "/admin/settings", { token: state.admin, body: { key: "alert_offline_seconds", value: "-5" } }, 400);
+    await fails("PUT", "/admin/settings", { token: state.admin, body: { key: "alert_offline_seconds", value: "90000" } }, 400);
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "alert_offline_seconds", value: "0" } });
+    const off = await patrol();
+    assert.deepEqual([off.status, off.data], [200, { threshold_seconds: 0, offline: { node: 0, terminal: 0 }, recovered: { node: 0, terminal: 0 } }]);
+  });
+
+  it("raises one offline alert and clears it when the node reports back", async () => {
+    const hook = await ok("POST", `/orgs/${state.org}/webhooks`, { token: state.bob, body: { url: endpoint, events: ["node.offline", "node.online"] } }, 201);
+    hookId = hook.id;
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "alert_offline_seconds", value: "5" } });
+    const key = await ok("POST", `/orgs/${state.org}/join-keys`, { token: state.bob, body: { label: "alert", network_ids: [state.net], max_uses: 1 } }, 201);
+    node = await ok("POST", "/control/v2/enroll", { body: { kind: "node", method: "join_key", join_key: key.key, name: "silent-node" } }, 201);
+
+    await patrol();
+    assert.equal((await seenNode()).alerted, false, "a freshly enrolled node is not late yet");
+
+    await new Promise((resolve) => setTimeout(resolve, 6000));
+    await patrol();
+    assert.equal((await seenNode()).alerted, true);
+    const offline = await delivered("node.offline", node.device_id);
+    assert.ok(offline, "the hook receives node.offline");
+    assert.deepEqual([offline.event, offline.org_id, offline.data.name], ["node.offline", state.org, "silent-node"]);
+
+    await patrol();
+    assert.equal(alerts("node.offline", node.device_id), 1, "an ongoing outage is not alerted twice");
+
+    await ok("GET", "/control/v2/map", { token: node.device_token });
+    await patrol();
+    assert.equal((await seenNode()).alerted, false);
+    assert.ok(await delivered("node.online", node.device_id), "the hook receives node.online");
+    assert.equal(alerts("node.online", node.device_id), 1);
+
+    await patrol();
+    assert.equal(alerts("node.online", node.device_id), 1, "a recovery is not announced twice");
+  });
+});
+
 describe("temporary access grants (JIT)", () => {
   const base = () => `/orgs/${state.org}/networks/${state.net}/apps`;
   const app = (extra = {}) => ({

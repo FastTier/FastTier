@@ -129,6 +129,7 @@ async function copyRotated() {
                 <td>{{ nodeName(terminal.node_id) }}</td>
                 <td>
                     <span class="ft-tag" :class="terminal.status === 'active' ? 'ok' : 'warn'">{{ terminal.status }}</span>
+                    <span v-if="terminal.alerted" class="ft-tag bad" style="margin-left: 6px">{{ tr('alerts.alerted') }}</span>
                     <div v-for="warning in terminal.warnings" :key="warning" style="margin-top: 4px"><span class="ft-tag bad">{{ warningText(warning) }}</span></div>
                 </td>
                 <td class="ft-muted">{{ formatTime(terminal.last_seen) }}</td>

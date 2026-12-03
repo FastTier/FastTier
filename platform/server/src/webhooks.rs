@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use crate::{App, access::*, p, util::*};
 
-pub const EVENTS: &[&str] = &["member.joined", "node.enrolled", "terminal.enrolled", "plugin.run", "app.grant", "payment.paid"];
+pub const EVENTS: &[&str] = &["member.joined", "node.enrolled", "terminal.enrolled", "plugin.run", "app.grant", "payment.paid", "node.offline", "node.online", "terminal.offline", "terminal.online"];
 
 pub(crate) fn hmac_hex(secret: &str, message: &[u8]) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
