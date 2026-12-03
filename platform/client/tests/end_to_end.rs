@@ -46,13 +46,18 @@ struct Fixture {
 }
 
 async fn post(http: &reqwest::Client, url: &str, token: Option<&str>, body: Value) -> Value {
-    let mut request = http.post(url).json(&body);
+    send(http.post(url), url, token, body).await
+}
+
+async fn send(request: reqwest::RequestBuilder, url: &str, token: Option<&str>, body: Value) -> Value {
+    let mut request = request.json(&body);
     if let Some(token) = token {
         request = request.bearer_auth(token);
     }
     let response = request.send().await.unwrap();
     let status = response.status();
-    let data: Value = response.json().await.unwrap();
+    let text = response.text().await.unwrap();
+    let data: Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{url} -> {status} {text:?}"));
     assert!(status.is_success(), "{url} -> {status} {data}");
     data
 }
@@ -378,6 +383,63 @@ async fn plugin_actions_run_once_and_are_reported_back() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(jobs, 0, "the finished job is no longer queued");
+
+    stop.send(()).unwrap();
+    handle.await.unwrap();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+async fn serve_binary(bytes: &'static [u8]) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/easytier.exe", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let app = axum::Router::new().route("/easytier.exe", axum::routing::get(move || async move { bytes }));
+        axum::serve(listener, app).await.unwrap();
+    });
+    url
+}
+
+async fn node_upgrade(fx: &Fixture, http: &reqwest::Client, id: &str) -> Value {
+    let list: Value = http.get(format!("{}/orgs/{}/nodes", fx.api, fx.org)).bearer_auth(&fx.token).send().await.unwrap().json().await.unwrap();
+    list["nodes"].as_array().unwrap().iter().find(|node| node["id"] == id).unwrap()["upgrade"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_upgrade_is_staged_verified_and_reported() {
+    use sha2::Digest;
+    let fx = fixture().await;
+    let http = reqwest::Client::new();
+    let dir = std::env::temp_dir().join(format!("ft-e2e-{}", uuid::Uuid::new_v4()));
+    let state_path = dir.join("state.json");
+    let state = enroll_node(&fx.url, "upgrade-node", EnrollMethod::JoinKey { join_key: fx.join_key.clone() }, &state_path).await.unwrap();
+
+    let binary = b"the next binary";
+    let digest: String = sha2::Sha256::digest(binary).iter().map(|byte| format!("{byte:02x}")).collect();
+    let download = serve_binary(binary).await;
+    let upgrade_url = format!("{}/orgs/{}/nodes/{}/upgrade", fx.api, fx.org, state.device_id);
+    let queued = send(http.put(&upgrade_url), &upgrade_url, Some(&fx.token), json!({ "version": "9.9.9", "url": download, "sha256": digest.to_uppercase() })).await;
+    assert_eq!(queued["upgrade"]["status"], "pending");
+    assert_eq!(queued["upgrade"]["sha256"], digest, "the platform normalises the checksum");
+
+    let mut options = Options::new(state_path.clone());
+    options.poll_every = Duration::from_millis(100);
+    options.wait_secs = 2;
+    options.base_port = 29310;
+    let mut runner = Runner::new(state.clone(), options, Recorder::default()).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move { runner.run(async { let _ = stopped.await; }).await.unwrap() });
+
+    let mut upgrade = Value::Null;
+    for _ in 0..200 {
+        upgrade = node_upgrade(&fx, &http, &state.device_id).await;
+        if upgrade["status"] == "downloaded" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(upgrade["status"], "downloaded", "{upgrade}");
+    let staged = dir.join("upgrades").join(&digest);
+    assert_eq!(tokio::fs::read(&staged).await.unwrap(), binary, "the verified file is next to the state file");
 
     stop.send(()).unwrap();
     handle.await.unwrap();

@@ -41,6 +41,38 @@ const keyState = (node: NodeInfo) => !node.key_expires_at ? tr('devices.key_neve
     : node.key_expires_at <= Date.now() / 1000 ? tr('devices.key_expired')
         : formatTime(node.key_expires_at);
 const warningText = (code: string) => code === 'disk_not_encrypted' ? tr('devices.warn_disk_not_encrypted') : tr('devices.warn_firewall_off');
+const upgradeTag = (node: NodeInfo) => node.upgrade?.status === 'downloaded' ? ['ok', 'nodes.upgrade_downloaded'] as const
+    : node.upgrade?.status === 'failed' ? ['bad', 'nodes.upgrade_failed'] as const
+        : ['warn', 'nodes.upgrade_pending'] as const;
+
+const upgrading = ref<NodeInfo | null>(null);
+const upgradeForm = ref({ version: '', url: '', sha256: '' });
+
+function openUpgrade(node: NodeInfo) {
+    upgrading.value = node;
+    upgradeForm.value = { version: node.upgrade?.version ?? '', url: node.upgrade?.url ?? '', sha256: node.upgrade?.sha256 ?? '' };
+}
+
+async function queueUpgrade() {
+    if (!upgrading.value) return;
+    const form = upgradeForm.value;
+    const version = form.version.trim();
+    const url = form.url.trim();
+    const sha256 = form.sha256.trim();
+    if (!version || !url || !/^[0-9a-fA-F]{64}$/.test(sha256)) { notify.fail({ code: 'invalid_request' }); return; }
+    try {
+        await api.requestNodeUpgrade(currentOrg.value!.id, upgrading.value.id, { version, url, sha256 });
+        upgrading.value = null;
+        notify.ok(tr('common.saved'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+function cancelUpgrade(node: NodeInfo) {
+    confirmDelete(node.name, async () => {
+        try { await api.cancelNodeUpgrade(currentOrg.value!.id, node.id); notify.ok(tr('common.saved')); await load(); } catch (error) { notify.fail(error); }
+    });
+}
 
 async function approve(node: NodeInfo) {
     try { await api.approveNode(currentOrg.value!.id, node.id, {}); notify.ok(tr('common.saved')); await load(); } catch (error) { notify.fail(error); }
@@ -202,7 +234,11 @@ async function applyTemplate(template: NodeTemplate) {
                         <div v-for="warning in node.warnings" :key="warning" style="margin-top: 4px"><span class="ft-tag bad">{{ warningText(warning) }}</span></div>
                     </td>
                     <td>{{ node.os || tr('common.none') }}</td>
-                    <td class="ft-mono">{{ node.version || tr('common.none') }}</td>
+                    <td class="ft-mono">{{ node.version || tr('common.none') }}
+                        <div v-if="node.upgrade" style="margin-top: 4px">
+                            <span class="ft-tag" :class="upgradeTag(node)[0]" :title="node.upgrade.detail || node.upgrade.url" data-testid="node-upgrade-status">{{ node.upgrade.version }} · {{ tr(upgradeTag(node)[1]) }}</span>
+                        </div>
+                    </td>
                     <td><span v-for="tag in node.tags" :key="tag" class="ft-tag">{{ tag }}</span></td>
                     <td>{{ node.load }}</td>
                     <td class="ft-muted">{{ formatTime(node.last_seen) }}</td>
@@ -211,6 +247,8 @@ async function applyTemplate(template: NodeTemplate) {
                         <template v-if="can.network()">
                             <Button v-if="node.status === 'pending'" size="small" :label="tr('nodes.approve')" text @click="approve(node)" />
                             <Button v-else size="small" :label="node.status === 'disabled' ? tr('nodes.enable') : tr('nodes.disable')" text severity="secondary" @click="toggle(node)" />
+                            <Button icon="pi pi-cloud-upload" text rounded severity="secondary" :aria-label="tr('nodes.upgrade')" data-testid="upgrade-node" @click="openUpgrade(node)" />
+                            <Button v-if="node.upgrade" icon="pi pi-times" text rounded severity="danger" :aria-label="tr('nodes.upgrade_cancel')" data-testid="upgrade-cancel" @click="cancelUpgrade(node)" />
                             <Button icon="pi pi-pencil" text rounded severity="secondary" :aria-label="tr('nodes.edit')" data-testid="edit-node" @click="openEdit(node)" />
                             <Button icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="remove(node)" />
                         </template>
@@ -252,6 +290,19 @@ async function applyTemplate(template: NodeTemplate) {
             </table></div>
         </section>
     </template>
+
+    <Dialog :visible="!!upgrading" modal :header="tr('nodes.upgrade')" style="width: min(520px, 94vw)" @update:visible="value => { if (!value) upgrading = null; }">
+        <form class="ft-form" @submit.prevent="queueUpgrade">
+            <p class="ft-muted" style="margin: 0">{{ tr('nodes.upgrade_hint') }}</p>
+            <div class="ft-field"><label>{{ tr('nodes.upgrade_version') }}</label><InputText v-model="upgradeForm.version" maxlength="64" data-testid="upgrade-version" fluid /></div>
+            <div class="ft-field"><label>{{ tr('nodes.upgrade_url') }}</label><InputText v-model="upgradeForm.url" maxlength="2048" data-testid="upgrade-url" fluid /></div>
+            <div class="ft-field"><label>{{ tr('nodes.upgrade_sha256') }}</label><InputText v-model="upgradeForm.sha256" maxlength="64" class="ft-mono" data-testid="upgrade-sha256" fluid /></div>
+            <div class="ft-row" style="justify-content: flex-end">
+                <Button type="button" :label="tr('common.cancel')" severity="secondary" text @click="upgrading = null" />
+                <Button type="submit" :label="tr('common.save')" data-testid="upgrade-save" />
+            </div>
+        </form>
+    </Dialog>
 
     <Dialog :visible="!!editing" modal :header="tr('nodes.edit')" style="width: 380px" @update:visible="editing = null">
         <form class="ft-form" @submit.prevent="saveEdit">

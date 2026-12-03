@@ -162,6 +162,9 @@ pub struct MapResponse {
     pub networks: Vec<NetworkMap>,
     #[serde(default)]
     pub limit: Option<Verdict>,
+    /// A binary an administrator queued; present until this node reports on it.
+    #[serde(default)]
+    pub upgrade: Option<UpgradeRequest>,
 }
 
 impl MapResponse {
@@ -171,6 +174,23 @@ impl MapResponse {
     pub fn is_unchanged(&self) -> bool {
         self.changed == Some(false)
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpgradeRequest {
+    pub version: String,
+    pub url: String,
+    pub sha256: String,
+}
+
+/// What a node tells the platform after staging one binary. The platform only
+/// accepts `downloaded` and `failed` for the version it queued.
+#[derive(Debug, Clone, Serialize)]
+pub struct UpgradeReport {
+    pub version: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -185,4 +205,6 @@ pub struct Report {
     pub os: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<UpgradeReport>,
 }

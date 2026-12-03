@@ -222,7 +222,8 @@
           "device": { "$ref": "#/components/schemas/Device" },
           "networks": { "type": "array", "items": { "$ref": "#/components/schemas/Network" } },
           "limit": { "$ref": "#/components/schemas/LimitVerdict" },
-          "node": { "type": ["object", "null"], "description": "Terminals only: the node serving the WireGuard portal." }
+          "node": { "type": ["object", "null"], "description": "Terminals only: the node serving the WireGuard portal." },
+          "upgrade": { "$ref": "#/components/schemas/Upgrade" }
         },
         "required": ["changed", "revision", "kind", "device", "networks", "limit"]
       },
@@ -274,8 +275,29 @@
           "public_key": { "type": "string" },
           "wg_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
           "health": { "$ref": "#/components/schemas/Health" },
-          "usage": { "$ref": "#/components/schemas/Usage" }
+          "usage": { "$ref": "#/components/schemas/Usage" },
+          "upgrade": { "$ref": "#/components/schemas/UpgradeReport" }
         }
+      },
+      "Upgrade": {
+        "type": ["object", "null"],
+        "description": "Nodes only: the binary a manager queued, resent until the node reports it. Terminal maps carry null.",
+        "properties": {
+          "version": { "type": "string" },
+          "url": { "type": "string" },
+          "sha256": { "type": "string", "description": "Lowercase hex digest the downloaded file must match." }
+        },
+        "required": ["version", "url", "sha256"]
+      },
+      "UpgradeReport": {
+        "type": "object",
+        "description": "Staging outcome. Only the queued version is accepted; the binary is applied by the node's own restart.",
+        "properties": {
+          "version": { "type": "string" },
+          "status": { "type": "string", "enum": ["downloaded", "failed"] },
+          "detail": { "type": "string", "maxLength": 500 }
+        },
+        "required": ["version", "status"]
       },
       "Health": {
         "type": "object",

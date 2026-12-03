@@ -944,6 +944,68 @@ describe("wireguard terminals", () => {
   });
 });
 
+describe("remote upgrade", () => {
+  const base = () => `/orgs/${state.org}/nodes/${state.nodeA.device_id}/upgrade`;
+  const binary = { version: "3.1.0", url: "https://downloads.example.com/easytier-3.1.0.exe", sha256: "a".repeat(64) };
+  const seen = async () => (await ok("GET", `/orgs/${state.org}/nodes`, { token: state.bob })).nodes.find((n) => n.id === state.nodeA.device_id);
+
+  it("rejects a malformed queue request", async () => {
+    await fails("PUT", base(), { token: state.bob, body: { ...binary, url: "ftp://downloads.example.com/app.exe" } }, 400, "invalid_download_url");
+    await fails("PUT", base(), { token: state.bob, body: { ...binary, sha256: "abc123" } }, 400, "invalid_sha256");
+    await fails("PUT", base(), { token: state.bob, body: { ...binary, version: "3.1 0" } }, 400, "invalid_version");
+    await fails("PUT", base(), { token: state.bob, body: { url: binary.url, sha256: binary.sha256 } }, 400);
+    await fails("PUT", base(), { token: state.carol, body: binary }, 404);
+    await fails("PUT", `/orgs/${state.org}/nodes/nope/upgrade`, { token: state.bob, body: binary }, 404, "node_not_found");
+    await fails("DELETE", base(), { token: state.bob }, 404, "upgrade_not_found");
+  });
+
+  it("queues a build for one node and delivers it on the map", async () => {
+    const queued = await ok("PUT", base(), { token: state.bob, body: binary });
+    assert.equal(queued.upgrade.version, binary.version);
+    assert.equal(queued.upgrade.url, binary.url);
+    assert.equal(queued.upgrade.sha256, binary.sha256);
+    assert.equal(queued.upgrade.status, "pending");
+    assert.ok(queued.upgrade.requested_at > 0);
+    const map = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.deepEqual(map.upgrade, { version: binary.version, url: binary.url, sha256: binary.sha256 });
+    const other = await ok("GET", "/control/v2/map", { token: state.nodeB.device_token });
+    assert.equal(other.upgrade, null);
+    if (state.wg) {
+      const terminal = await ok("GET", "/control/v2/map", { token: state.wg.device_token });
+      assert.equal(terminal.upgrade, null);
+    }
+  });
+
+  it("accepts a report only for the queued build", async () => {
+    await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: { upgrade: { version: "0.0.1", status: "downloaded" } } });
+    assert.equal((await seen()).upgrade.status, "pending");
+    await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: { upgrade: { version: binary.version, status: "downloaded", detail: "staged at /opt/easytier/next" } } });
+    const node = await seen();
+    assert.equal(node.upgrade.status, "downloaded");
+    assert.equal(node.upgrade.detail, "staged at /opt/easytier/next");
+    assert.ok(node.upgrade.reported_at > 0);
+    const map = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.equal(map.upgrade, null, "a reported build is not staged twice");
+  });
+
+  it("records a failed download without replacing the running binary", async () => {
+    await ok("PUT", base(), { token: state.bob, body: { ...binary, version: "3.2.0" } });
+    await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: { upgrade: { version: "3.2.0", status: "failed", detail: "sha256 mismatch" } } });
+    const node = await seen();
+    assert.equal(node.upgrade.status, "failed");
+    assert.equal(node.upgrade.detail, "sha256 mismatch");
+  });
+
+  it("cancels a queued build", async () => {
+    await ok("PUT", base(), { token: state.bob, body: { ...binary, version: "3.3.0" } });
+    const cleared = await ok("DELETE", base(), { token: state.bob });
+    assert.equal(cleared.upgrade, null);
+    const map = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.equal(map.upgrade, null);
+    await fails("DELETE", base(), { token: state.bob }, 404, "upgrade_not_found");
+  });
+});
+
 describe("service tunnelling (port forwards)", () => {
   const base = () => `/orgs/${state.org}/networks/${state.net}/forwards`;
 

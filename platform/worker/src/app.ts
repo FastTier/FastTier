@@ -1924,6 +1924,19 @@ export function createApp(deps: Deps) {
     return out;
   };
 
+  const upgradeView = (n: any) =>
+    n.upgrade_version
+      ? {
+          version: n.upgrade_version,
+          url: n.upgrade_url,
+          sha256: n.upgrade_sha256,
+          status: n.upgrade_status,
+          detail: n.upgrade_detail,
+          requested_at: n.upgrade_requested_at,
+          reported_at: n.upgrade_reported_at,
+        }
+      : null;
+
   const nodeView = (n: any) => ({
     id: n.id,
     org_id: n.org_id,
@@ -1947,6 +1960,7 @@ export function createApp(deps: Deps) {
     health: parseHealth(n.health),
     health_at: n.health_at,
     warnings: healthWarnings(parseHealth(n.health)),
+    upgrade: upgradeView(n),
   });
 
   api.get("/orgs/:org/nodes", async (c) => {
@@ -2000,6 +2014,43 @@ export function createApp(deps: Deps) {
       await bump(org.id);
       await audit(org.id, user.id, "node.update", "node", node.id, body);
     }
+    return c.json(nodeView((await one(db, "SELECT * FROM nodes WHERE id = ?", node.id))!));
+  });
+
+  // Queue one binary per node; the node downloads, verifies and reports it.
+  api.put("/orgs/:org/nodes/:id/upgrade", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const node = await getNode(org.id, c.req.param("id"));
+    const body = await c.req.json().catch(() => ({}));
+    const version = str(body, "version", { required: true, max: 64 })!;
+    if (/\s/.test(version)) throw bad("invalid_version");
+    const url = str(body, "url", { required: true, max: 2048 })!;
+    let parsed: URL;
+    try { parsed = new URL(url); } catch { throw bad("invalid_download_url"); }
+    if (!["http:", "https:"].includes(parsed.protocol)) throw bad("invalid_download_url");
+    const sha256 = str(body, "sha256", { required: true, max: 64 })!;
+    if (!/^[0-9a-fA-F]{64}$/.test(sha256)) throw bad("invalid_sha256");
+    await exec(
+      db,
+      "UPDATE nodes SET upgrade_version = ?, upgrade_url = ?, upgrade_sha256 = ?, upgrade_status = 'pending', upgrade_detail = NULL, upgrade_requested_at = ?, upgrade_reported_at = NULL WHERE id = ?",
+      version, url, sha256.toLowerCase(), now(), node.id,
+    );
+    await bump(org.id);
+    await audit(org.id, user.id, "node.upgrade", "node", node.id, { version, url });
+    return c.json(nodeView((await one(db, "SELECT * FROM nodes WHERE id = ?", node.id))!));
+  });
+
+  api.delete("/orgs/:org/nodes/:id/upgrade", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const node = await getNode(org.id, c.req.param("id"));
+    if (!node.upgrade_version) throw notFound("upgrade_not_found");
+    await exec(
+      db,
+      "UPDATE nodes SET upgrade_version = NULL, upgrade_url = NULL, upgrade_sha256 = NULL, upgrade_status = NULL, upgrade_detail = NULL, upgrade_requested_at = NULL, upgrade_reported_at = NULL WHERE id = ?",
+      node.id,
+    );
+    await bump(org.id);
+    await audit(org.id, user.id, "node.upgrade.cancel", "node", node.id, { version: node.upgrade_version });
     return c.json(nodeView((await one(db, "SELECT * FROM nodes WHERE id = ?", node.id))!));
   });
 
@@ -3975,6 +4026,13 @@ export function createApp(deps: Deps) {
     if (kind === "terminal") {
       const node = nodeId ? await one<any>(db, "SELECT id, name, public_key, public_addrs, wg_port FROM nodes WHERE id = ?", nodeId) : null;
       response.node = node ? { id: node.id, name: node.name, public_key: node.public_key, endpoints: json(node.public_addrs), wg_port: node.wg_port } : null;
+      response.upgrade = null;
+    } else {
+      // A queued upgrade is resent until the node reports back, so a restart keeps staging it.
+      response.upgrade =
+        device.upgrade_version && device.upgrade_status === "pending"
+          ? { version: device.upgrade_version, url: device.upgrade_url, sha256: device.upgrade_sha256 }
+          : null;
     }
     return c.json(response);
   });
@@ -3997,9 +4055,21 @@ export function createApp(deps: Deps) {
         if (typeof body.public_key === "string" && body.public_key.length <= 256 && body.public_key !== device.public_key) (sets.push("public_key = ?"), values.push(body.public_key), (wgChanged = true));
         if (Number.isInteger(body.wg_port) && body.wg_port >= 1 && body.wg_port <= 65535 && body.wg_port !== device.wg_port) (sets.push("wg_port = ?"), values.push(body.wg_port), (wgChanged = true));
         if (health) (sets.push("health = ?"), sets.push("health_at = ?"), values.push(JSON.stringify(health), now()));
+        let upgradeChanged = false;
+        if (body.upgrade && typeof body.upgrade === "object") {
+          const version = typeof body.upgrade.version === "string" ? body.upgrade.version : "";
+          const status = typeof body.upgrade.status === "string" ? body.upgrade.status : "";
+          // Only the build the platform queued may change its status; a stale report is ignored.
+          if (["downloaded", "failed"].includes(status) && version === device.upgrade_version) {
+            const detail = typeof body.upgrade.detail === "string" ? body.upgrade.detail.slice(0, 500) : "";
+            sets.push("upgrade_status = ?", "upgrade_detail = ?", "upgrade_reported_at = ?");
+            values.push(status, detail, now());
+            upgradeChanged = true;
+          }
+        }
         const addrsChanged = Array.isArray(body.public_addrs) && JSON.stringify(body.public_addrs.map(String)) !== device.public_addrs;
         await exec(db, `UPDATE nodes SET ${sets.join(", ")} WHERE id = ?`, ...values, device.id);
-        if (addrsChanged || wgChanged) await bump(device.org_id);
+        if (addrsChanged || wgChanged || upgradeChanged) await bump(device.org_id);
       } else {
         const sets = ["last_seen = ?"];
         const values: unknown[] = [now()];

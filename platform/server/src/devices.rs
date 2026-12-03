@@ -129,7 +129,24 @@ pub fn node_view(n: &Value) -> Value {
         "max_terminals": n["max_terminals"], "load": n["load"], "wg_port": n["wg_port"],
         "key_expires_at": n["key_expires_at"], "expires_at": n["expires_at"],
         "health": health, "health_at": n["health_at"], "warnings": health_warnings(&health),
+        "upgrade": upgrade_view(n),
     })
+}
+
+/// The queued upgrade, or `null` when this node has none.
+fn upgrade_view(n: &Value) -> Value {
+    match n["upgrade_version"].as_str() {
+        Some(version) => json!({
+            "version": version,
+            "url": n["upgrade_url"],
+            "sha256": n["upgrade_sha256"],
+            "status": n["upgrade_status"],
+            "detail": n["upgrade_detail"],
+            "requested_at": n["upgrade_requested_at"],
+            "reported_at": n["upgrade_reported_at"],
+        }),
+        None => Value::Null,
+    }
 }
 
 fn health_view(row: &Value) -> Value {
@@ -219,8 +236,60 @@ pub async fn patch_node(State(app): State<App>, headers: HeaderMap, Path((org, i
     ok(node_view(&n))
 }
 
-pub async fn delete_node(State(app): State<App>, headers: HeaderMap, Path((org, id)): Path<(String, String)>) -> Out {
+/// Queues a binary for one node. The node downloads and verifies it; the
+/// platform never sees the build, only the checksum it must match.
+pub async fn request_upgrade(State(app): State<App>, headers: HeaderMap, Path((org, id)): Path<(String, String)>, bytes: Bytes) -> Out {
     let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
+    let org_id = s(&a.org, "id").to_string();
+    get_node(&app, &org_id, &id).await?;
+    let b = body(&bytes);
+    let version = str_req(&b, "version", 64)?;
+    if version.chars().any(char::is_whitespace) {
+        return Err(bad("invalid_version"));
+    }
+    let url = str_req(&b, "url", 2048)?;
+    let parsed = url::Url::parse(&url).map_err(|_| bad("invalid_download_url"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(bad("invalid_download_url"));
+    }
+    let sha256 = str_req(&b, "sha256", 64)?;
+    if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(bad("invalid_sha256"));
+    }
+    run(
+        &app.pool,
+        "UPDATE nodes SET upgrade_version = ?, upgrade_url = ?, upgrade_sha256 = ?, upgrade_status = 'pending', upgrade_detail = NULL, upgrade_requested_at = ?, upgrade_reported_at = NULL WHERE id = ?",
+        p![&version, &url, sha256.to_ascii_lowercase(), now(), &id],
+    )
+    .await?;
+    bump(&app, &org_id).await?;
+    audit(&app, Some(&org_id), Some(s(&a.user, "id")), "node.upgrade", "node", &id, json!({ "version": version, "url": url })).await?;
+    let n = first(&app.pool, "SELECT * FROM nodes WHERE id = ?", p![&id]).await?.unwrap();
+    ok(node_view(&n))
+}
+
+pub async fn cancel_upgrade(State(app): State<App>, headers: HeaderMap, Path((org, id)): Path<(String, String)>) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
+    let org_id = s(&a.org, "id").to_string();
+    let n = get_node(&app, &org_id, &id).await?;
+    if n["upgrade_version"].is_null() {
+        return Err(not_found("upgrade_not_found"));
+    }
+    run(
+        &app.pool,
+        "UPDATE nodes SET upgrade_version = NULL, upgrade_url = NULL, upgrade_sha256 = NULL, upgrade_status = NULL, upgrade_detail = NULL, upgrade_requested_at = NULL, upgrade_reported_at = NULL WHERE id = ?",
+        p![&id],
+    )
+    .await?;
+    bump(&app, &org_id).await?;
+    audit(&app, Some(&org_id), Some(s(&a.user, "id")), "node.upgrade.cancel", "node", &id, json!({ "version": n["upgrade_version"] })).await?;
+    let n = first(&app.pool, "SELECT * FROM nodes WHERE id = ?", p![&id]).await?.unwrap();
+    ok(node_view(&n))
+}
+
+pub async fn delete_node(State(app): State<App>, headers: HeaderMap, Path((org, id)): Path<(String, String)>) -> Out {    let c = ctx(&app, &headers).await?;
     let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
     let org_id = s(&a.org, "id").to_string();
     get_node(&app, &org_id, &id).await?;

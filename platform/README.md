@@ -367,6 +367,34 @@ lists; `warnings` derives `disk_not_encrypted` and `firewall_off` only from
 signals the device explicitly reported as bad, so silence is not a warning.
 The console shows those warnings under the device status.
 
+## Remote upgrades
+
+`PUT /orgs/{org}/nodes/{id}/upgrade` queues one binary for a node:
+`{version, url, sha256}` (`version` ≤64 characters without whitespace, `url`
+http/https ≤2048, `sha256` 64 hex characters, normalised to lowercase). The
+node view gains an `upgrade` object with the queued version, URL, checksum,
+`status` (`pending`, `downloaded` or `failed`), `detail`, `requested_at` and
+`reported_at`. A pending build is repeated in `GET /control/v2/map` (and
+`upgrade: null` otherwise) until the node reports it, so a node that restarts
+mid-download resumes staging instead of forgetting the request.
+
+`POST /control/v2/report` accepts `upgrade: {version, status, detail?}` where
+`status` is `downloaded` or `failed`; a report for any other version is ignored,
+and either outcome clears the build from the map. Applying the binary is left
+to the node's own restart: the platform never sees or executes the download, so
+a failed or unverified download cannot replace a working executable.
+
+`DELETE /orgs/{org}/nodes/{id}/upgrade` clears the queue and answers 404
+`upgrade_not_found` when there is nothing to cancel. Both writes need the
+`network` role and are audited as `node.upgrade` / `node.upgrade.cancel`. The
+console queues and cancels a build from the node row and shows the reported
+status.
+
+The Rust client (`platform/client`) downloads into `upgrades/<sha256>` beside
+its state file, streams the bytes through SHA-256, removes the `.part` file on
+any mismatch and reports the outcome; the staged file is only ever written
+whole. Nothing in the client replaces its own executable.
+
 ## Device idempotency
 
 Device writes — `POST /control/v2/report`, `POST /control/v2/jobs/{id}` and a

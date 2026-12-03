@@ -55,7 +55,8 @@ export interface Org { id: string; slug: string; name: string; hidden: boolean; 
 export interface Network { id: string; org_id: string; name: string; cidr: string; topology: string; discovery: boolean; created_at: number; members?: NetworkMember[] }
 export interface NetworkMember { id: string; name: string; kind: 'node' | 'terminal'; ip: string }
 export interface DeviceHealth { disk_encrypted?: boolean; firewall?: boolean; os_version?: string; agent_version?: string; uptime?: number }
-export interface NodeInfo { id: string; name: string; status: string; online: boolean; alerted: boolean; last_seen: number | null; os: string; version: string; public_addrs: string[]; tags: string[]; allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; load: number; wg_port: number; owner_user_id: string | null; key_expires_at: number | null; expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
+export interface NodeUpgrade { version: string; url: string; sha256: string; status: 'pending' | 'downloaded' | 'failed'; detail: string | null; requested_at: number; reported_at: number | null }
+export interface NodeInfo { id: string; name: string; status: string; online: boolean; alerted: boolean; last_seen: number | null; os: string; version: string; public_addrs: string[]; tags: string[]; allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; load: number; wg_port: number; owner_user_id: string | null; key_expires_at: number | null; expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[]; upgrade: NodeUpgrade | null }
 export interface NodeTemplateConfig { allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; tags: string[] }
 export interface NodeTemplate { id: string; org_id: string; name: string; config: NodeTemplateConfig; created_at: number }
 export interface FileDrop { id: string; name: string; size: number; sha256: string; content_type: string; target_kind: string; target_id: string | null; uploader_user_id: string; downloads: number; created_at: number; expires_at: number }
@@ -222,6 +223,8 @@ export const api = {
     updateNode: (org: string, id: string, b: Record<string, unknown>) => patch<NodeInfo>(`${o(org)}/nodes/${id}`, b),
     deleteNode: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/nodes/${id}`),
     rotateNode: (org: string, id: string, expires_in?: number) => post<{ device_token: string; key_expires_at: number | null }>(`${o(org)}/nodes/${id}/rotate`, expires_in ? { expires_in } : {}),
+    requestNodeUpgrade: (org: string, id: string, b: { version: string; url: string; sha256: string }) => put<NodeInfo>(`${o(org)}/nodes/${id}/upgrade`, b),
+    cancelNodeUpgrade: (org: string, id: string) => del<NodeInfo>(`${o(org)}/nodes/${id}/upgrade`),
     approveNode: (org: string, id: string, b: { owner_user_id?: string; network_ids?: string[] }) => post<NodeInfo>(`${o(org)}/nodes/${id}/approve`, b),
     joinNode: (org: string, id: string, b: { network_id: string; ip?: string }) => post<{ ip: string }>(`${o(org)}/nodes/${id}/networks`, b),
     leaveNode: (org: string, id: string, network: string) => del<{ ok: boolean }>(`${o(org)}/nodes/${id}/networks/${network}`),

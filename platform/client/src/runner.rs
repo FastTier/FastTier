@@ -7,7 +7,7 @@
 use crate::client::{ControlClient, ControlError, Watch};
 use crate::compile::{Compiled, compile, tag_endpoint};
 use crate::state::State;
-use crate::types::{Job, MapResponse, NetworkMap, Report, Verdict};
+use crate::types::{Job, MapResponse, NetworkMap, Report, UpgradeReport, UpgradeRequest, Verdict};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{collections::{BTreeMap, BTreeSet}, future::Future, path::PathBuf, time::Duration};
@@ -118,6 +118,12 @@ impl Options {
     pub fn new(state_path: PathBuf) -> Self {
         Self { state_path, base_port: 11010, public_host: None, transport: Transport::Sse, wait_secs: 25, poll_every: Duration::from_secs(15), report_every: Duration::from_secs(60), upgrade_after: Duration::from_secs(300) }
     }
+
+    /// Where staged binaries live: beside the state file, so one profile's
+    /// download never lands in another profile's directory.
+    pub fn upgrade_dir(&self) -> PathBuf {
+        self.state_path.parent().map_or_else(|| PathBuf::from("upgrades"), |dir| dir.join("upgrades"))
+    }
 }
 
 pub struct Runner<A: Applier> {
@@ -140,6 +146,10 @@ pub struct Runner<A: Applier> {
     idle: bool,
     /// Jobs already attempted, so a poll before the report lands does not run them twice.
     attempted: BTreeSet<String>,
+    /// Builds already staged or failed in this process, keyed by version and checksum.
+    upgrade_attempted: BTreeSet<String>,
+    /// A staging outcome the platform has not acknowledged yet.
+    pending_upgrade: Option<UpgradeReport>,
 }
 
 fn port_is_free(port: u16) -> bool {
@@ -150,7 +160,7 @@ impl<A: Applier> Runner<A> {
     pub fn new(state: State, options: Options, applier: A) -> Result<Self> {
         let client = ControlClient::new(&state.control_url, Some(state.device_token.clone()))?;
         let transport = options.transport;
-        Ok(Self { client, state, options, applier, running: BTreeMap::new(), instance_network: BTreeMap::new(), baselines: BTreeMap::new(), pending: BTreeMap::new(), blocked: false, networks: Vec::new(), revision: None, transport, upgrade_at: None, last_report: None, failures: 0, idle: false, attempted: BTreeSet::new() })
+        Ok(Self { client, state, options, applier, running: BTreeMap::new(), instance_network: BTreeMap::new(), baselines: BTreeMap::new(), pending: BTreeMap::new(), blocked: false, networks: Vec::new(), revision: None, transport, upgrade_at: None, last_report: None, failures: 0, idle: false, attempted: BTreeSet::new(), upgrade_attempted: BTreeSet::new(), pending_upgrade: None })
     }
 
     pub fn transport(&self) -> Transport {
@@ -289,9 +299,37 @@ impl<A: Applier> Runner<A> {
         if !blocked {
             self.run_jobs(&map.networks).await;
         }
+        self.stage_upgrade(map.upgrade.as_ref()).await;
         self.state.save(&self.options.state_path)?;
         self.revision = Some(map.revision);
         Ok(())
+    }
+
+    /// Downloads and verifies a queued binary, then reports the outcome. The
+    /// platform decides when to stop resending it; this node never replaces its
+    /// own executable, so a restart picks the staged file up.
+    async fn stage_upgrade(&mut self, request: Option<&UpgradeRequest>) {
+        let Some(request) = request else { return };
+        if !self.upgrade_attempted.insert(format!("{}:{}", request.version, request.sha256)) {
+            return;
+        }
+        let dir = self.options.upgrade_dir();
+        let outcome = crate::upgrade::download(&request.url, &request.sha256, &dir).await;
+        let report = match outcome {
+            Ok(path) => {
+                tracing::info!(version = %request.version, staged = %path.display(), "staged the queued upgrade");
+                UpgradeReport { version: request.version.clone(), status: "downloaded".into(), detail: Some(format!("staged at {}", path.display())) }
+            }
+            Err(error) => {
+                tracing::warn!(version = %request.version, %error, "staging the queued upgrade failed");
+                UpgradeReport { version: request.version.clone(), status: "failed".into(), detail: Some(format!("{error:#}").chars().take(500).collect()) }
+            }
+        };
+        let body = Report { upgrade: Some(report.clone()), ..Report::default() };
+        if let Err(error) = self.client.report(&body).await {
+            tracing::warn!(version = %request.version, %error, "reporting the upgrade outcome failed; it is sent with the next report");
+            self.pending_upgrade = Some(report);
+        }
     }
 
     /// Runs every queued plugin action once and reports the outcome.
@@ -372,7 +410,7 @@ impl<A: Applier> Runner<A> {
         self.last_report = Some(Instant::now());
         self.collect_usage();
         let public_addrs = self.options.public_host.as_ref().map(|host| self.networks.iter().map(|(id, port)| tag_endpoint(&format!("tcp://{host}:{port}"), id)).collect());
-        let report = Report { public_addrs, version: Some(env!("CARGO_PKG_VERSION").into()), os: Some(std::env::consts::OS.into()), usage: self.usage_payload(), ..Report::default() };
+        let report = Report { public_addrs, version: Some(env!("CARGO_PKG_VERSION").into()), os: Some(std::env::consts::OS.into()), usage: self.usage_payload(), upgrade: self.pending_upgrade.clone(), ..Report::default() };
         match self.client.report(&report).await {
             Err(ControlError::Unauthorized) => Err(ControlError::Unauthorized),
             Err(error) => {
@@ -381,6 +419,7 @@ impl<A: Applier> Runner<A> {
             }
             Ok(answer) => {
                 self.pending.clear();
+                self.pending_upgrade = None;
                 // A verdict that flips between block and allow changes what should run, not the map revision.
                 let blocked = answer.get("limit").and_then(|v| serde_json::from_value::<Verdict>(v.clone()).ok()).is_some_and(|v| v.is_blocked());
                 if blocked != self.blocked {

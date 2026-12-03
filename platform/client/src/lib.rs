@@ -10,6 +10,7 @@ pub mod enroll;
 pub mod runner;
 pub mod state;
 pub mod types;
+pub mod upgrade;
 
 pub use client::{ControlClient, ControlError};
 pub use runner::{Applier, Counters, Options, Plan, Runner, Transport};

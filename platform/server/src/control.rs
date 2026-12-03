@@ -554,6 +554,13 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
             }
             None => Value::Null,
         };
+        response["upgrade"] = Value::Null;
+    } else {
+        // A queued upgrade is sent until the node reports back, so a restart keeps staging it.
+        response["upgrade"] = match (d["upgrade_version"].as_str(), d["upgrade_status"].as_str()) {
+            (Some(version), Some("pending")) => json!({ "version": version, "url": d["upgrade_url"], "sha256": d["upgrade_sha256"] }),
+            _ => Value::Null,
+        };
     }
     ok(response)
 }
@@ -618,9 +625,25 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
                 values.push(snapshot.to_string().into());
                 values.push(now().into());
             }
+            let mut upgrade_changed = false;
+            if let Some(upgrade) = b["upgrade"].as_object() {
+                let version = upgrade.get("version").and_then(Value::as_str).unwrap_or_default();
+                let status = upgrade.get("status").and_then(Value::as_str).unwrap_or_default();
+                // Only the build the platform queued may change its status; a stale report is ignored.
+                if ["downloaded", "failed"].contains(&status) && d["upgrade_version"].as_str() == Some(version) {
+                    let detail = upgrade.get("detail").and_then(Value::as_str).unwrap_or_default().chars().take(500).collect::<String>();
+                    sets.push("upgrade_status = ?");
+                    sets.push("upgrade_detail = ?");
+                    sets.push("upgrade_reported_at = ?");
+                    values.push(status.into());
+                    values.push(detail.into());
+                    values.push(now().into());
+                    upgrade_changed = true;
+                }
+            }
             values.push(s(d, "id").into());
             run(&app.pool, &format!("UPDATE nodes SET {} WHERE id = ?", sets.join(", ")), values).await?;
-            if addrs_changed || wg_changed {
+            if addrs_changed || wg_changed || upgrade_changed {
                 bump(&app, s(d, "org_id")).await?;
             }
         } else {

@@ -5,7 +5,7 @@
 use axum::{
     Json, Router,
     extract::DefaultBodyLimit,
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
 };
 use serde_json::{Value, json};
 use sqlx::{
@@ -72,6 +72,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0025_device_nonces.sql", include_str!("../../migrations/0025_device_nonces.sql")),
     ("0026_temporary_devices.sql", include_str!("../../migrations/0026_temporary_devices.sql")),
     ("0027_webhook_payload.sql", include_str!("../../migrations/0027_webhook_payload.sql")),
+    ("0028_node_upgrade.sql", include_str!("../../migrations/0028_node_upgrade.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -187,6 +188,7 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/nodes", get(d::list_nodes))
         .route("/orgs/{org}/nodes/{id}", patch(d::patch_node).delete(d::delete_node))
         .route("/orgs/{org}/nodes/{id}/approve", post(d::approve_node))
+        .route("/orgs/{org}/nodes/{id}/upgrade", put(d::request_upgrade).delete(d::cancel_upgrade))
         .route("/orgs/{org}/nodes/{id}/rotate", post(d::rotate_node))
         .route("/orgs/{org}/nodes/{id}/networks", post(d::join_node))
         .route("/orgs/{org}/nodes/{id}/networks/{network}", delete(d::leave_node))

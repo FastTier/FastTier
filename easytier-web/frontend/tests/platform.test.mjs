@@ -487,6 +487,57 @@ test('a user adds a WireGuard terminal and receives a scannable config', async (
     assert.equal(updated.nodes.find(n => n.name === 'wg-edge').wg_port, 51900);
 });
 
+test('an admin queues a node upgrade and the node reports it staged', async () => {
+    const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
+    const call = async (method, path, body) => {
+        const response = await fetch(`${base}/api/platform/v1${path}`, {
+            method,
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        assert.ok(response.ok, `${method} ${path} -> ${response.status}`);
+        return response.status === 204 ? null : response.json();
+    };
+    const org = (await call('GET', '/me')).orgs[0].id;
+    const network = (await call('GET', `/orgs/${org}/networks`)).networks[0];
+    const key = await call('POST', `/orgs/${org}/join-keys`, { label: 'upgrade', network_ids: [network.id], max_uses: 1 });
+    const node = await call('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'upgrade-edge' });
+
+    await page.goto(`${base}/#/p/nodes`);
+    await page.reload();
+    const row = page.locator('tr', { hasText: 'upgrade-edge' });
+    await row.waitFor();
+    await row.locator('[data-testid=upgrade-node]').click();
+    const dialog = page.getByRole('dialog');
+    await dialog.locator('[data-testid=upgrade-version]').fill('4.0.0');
+    await dialog.locator('[data-testid=upgrade-url]').fill('https://downloads.example.com/easytier-4.0.0.exe');
+    await dialog.locator('[data-testid=upgrade-sha256]').fill('ab'.repeat(32));
+    await dialog.locator('[data-testid=upgrade-save]').click();
+    await dialog.waitFor({ state: 'hidden' });
+    const status = row.locator('[data-testid=node-upgrade-status]');
+    await status.waitFor();
+    assert.match(await status.innerText(), /4\.0\.0 .*Queued/);
+    await shot('node-upgrade');
+
+    const map = await (await fetch(`${base}/api/platform/v1/control/v2/map`, { headers: { authorization: `Bearer ${node.device_token}` } })).json();
+    assert.deepEqual(map.upgrade, { version: '4.0.0', url: 'https://downloads.example.com/easytier-4.0.0.exe', sha256: 'ab'.repeat(32) });
+    const report = await fetch(`${base}/api/platform/v1/control/v2/report`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${node.device_token}` },
+        body: JSON.stringify({ upgrade: { version: '4.0.0', status: 'downloaded', detail: 'staged in the browser test' } }),
+    });
+    assert.ok(report.ok, `report -> ${report.status}`);
+
+    await page.reload();
+    await row.locator('[data-testid=node-upgrade-status]').getByText(/Staged/).waitFor();
+    await row.locator('[data-testid=upgrade-cancel]').click();
+    await page.locator('.p-confirmdialog').getByRole('button', { name: 'Delete' }).click();
+    await row.locator('[data-testid=node-upgrade-status]').waitFor({ state: 'detached' });
+    const after = await call('GET', `/orgs/${org}/nodes`);
+    assert.equal(after.nodes.find(item => item.id === node.device_id).upgrade, null);
+    await call('DELETE', `/orgs/${org}/nodes/${node.device_id}`);
+});
+
 test('an admin publishes a service through a node with a port forward', async () => {
     const api = async (method, path, body, token) => {
         const response = await fetch(`${base}/api/platform/v1${path}`, {
