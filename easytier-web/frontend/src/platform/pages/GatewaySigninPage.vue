@@ -5,7 +5,6 @@
 import { onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import Button from 'primevue/button';
-import Toast from 'primevue/toast';
 import { ApiError, api } from '../api';
 import { session, signOut } from '../session';
 import { tr } from '../i18n';
@@ -58,7 +57,6 @@ onMounted(run);
 
 <template>
     <div class="ft-app ft-auth">
-        <Toast position="bottom-right" />
         <div class="ft-card" style="max-width: 460px">
             <div class="ft-form">
                 <template v-if="problem === 'invalid'">

@@ -4,7 +4,6 @@ import { useRoute, useRouter } from 'vue-router';
 import Button from 'primevue/button';
 import InputText from 'primevue/inputtext';
 import Password from 'primevue/password';
-import Toast from 'primevue/toast';
 import Icon from '../../assets/fasttier.svg';
 import { ApiError, api } from '../api';
 import { refreshSession, startSession } from '../session';
@@ -185,7 +184,6 @@ function cycleMode() {
 
 <template>
     <div class="ft-app ft-auth">
-        <Toast position="bottom-right" />
         <div class="ft-auth-top">
             <Button text rounded :label="locale === 'zh' ? 'EN' : '中'" @click="setLocale(locale === 'zh' ? 'en' : 'zh')" />
             <Button text rounded icon="pi pi-circle-half-fill" aria-label="Colour mode" @click="cycleMode" />

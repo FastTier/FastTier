@@ -4,7 +4,6 @@ import { useRoute, useRouter } from 'vue-router';
 import Button from 'primevue/button';
 import Drawer from 'primevue/drawer';
 import Menu from 'primevue/menu';
-import Toast from 'primevue/toast';
 import ConfirmDialog from 'primevue/confirmdialog';
 import Icon from '../../assets/fasttier.svg';
 import AppearancePanel from './AppearancePanel.vue';
@@ -94,7 +93,6 @@ const initial = computed(() => Array.from(session.user?.display_name || '?')[0]?
 
 <template>
     <div class="ft-app" :class="{ 'is-collapsed': collapsed, 'is-mobile-open': mobileOpen }">
-        <Toast position="bottom-right" />
         <ConfirmDialog />
 
         <aside class="ft-sidebar" aria-label="Primary">
