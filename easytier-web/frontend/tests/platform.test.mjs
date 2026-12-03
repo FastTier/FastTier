@@ -392,6 +392,32 @@ test('an admin wakes a machine through the plugins tab', async () => {
     }
     assert.deepEqual(jobs.map(job => [job.kind, job.action, job.config.mac]), [['wol', 'wake', 'aabbccddee01']]);
 
+    await page.locator('[data-testid=plugin-kind]').click();
+    await page.getByRole('option', { name: 'Printer sharing' }).click();
+    await page.locator('[data-testid=plugin-name]').fill('office-printer');
+    await page.locator('[data-testid=plugin-host]').fill('printer.lan');
+    await page.locator('[data-testid=plugin-protocol]').click();
+    await page.getByRole('option', { name: 'IPP 631' }).click();
+    await page.locator('[data-testid=plugin-add]').click();
+    const printerRow = page.locator('[data-testid=plugin-table] tr', { hasText: 'office-printer' });
+    await printerRow.waitFor({ timeout: 8000 });
+    await printerRow.getByText('printer.lan:631').waitFor();
+    await printerRow.getByText('office-printer._ipp._tcp.local.').waitFor();
+    await shot('plugins');
+
+    await printerRow.locator('[data-testid=plugin-check]').click();
+    await page.getByText('Printer check queued for office-printer.').first().waitFor();
+    let printerJobs = [];
+    for (let i = 0; i < 40 && printerJobs.length === 0; i++) {
+        printerJobs = (await pendingJobs()).filter(job => job.kind === 'printer');
+        if (printerJobs.length === 0) await page.waitForTimeout(100);
+    }
+    assert.deepEqual(printerJobs.map(job => [job.action, job.config.host, job.config.port]), [['check', 'printer.lan', 631]]);
+
+    await printerRow.locator('button').last().click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
+    await printerRow.waitFor({ state: 'detached', timeout: 8000 });
+
     await row.locator('button').last().click();
     await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
     await page.locator('[data-testid=plugin-table]').waitFor({ state: 'detached', timeout: 8000 });

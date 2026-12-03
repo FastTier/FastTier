@@ -97,15 +97,20 @@ impl Applier for ManagerApplier {
         Ok(())
     }
 
-    async fn run_job(&mut self, kind: &str, config: &serde_json::Value) -> Result<String> {
-        match kind {
-            "wol" => {
+    async fn run_job(&mut self, kind: &str, action: &str, config: &serde_json::Value) -> Result<String> {
+        match (kind, action) {
+            ("wol", "wake") => {
                 let mac = config["mac"].as_str().context("the plugin has no MAC address")?;
                 let broadcast = config["broadcast"].as_str().unwrap_or("255.255.255.255");
                 let port = config["port"].as_u64().unwrap_or(9) as u16;
                 wake_on_lan(mac, broadcast, port).await
             }
-            other => anyhow::bail!("plugin kind {other} is not supported by this node"),
+            ("printer", "check") => {
+                let host = config["host"].as_str().context("the printer has no host")?;
+                let port = config["port"].as_u64().unwrap_or(9100) as u16;
+                check_printer(host, port).await
+            }
+            _ => anyhow::bail!("plugin {kind}/{action} is not supported by this node"),
         }
     }
 
@@ -187,6 +192,18 @@ async fn wake_on_lan(mac: &str, broadcast: &str, port: u16) -> Result<String> {
     Ok(format!("woke {mac} via {target}"))
 }
 
+/// Opens the printer's port from this node, which is what a print job needs.
+async fn check_printer(host: &str, port: u16) -> Result<String> {
+    let target = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+    let started = std::time::Instant::now();
+    let stream = tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(&target))
+        .await
+        .map_err(|_| anyhow::anyhow!("{target} did not answer within 3 s"))?
+        .with_context(|| format!("cannot connect to {target}"))?;
+    drop(stream);
+    Ok(format!("{target} accepted a connection in {} ms", started.elapsed().as_millis()))
+}
+
 /// Binds the listener, then serves it and keeps the verification keys current.
 async fn start_gateway(options: GatewayOptions, control_url: &str) -> Result<Arc<Gateway>> {
     let login_url = options.login_url.unwrap_or_else(|| format!("{}/p/gateway", control_url.trim_end_matches('/')));
@@ -256,7 +273,7 @@ pub fn spawn(options: PlatformOptions, manager: Arc<NativeInstanceManager>) -> J
 
 #[cfg(test)]
 mod tests {
-    use super::wake_on_lan;
+    use super::{check_printer, wake_on_lan};
     use std::time::Duration;
 
     #[tokio::test]
@@ -275,5 +292,19 @@ mod tests {
         assert_eq!(&packet[..6], &[0xff; 6]);
         assert_eq!(&packet[6..12], &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
         assert_eq!(&packet[96..102], &packet[6..12]);
+    }
+
+    #[tokio::test]
+    async fn a_printer_check_needs_an_open_port() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let note = check_printer("127.0.0.1", port).await.unwrap();
+        assert!(note.contains("accepted a connection"), "{note}");
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let error = check_printer("127.0.0.1", closed_port).await.unwrap_err();
+        assert!(format!("{error:#}").contains("cannot connect") || format!("{error:#}").contains("did not answer"), "{error:#}");
     }
 }

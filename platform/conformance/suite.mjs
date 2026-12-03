@@ -628,6 +628,49 @@ describe("plugins (WOL)", () => {
   });
 });
 
+describe("plugins (printer)", () => {
+  const base = () => `/orgs/${state.org}/networks/${state.net}/plugins`;
+  const printer = (extra = {}) => ({ node_id: state.nodeA.device_id, kind: "printer", name: "office-printer", config: { host: "192.168.1.20" }, ...extra });
+
+  it("validates the printer config", async () => {
+    await fails("POST", base(), { token: state.bob, body: printer({ config: { host: "a b" } }) }, 400, "invalid_host");
+    await fails("POST", base(), { token: state.bob, body: printer({ config: { host: "p.lan", protocol: "lpd" } }) }, 400, "invalid_protocol");
+    await fails("POST", base(), { token: state.bob, body: printer({ config: { host: "p.lan", port: 70000 } }) }, 400, "invalid_request");
+    await fails("POST", base(), { token: state.bob, body: printer({ config: { host: "p.lan", display_name: "x".repeat(64) } }) }, 400, "invalid_display_name");
+  });
+
+  it("publishes DNS-SD records and queues a check", async () => {
+    const created = await ok(
+      "POST",
+      base(),
+      { token: state.bob, body: printer({ config: { host: "printer.lan", protocol: "ipp", display_name: "Office Printer" } }) },
+      201,
+    );
+    const listed = await ok("GET", base(), { token: state.bob });
+    const row = listed.plugins.find((plugin) => plugin.id === created.id);
+    assert.equal(row.config.port, 631);
+    assert.equal(row.dns_sd.service, "_ipp._tcp");
+    assert.equal(row.dns_sd.fqdn, "Office Printer._ipp._tcp.local.");
+    assert.equal(row.dns_sd.srv.target, "printer.lan.local.");
+    assert.deepEqual(row.dns_sd.txt, ["txtvers=1", "ty=Office Printer"]);
+
+    const map = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    const seen = map.networks[0].plugins.find((plugin) => plugin.id === created.id);
+    assert.deepEqual(seen.config, { host: "printer.lan", protocol: "ipp", port: 631, display_name: "Office Printer" });
+
+    const job = await ok("POST", `${base()}/${created.id}/run`, { token: state.bob, body: {} });
+    assert.equal(job.status, "pending");
+    const pending = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    const queued = pending.networks[0].jobs.find((item) => item.id === job.id);
+    assert.deepEqual([queued.kind, queued.action, queued.config.host], ["printer", "check", "printer.lan"]);
+    await fails("POST", `${base()}/${created.id}/run`, { token: state.bob, body: { action: "wake" } }, 400, "invalid_action");
+    await ok("POST", `/control/v2/jobs/${job.id}`, { token: state.nodeA.device_token, body: { status: "failed", detail: "cannot connect to printer.lan:631" } });
+    await fails("POST", `/control/v2/jobs/${job.id}`, { token: state.nodeA.device_token, body: { status: "done" } }, 409, "job_finished");
+
+    await ok("DELETE", `${base()}/${created.id}`, { token: state.bob });
+  });
+});
+
 describe("pending approval and device replacement", () => {
   it("only allows pending enrollment when the organization enables it", async () => {
     await fails("POST", "/control/v2/enroll", { body: { kind: "node", method: "pending", org_id: state.org, name: "lab-pc" } }, 403, "pending_disabled");

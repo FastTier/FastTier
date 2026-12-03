@@ -63,7 +63,9 @@ export interface Forward { id: string; node_id: string; proto: 'tcp' | 'udp'; pu
 export interface AppPolicy { require: 'public' | 'login' | 'org' | 'rules'; roles: string[]; emails: string[]; email_domains: string[] }
 export interface GatewayApp { id: string; network_id: string; node_id: string; host: string; scheme: 'http' | 'https'; target_ip: string; target_port: number; label: string; policy: AppPolicy; enabled: boolean; created_at: number }
 export interface ApiToken { id: string; name: string; prefix: string; expires_at: number | null; created_at: number; last_used_at: number | null }
-export interface Plugin { id: string; network_id: string; node_id: string; kind: string; name: string; config: { mac: string; broadcast?: string; port?: number }; enabled: boolean; created_at: number }
+export interface PluginConfig { mac?: string; broadcast?: string; port?: number; host?: string; protocol?: 'raw' | 'ipp'; display_name?: string }
+export interface DnsSd { service: string; instance: string; ptr: string; fqdn: string; srv: { target: string; port: number }; txt: string[] }
+export interface Plugin { id: string; network_id: string; node_id: string; kind: 'wol' | 'printer'; name: string; config: PluginConfig; enabled: boolean; created_at: number; dns_sd: DnsSd | null }
 export interface DnsRecord { id: string; name: string; type: string; value: string; ttl: number }
 export interface JoinKey { id: string; label: string; network_ids: string[]; tags: string[]; max_uses: number | null; used_count: number; expires_at: number | null; created_at: number }
 export interface AuditLog { id: string; actor_user_id: string | null; action: string; target_kind: string; target_id: string; detail: Record<string, unknown>; created_at: number }

@@ -43,6 +43,24 @@ in `domain/`, so both backends agree.
 authenticates like a session token on every endpoint but cannot be logged out;
 `DELETE /auth/tokens/{id}` revokes it.
 
+## Plugins
+
+A plugin belongs to one network and one node. The console queues an action, the
+node picks the job up from its network map, runs it and reports the outcome to
+`POST /control/v2/jobs/{id}`. `domain/plugins.rs` validates every config and
+builds the records, so both backends accept the same requests and show the same
+strings.
+
+| Kind | Config | Action | What the node does |
+|---|---|---|---|
+| `wol` | `{mac, broadcast?, port?}` | `wake` | Sends the magic packet to `<broadcast>:<port>` (default `255.255.255.255:9`). |
+| `printer` | `{host, protocol?: raw \| ipp, port?, display_name?}` | `check` | Opens `host:port` (default `9100` raw, `631` IPP) and reports how long it took. |
+
+A printer also carries the DNS-SD records that publish it — `_pdl-datastream._tcp`
+for raw, `_ipp._tcp` for IPP, with the pointer, service, target and TXT strings in
+`dns_sd`. The console shows the fully qualified instance name next to the
+address, so it can be copied into a LAN discovery service.
+
 ## Access gateway
 
 An application published on a network is served by the node named as its

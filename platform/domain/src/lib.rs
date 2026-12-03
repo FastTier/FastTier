@@ -12,6 +12,7 @@ pub mod jwt;
 pub mod totp;
 pub mod limits;
 pub mod payments;
+pub mod plugins;
 pub mod pricing;
 pub mod scheduler;
 pub mod wg;

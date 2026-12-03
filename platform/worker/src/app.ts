@@ -889,24 +889,28 @@ export function createApp(deps: Deps) {
     return c.json({ ok: true });
   });
 
-  const macAddress = (text: string) => {
-    const digits = text.replace(/[:.-]/g, "");
-    return /^[0-9a-f]{12}$/i.test(digits) ? digits.toLowerCase() : null;
+  // The same rules run in the Rust backend through the shared domain build.
+  const pluginConfig = (kind: string, name: string, config: any) => {
+    const result = domain.call<any>("plugins.config", { kind, name, config });
+    if ("error" in result) {
+      const [code, ...rest] = String(result.error).split(": ");
+      throw bad(code, rest.join(": "));
+    }
+    return result.ok;
   };
-  const pluginConfig = (kind: string, config: any) => {
-    if (kind !== "wol") throw bad("invalid_kind");
-    const mac = macAddress(str(config, "mac", { required: true, max: 64 })!);
-    if (!mac) throw bad("invalid_mac");
-    const broadcast = str(config, "broadcast", { max: 64 }) ?? "255.255.255.255";
-    if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(broadcast) || broadcast.split(".").some((part) => Number(part) > 255)) throw bad("invalid_request", "broadcast must be an IPv4 address");
-    const port = typeof config?.port === "number" ? config.port : 9;
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw bad("invalid_request", "port");
-    return { mac, broadcast, port };
+  const pluginAction = (kind: string) => (kind === "wol" ? "wake" : kind === "printer" ? "check" : null);
+  const pluginView = (r: any) => {
+    const config = json(r.config, {});
+    let dnsSd: any = null;
+    if (r.kind === "printer" && typeof config.display_name === "string") {
+      const record = domain.call<any>("plugins.dns_sd", { name: config.display_name, protocol: config.protocol, host: config.host, port: config.port });
+      if (!("error" in record)) dnsSd = record.ok;
+    }
+    return {
+      id: r.id, network_id: r.network_id, node_id: r.node_id, kind: r.kind, name: r.name,
+      config, enabled: !!r.enabled, created_at: r.created_at, dns_sd: dnsSd,
+    };
   };
-  const pluginView = (r: any) => ({
-    id: r.id, network_id: r.network_id, node_id: r.node_id, kind: r.kind, name: r.name,
-    config: json(r.config, {}), enabled: !!r.enabled, created_at: r.created_at,
-  });
 
   api.get("/orgs/:org/networks/:id/plugins", async (c) => {
     const { org } = await orgAccess(c, c.req.param("org"));
@@ -920,13 +924,13 @@ export function createApp(deps: Deps) {
     const network = await getNetwork(org.id, c.req.param("id"));
     const body = await c.req.json().catch(() => ({}));
     const kind = str(body, "kind", { required: true, max: 32 })!;
-    if (kind !== "wol") throw bad("invalid_kind");
+    if (kind !== "wol" && kind !== "printer") throw bad("invalid_kind");
     const name = str(body, "name", { required: true, max: 120 })!;
     const nodeId = str(body, "node_id", { required: true, max: 64 })!;
     if (!(await one(db, "SELECT 1 FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.node_id = ? AND x.network_id = ? AND n.org_id = ?", nodeId, network.id, org.id))) {
       throw bad("node_not_in_network");
     }
-    const config = pluginConfig(kind, body?.config);
+    const config = pluginConfig(kind, name, body?.config);
     if (await one(db, "SELECT 1 FROM plugins WHERE network_id = ? AND name = ?", network.id, name)) throw new HttpError(409, "name_in_use");
     const pluginId = uuid();
     await exec(
@@ -971,8 +975,8 @@ export function createApp(deps: Deps) {
     if (!row) throw notFound();
     if (!row.enabled) throw bad("plugin_disabled");
     const body = await c.req.json().catch(() => ({}));
-    const action = str(body, "action", { max: 32 }) ?? (row.kind === "wol" ? "wake" : "run");
-    if (action !== "wake") throw bad("invalid_action");
+    const action = str(body, "action", { max: 32 }) ?? pluginAction(row.kind) ?? "run";
+    if (action !== pluginAction(row.kind)) throw bad("invalid_action");
     const jobId = uuid();
     await exec(db, "INSERT INTO plugin_jobs (id, org_id, plugin_id, action, status, created_at) VALUES (?,?,?,?,'pending',?)", jobId, org.id, row.id, action, now());
     await bump(org.id);

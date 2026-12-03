@@ -1,5 +1,6 @@
-//! Plugins: small actions a node runs on the platform's behalf. The first kind,
-//! `wol`, wakes a machine on the node's LAN with a magic packet.
+//! Plugins: small actions a node runs on the platform's behalf. `wol` wakes a
+//! machine on the node's LAN, `printer` shares a LAN printer and publishes its
+//! DNS-SD records.
 //!
 //! The console queues a job; the node receives it in its network map and posts
 //! the outcome to `/control/v2/jobs/{id}`.
@@ -9,41 +10,41 @@ use axum::{
     extract::{Path, State},
     http::HeaderMap,
 };
+use fasttier_platform_domain::plugins::{KINDS, action_allowed, default_action};
 use serde_json::{Value, json};
 
 use crate::{App, access::*, control::device_auth, networks::get_network, p, util::*};
 
-const KINDS: &[&str] = &["wol"];
-const ACTIONS: &[&str] = &["wake"];
-
 fn view(row: &Value) -> Value {
+    let config = json_col(row, "config");
+    let mut dns_sd = Value::Null;
+    if s(row, "kind") == "printer" {
+        if let Some(name) = config["display_name"].as_str() {
+            let request = json!({
+                "name": name, "protocol": config["protocol"], "host": config["host"], "port": config["port"],
+            });
+            dns_sd = call_domain("plugins.dns_sd", request).unwrap_or(Value::Null);
+        }
+    }
     json!({
         "id": row["id"], "network_id": row["network_id"], "node_id": row["node_id"], "kind": row["kind"],
-        "name": row["name"], "config": json_col(row, "config"), "enabled": i(row, "enabled") != 0,
-        "created_at": row["created_at"],
+        "name": row["name"], "config": config, "enabled": i(row, "enabled") != 0,
+        "created_at": row["created_at"], "dns_sd": dns_sd,
     })
 }
 
-/// A MAC address as twelve hex digits, whatever the separators.
-pub fn mac(text: &str) -> Option<String> {
-    let digits: String = text.chars().filter(|c| *c != ':' && *c != '-' && *c != '.').collect();
-    (digits.len() == 12 && digits.chars().all(|c| c.is_ascii_hexdigit())).then(|| digits.to_ascii_lowercase())
-}
-
-fn config_of(kind: &str, b: &Value) -> Res<Value> {
-    if kind != "wol" {
-        return Err(bad("invalid_kind"));
+/// Validates and normalises the config through the shared domain rules.
+fn config_of(kind: &str, name: &str, config: &Value) -> Res<Value> {
+    let request = json!({ "kind": kind, "name": name, "config": config });
+    let out: Value = serde_json::from_str(&fasttier_platform_domain::dispatch("plugins.config", &request.to_string()))
+        .map_err(|_| bad("invalid_request"))?;
+    match out.get("error").and_then(Value::as_str) {
+        None => Ok(out["ok"].clone()),
+        Some(error) => {
+            let (code, message) = error.split_once(": ").unwrap_or((error, error));
+            Err(bad(code).msg(message))
+        }
     }
-    let mac = mac(str_req(b, "mac", 64)?.as_str()).ok_or_else(|| bad("invalid_mac"))?;
-    let broadcast = str_opt(b, "broadcast", 64)?.unwrap_or_else(|| "255.255.255.255".into());
-    if broadcast.parse::<std::net::Ipv4Addr>().is_err() {
-        return Err(bad("invalid_request").msg("broadcast must be an IPv4 address"));
-    }
-    let port = b["port"].as_i64().unwrap_or(9);
-    if !(1..=65535).contains(&port) {
-        return Err(bad("invalid_request").msg("port"));
-    }
-    Ok(json!({ "mac": mac, "broadcast": broadcast, "port": port }))
 }
 
 pub async fn list_plugins(State(app): State<App>, headers: HeaderMap, Path((org, id)): Path<(String, String)>) -> Out {
@@ -69,7 +70,7 @@ pub async fn create_plugin(State(app): State<App>, headers: HeaderMap, Path((org
     if !exists(&app.pool, "SELECT 1 FROM node_networks x JOIN nodes n ON n.id = x.node_id WHERE x.node_id = ? AND x.network_id = ? AND n.org_id = ?", p![&node_id, &id, &org_id]).await? {
         return Err(bad("node_not_in_network"));
     }
-    let config = config_of(&kind, &b["config"])?;
+    let config = config_of(&kind, &name, &b["config"])?;
     if exists(&app.pool, "SELECT 1 FROM plugins WHERE network_id = ? AND name = ?", p![&id, &name]).await? {
         return Err(conflict("name_in_use"));
     }
@@ -125,8 +126,9 @@ pub async fn run_plugin(State(app): State<App>, headers: HeaderMap, Path((org, i
         return Err(bad("plugin_disabled"));
     }
     let b = body(&bytes);
-    let action = str_opt(&b, "action", 32)?.unwrap_or_else(|| if s(&row, "kind") == "wol" { "wake".into() } else { "run".into() });
-    if !ACTIONS.contains(&action.as_str()) {
+    let kind = s(&row, "kind");
+    let action = str_opt(&b, "action", 32)?.unwrap_or_else(|| default_action(kind).unwrap_or("run").to_string());
+    if !action_allowed(kind, &action) {
         return Err(bad("invalid_action"));
     }
     let job_id = uuid();

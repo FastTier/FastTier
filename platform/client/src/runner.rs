@@ -77,7 +77,7 @@ pub trait Applier {
 
     /// Runs a plugin action the platform queued for this node; the text is
     /// reported back as the job's detail.
-    async fn run_job(&mut self, kind: &str, _config: &Value) -> Result<String> {
+    async fn run_job(&mut self, kind: &str, _action: &str, _config: &Value) -> Result<String> {
         anyhow::bail!("plugin kind {kind} is not supported by this node")
     }
 
@@ -299,7 +299,7 @@ impl<A: Applier> Runner<A> {
         let jobs: Vec<Job> = networks.iter().flat_map(|network| network.jobs.iter().cloned()).filter(|job| !self.attempted.contains(&job.id)).collect();
         for job in jobs {
             self.attempted.insert(job.id.clone());
-            let outcome = self.applier.run_job(&job.kind, &job.config).await;
+            let outcome = self.applier.run_job(&job.kind, &job.action, &job.config).await;
             let (status, detail) = match outcome {
                 Ok(detail) => ("done", detail),
                 Err(error) => ("failed", format!("{error:#}")),

@@ -21,9 +21,9 @@ impl Applier for Recorder {
         Ok(())
     }
 
-    async fn run_job(&mut self, kind: &str, config: &Value) -> Result<String> {
-        self.3.lock().unwrap().push((kind.to_string(), config["mac"].as_str().unwrap_or_default().to_string()));
-        Ok(format!("ran {kind}"))
+    async fn run_job(&mut self, kind: &str, action: &str, _config: &Value) -> Result<String> {
+        self.3.lock().unwrap().push((kind.to_string(), action.to_string()));
+        Ok(format!("ran {kind}/{action}"))
     }
 
     fn publish(&mut self, networks: &[NetworkMap]) {
@@ -338,7 +338,7 @@ async fn plugin_actions_run_once_and_are_reported_back() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(recorder.3.lock().unwrap().as_slice(), [("wol".to_string(), "aabbccddee01".to_string())]);
+    assert_eq!(recorder.3.lock().unwrap().as_slice(), [("wol".to_string(), "wake".to_string())]);
 
     let me = ControlClient::new(&fx.url, Some(state.device_token.clone())).unwrap();
     let mut jobs = 1;
