@@ -274,6 +274,35 @@ test('an admin rebrands the console with a custom name', async () => {
     await shot('admin-branding');
 });
 
+test('an admin issues a SCIM token and the provider provisions a user', async () => {
+    const token = `scim-ui-token-${suffix}`;
+    const email = `scim.${suffix}@example.com`;
+    await page.locator('[data-nav=p-admin]').click();
+    await page.locator('[data-testid=scim-token]').fill(token);
+    await page.locator('[data-testid=scim-save]').click();
+    await page.waitForFunction(() => document.querySelector('[data-testid=scim-token]')?.value === '********', undefined, { timeout: 5000 });
+    await shot('admin-scim');
+
+    const scim = async (method, path, body) => {
+        const response = await fetch(`${base}/api/platform/v1/scim/v2${path}`, {
+            method,
+            headers: { 'content-type': 'application/scim+json', authorization: `Bearer ${token}` },
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        return { status: response.status, data: response.status === 204 ? null : await response.json() };
+    };
+    assert.equal((await fetch(`${base}/api/platform/v1/scim/v2/Users`)).status, 401);
+    const created = await scim('POST', '/Users', { userName: email, name: { formatted: 'SCIM Visitor' } });
+    assert.equal(created.status, 201);
+    assert.equal(created.data.active, true);
+    const listed = await scim('GET', `/Users?filter=${encodeURIComponent(`userName eq "${email.toUpperCase()}"`)}`);
+    assert.equal(listed.data.totalResults, 1);
+    assert.equal(listed.data.Resources[0].id, created.data.id);
+    assert.equal((await scim('DELETE', `/Users/${created.data.id}`)).status, 204);
+    const gone = await scim('GET', `/Users/${created.data.id}`);
+    assert.deepEqual([gone.status, gone.data.active], [200, false]);
+});
+
 test('a user adds a WireGuard terminal and receives a scannable config', async () => {
     const api = async (method, path, body, token) => {
         const response = await fetch(`${base}/api/platform/v1${path}`, {

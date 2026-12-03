@@ -30,6 +30,7 @@ const passkey = ref({ rp_id: '', rp_name: '', origin: '' });
 const alerts = ref({ seconds: 0 });
 const patrolSummary = ref('');
 const identity = ref({ name: '', logo: '' });
+const scim = ref({ token: '' });
 const smsMessages = ref<SmsMessage[]>([]);
 const messages = ref<MailMessage[]>([]);
 const orgRows = ref<AdminOrg[]>([]);
@@ -99,6 +100,7 @@ async function load() {
         };
         alerts.value = { seconds: Number(s.settings.alert_offline_seconds ?? 0) || 0 };
         identity.value = { name: s.settings.brand_name ?? '', logo: s.settings.brand_logo_url ?? '' };
+        scim.value = { token: s.settings.scim_token ?? '' };
     } catch (error) { notify.fail(error); } finally { ready.value = true; }
     void loadDirectory();
 }
@@ -225,6 +227,14 @@ async function saveBranding() {
         notify.ok(tr('common.saved'));
         await load();
         await loadBranding();
+    } catch (error) { notify.fail(error); }
+}
+
+async function saveScim() {
+    try {
+        if (scim.value.token && scim.value.token !== MASK) await api.saveSetting('scim_token', scim.value.token.trim());
+        notify.ok(tr('common.saved'));
+        await load();
     } catch (error) { notify.fail(error); }
 }
 
@@ -423,6 +433,15 @@ function removeCode(code: RedeemCode) {
                 <div class="ft-field"><label>{{ tr('brand.logo') }}</label><InputText v-model="identity.logo" placeholder="https://cdn.example.com/logo.svg" data-testid="brand-logo" /></div>
                 <small class="ft-muted">{{ tr('brand.hint') }}</small>
                 <div class="ft-row" style="justify-content: flex-end"><Button type="submit" :label="tr('common.save')" data-testid="brand-save" /></div>
+            </form>
+        </section>
+
+        <section class="ft-card">
+            <h2>{{ tr('scim.title') }}</h2>
+            <form class="ft-form" style="max-width: 560px" @submit.prevent="saveScim">
+                <div class="ft-field"><label>{{ tr('scim.token') }}</label><InputText v-model="scim.token" type="password" autocomplete="new-password" :disabled="!ready" data-testid="scim-token" /></div>
+                <small class="ft-muted">{{ tr('scim.hint') }}</small>
+                <div class="ft-row" style="justify-content: flex-end"><Button type="submit" :label="tr('common.save')" :disabled="!ready" data-testid="scim-save" /></div>
             </form>
         </section>
 

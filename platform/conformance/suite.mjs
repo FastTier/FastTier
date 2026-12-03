@@ -1365,6 +1365,64 @@ describe("white-label branding", () => {
   });
 });
 
+describe("SCIM provisioning", () => {
+  const token = "scim-test-token-1234";
+  const auth = { authorization: `Bearer ${token}` };
+  const scim = async (method, path, body, headers = auth) => {
+    const response = await fetch(`${P}/scim/v2${path}`, {
+      method,
+      headers: { ...(body === undefined ? {} : { "content-type": "application/scim+json" }), ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await response.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    return { status: response.status, data };
+  };
+  let userId;
+
+  it("stays closed until the super admin issues a token", async () => {
+    assert.equal((await scim("GET", "/Users")).status, 401);
+    assert.equal((await scim("GET", "/Users", undefined, { authorization: "Bearer nope" })).status, 401);
+    await fails("PUT", "/admin/settings", { token: state.bob, body: { key: "scim_token", value: token } }, 403);
+    await fails("PUT", "/admin/settings", { token: state.admin, body: { key: "scim_token", value: "short" } }, 400);
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "scim_token", value: token } });
+    assert.equal((await ok("GET", "/admin/settings", { token: state.admin })).settings.scim_token, "********");
+
+    const config = await scim("GET", "/ServiceProviderConfig");
+    assert.deepEqual([config.status, config.data.patch.supported, config.data.authenticationSchemes[0].type], [200, true, "oauthbearertoken"]);
+  });
+
+  it("creates, filters, disables and deprovisions a user", async () => {
+    const created = await scim("POST", "/Users", { schemas: ["urn:ietf:params:scim:schemas:core:2.0:User"], userName: "Scim.User@Example.com", name: { formatted: "Scim User" }, active: true });
+    assert.equal(created.status, 201, JSON.stringify(created.data));
+    userId = created.data.id;
+    assert.deepEqual([created.data.userName, created.data.displayName, created.data.active], ["scim.user@example.com", "Scim User", true]);
+    assert.equal((await scim("POST", "/Users", { userName: "scim.user@example.com" })).status, 409);
+    assert.equal((await scim("POST", "/Users", { userName: "not-an-email" })).status, 400);
+    assert.equal((await scim("POST", "/Users", {})).status, 400);
+
+    const filtered = await scim("GET", `/Users?filter=${encodeURIComponent('userName eq "SCIM.USER@example.com"')}`);
+    assert.deepEqual([filtered.data.totalResults, filtered.data.Resources.map((user) => user.id)], [1, [userId]]);
+    assert.equal((await scim("GET", `/Users?filter=${encodeURIComponent('emails.value co "x"')}`)).status, 400);
+    assert.equal((await scim("GET", "/Users?startIndex=0")).status, 400);
+    assert.equal((await scim("GET", `/Users/${userId}`)).data.userName, "scim.user@example.com");
+    assert.equal((await scim("GET", "/Users/missing")).status, 404);
+
+    const disabled = await scim("PATCH", `/Users/${userId}`, { Operations: [{ op: "replace", path: "active", value: false }] });
+    assert.deepEqual([disabled.status, disabled.data.active], [200, false]);
+    await fails("POST", "/auth/login", { body: { identifier: "scim.user@example.com", password: "whatever-pass" } }, 401);
+    assert.equal((await scim("PATCH", `/Users/${userId}`, { Operations: [{ op: "replace", value: { active: true, name: { formatted: "Renamed" } } }] })).data.displayName, "Renamed");
+    assert.equal((await scim("PATCH", `/Users/${userId}`, { Operations: [{ op: "remove", path: "active" }] })).status, 400);
+    assert.equal((await scim("PATCH", "/Users/missing", { Operations: [{ op: "replace", path: "active", value: true }] })).status, 404);
+
+    assert.equal((await scim("DELETE", `/Users/${userId}`)).status, 204);
+    assert.equal((await scim("GET", `/Users/${userId}`)).data.active, false);
+    await ok("PUT", "/admin/settings", { token: state.admin, body: { key: "scim_token", value: "scim-test-token-5678" } });
+    assert.equal((await scim("GET", "/Users")).status, 401, "the rotated token retires the old one");
+  });
+});
+
 describe("temporary access grants (JIT)", () => {
   const base = () => `/orgs/${state.org}/networks/${state.net}/apps`;
   const app = (extra = {}) => ({

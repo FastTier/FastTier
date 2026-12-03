@@ -28,6 +28,7 @@ mod limits;
 mod networks;
 mod oidc;
 mod passkey;
+mod scim;
 mod webhooks;
 pub mod util;
 
@@ -187,6 +188,9 @@ pub fn router(app: App) -> Router {
         .route("/admin/users/{id}", patch(directory::patch_user))
         .route("/admin/orders", get(directory::orders))
         .route("/admin/products/{id}", patch(bil::patch_product))
+        .route("/scim/v2/ServiceProviderConfig", get(scim::config))
+        .route("/scim/v2/Users", get(scim::list_users).post(scim::create_user))
+        .route("/scim/v2/Users/{id}", get(scim::get_user).patch(scim::patch_user).delete(scim::delete_user))
         .route("/admin/settings", get(bil::get_settings).put(bil::put_setting))
         .route("/admin/alerts/patrol", post(alerts::patrol))
         .route("/admin/orgs/{org}/wallet", post(bil::adjust_wallet))

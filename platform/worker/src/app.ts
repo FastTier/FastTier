@@ -2053,8 +2053,8 @@ export function createApp(deps: Deps) {
   });
 
   // ----------------------------------------------------------------- billing
-  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url", "passkey_rp_id", "passkey_rp_name", "passkey_origin", "stripe_secret", "stripe_webhook_secret", "stripe_base_url", "stripe_currency", "alert_offline_seconds", "brand_name", "brand_logo_url"];
-  const SECRET_SETTINGS = ["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token", "turnstile_secret", "stripe_secret", "stripe_webhook_secret"];
+  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label", "sms_provider", "sms_webhook_url", "sms_webhook_token", "captcha_provider", "turnstile_site_key", "turnstile_secret", "turnstile_verify_url", "turnstile_script_url", "passkey_rp_id", "passkey_rp_name", "passkey_origin", "stripe_secret", "stripe_webhook_secret", "stripe_base_url", "stripe_currency", "alert_offline_seconds", "brand_name", "brand_logo_url", "scim_token"];
+  const SECRET_SETTINGS = ["epay_key", "resend_key", "oidc_client_secret", "sms_webhook_token", "turnstile_secret", "stripe_secret", "stripe_webhook_secret", "scim_token"];
   const MASK = "********";
   const cents = (value: unknown, key: string, min = 0) => {
     if (!Number.isInteger(value) || (value as number) < min || (value as number) > 10 ** 12) throw bad("invalid_request", `${key} must be an integer >= ${min}`);
@@ -2498,6 +2498,7 @@ export function createApp(deps: Deps) {
     if (key === "alert_offline_seconds" && (!/^\d+$/.test(value) || Number(value) > 86400)) throw bad("invalid_request", "value must be seconds between 0 and 86400");
     if (key === "brand_name" && [...value].length > 40) throw bad("invalid_request", "value must be at most 40 characters");
     if (key === "brand_logo_url" && !/^https?:\/\/[^\s/]+[^\s]*$/.test(value)) throw bad("invalid_request", "value must be an http(s) URL");
+    if (key === "scim_token" && value.length < 16) throw bad("invalid_request", "value must be at least 16 characters");
     const secret = SECRET_SETTINGS.includes(key);
     await exec(db, "INSERT INTO settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value);
     await audit(null, user.id, "setting.update", "setting", key, secret ? {} : { value });
@@ -2550,6 +2551,149 @@ export function createApp(deps: Deps) {
       }
     }
     return c.json({ threshold_seconds: seconds, offline, recovered });
+  });
+
+  // ------------------------------------------------------------------- scim
+  const SCIM_USER = "urn:ietf:params:scim:schemas:core:2.0:User";
+  const SCIM_LIST = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
+  const SCIM_ERROR = "urn:ietf:params:scim:api:messages:2.0:Error";
+  const SCIM_MAX = 200;
+  const scimFail = (c: any, status: number, detail: string) => c.json({ schemas: [SCIM_ERROR], detail, status }, status);
+  const sameText = (left: string, right: string) => left.length === right.length
+    && [...left].reduce((diff, character, index) => diff | (character.charCodeAt(0) ^ right.charCodeAt(index)), 0) === 0;
+
+  /** Null when the bearer token matches; otherwise the SCIM error to return. */
+  const scimAuthorize = async (c: any) => {
+    const stored = (await setting("scim_token")) ?? "";
+    if (!stored) return scimFail(c, 401, "SCIM provisioning is not configured");
+    const header = c.req.header("authorization") ?? "";
+    const supplied = header.startsWith("Bearer ") ? header.slice(7) : "";
+    if (!sameText(supplied, stored)) return scimFail(c, 401, "invalid SCIM token");
+    return null;
+  };
+
+  const scimResource = (user: any) => ({
+    schemas: [SCIM_USER],
+    id: user.id,
+    userName: user.email || user.username || "",
+    name: { formatted: user.display_name || user.email || "" },
+    displayName: user.display_name || user.email || "",
+    emails: [{ value: user.email ?? "", primary: true }],
+    active: user.status === "active",
+    meta: { resourceType: "User" },
+  });
+
+  api.get("/scim/v2/ServiceProviderConfig", async (c) => {
+    const denied = await scimAuthorize(c);
+    if (denied) return denied;
+    return c.json({
+      schemas: ["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],
+      patch: { supported: true },
+      bulk: { supported: false, maxOperations: 0, maxPayloadSize: 0 },
+      filter: { supported: true, maxResults: SCIM_MAX },
+      changePassword: { supported: false },
+      sort: { supported: false },
+      etag: { supported: false },
+      authenticationSchemes: [{ type: "oauthbearertoken", name: "Bearer token", primary: true }],
+    });
+  });
+
+  api.get("/scim/v2/Users", async (c) => {
+    const denied = await scimAuthorize(c);
+    if (denied) return denied;
+    const filter = (c.req.query("filter") ?? "").trim();
+    let name: string | null = null;
+    if (filter) {
+      const match = /^username\s+eq\s+(.+)$/i.exec(filter);
+      if (!match) return scimFail(c, 400, "only userName eq is supported");
+      name = match[1].trim().replace(/^"|"$/g, "").trim().toLowerCase();
+      if (!name) return scimFail(c, 400, "filter value is empty");
+    }
+    const start = Number(c.req.query("startIndex") ?? 1);
+    const count = Number(c.req.query("count") ?? 100);
+    if (!Number.isInteger(start) || start < 1 || !Number.isInteger(count) || count < 1) return scimFail(c, 400, "startIndex and count must be positive");
+    const limit = Math.min(count, SCIM_MAX);
+    const total = name
+      ? await one<any>(db, "SELECT COUNT(*) AS n FROM users WHERE lower(email) = ? OR lower(username) = ?", name, name)
+      : await one<any>(db, "SELECT COUNT(*) AS n FROM users");
+    const rows = name
+      ? await many<any>(db, "SELECT * FROM users WHERE lower(email) = ? OR lower(username) = ? ORDER BY created_at, id LIMIT ? OFFSET ?", name, name, limit, start - 1)
+      : await many<any>(db, "SELECT * FROM users ORDER BY created_at, id LIMIT ? OFFSET ?", limit, start - 1);
+    return c.json({ schemas: [SCIM_LIST], totalResults: total?.n ?? 0, startIndex: start, itemsPerPage: rows.length, Resources: rows.map(scimResource) });
+  });
+
+  api.get("/scim/v2/Users/:id", async (c) => {
+    const denied = await scimAuthorize(c);
+    if (denied) return denied;
+    const user = await one<any>(db, "SELECT * FROM users WHERE id = ?", c.req.param("id"));
+    if (!user) return scimFail(c, 404, "user not found");
+    return c.json(scimResource(user));
+  });
+
+  api.post("/scim/v2/Users", async (c) => {
+    const denied = await scimAuthorize(c);
+    if (denied) return denied;
+    const body = await c.req.json().catch(() => ({}));
+    const userName = typeof body.userName === "string" ? body.userName.trim().toLowerCase() : "";
+    if (!userName) return scimFail(c, 400, "userName is required");
+    if (!validEmail(userName)) return scimFail(c, 400, "userName must be an email address");
+    const formatted = (typeof body.name?.formatted === "string" ? body.name.formatted : typeof body.displayName === "string" ? body.displayName : "").trim();
+    const display = formatted || userName.split("@")[0];
+    const status = body.active === false ? "disabled" : "active";
+    if (await one(db, "SELECT id FROM users WHERE lower(email) = ? OR lower(username) = ?", userName, userName)) return scimFail(c, 409, "userName is already taken");
+    const id = uuid();
+    await exec(db, "INSERT INTO users (id, email, username, display_name, password_hash, status, created_at) VALUES (?,?,?,?,?,?,?)", id, userName, null, display, null, status, now());
+    await audit(null, null, "scim.user_create", "user", id, { status });
+    return c.json(scimResource(await one<any>(db, "SELECT * FROM users WHERE id = ?", id)), 201);
+  });
+
+  api.patch("/scim/v2/Users/:id", async (c) => {
+    const denied = await scimAuthorize(c);
+    if (denied) return denied;
+    const id = c.req.param("id");
+    if (!(await one(db, "SELECT id FROM users WHERE id = ?", id))) return scimFail(c, 404, "user not found");
+    const body = await c.req.json().catch(() => ({}));
+    const operations = Array.isArray(body.Operations) ? body.Operations : [];
+    if (!operations.length) return scimFail(c, 400, "Operations is required");
+    let status: string | null = null;
+    let name: string | null = null;
+    for (const operation of operations) {
+      const action = String(operation?.op ?? "").toLowerCase();
+      if (action !== "replace" && action !== "add") return scimFail(c, 400, "only replace and add are supported");
+      const path = String(operation?.path ?? "").toLowerCase();
+      if (path === "active") {
+        if (typeof operation.value !== "boolean") return scimFail(c, 400, "active must be a boolean");
+        status = operation.value ? "active" : "disabled";
+      } else if (path === "name.formatted" || path === "displayname") {
+        if (typeof operation.value !== "string" || !operation.value.trim()) return scimFail(c, 400, "name.formatted must be a string");
+        name = operation.value.trim();
+      } else if (path === "") {
+        if (typeof operation.value?.active === "boolean") status = operation.value.active ? "active" : "disabled";
+        if (typeof operation.value?.name?.formatted === "string" && operation.value.name.formatted.trim()) name = operation.value.name.formatted.trim();
+      } else return scimFail(c, 400, "unsupported path");
+    }
+    if (status) {
+      await exec(db, "UPDATE users SET status = ? WHERE id = ?", status, id);
+      if (status === "disabled") {
+        await exec(db, "DELETE FROM sessions WHERE user_id = ?", id);
+        await exec(db, "DELETE FROM api_tokens WHERE user_id = ?", id);
+      }
+    }
+    if (name) await exec(db, "UPDATE users SET display_name = ? WHERE id = ?", name, id);
+    await audit(null, null, "scim.user_update", "user", id, { status, name });
+    return c.json(scimResource(await one<any>(db, "SELECT * FROM users WHERE id = ?", id)));
+  });
+
+  api.delete("/scim/v2/Users/:id", async (c) => {
+    const denied = await scimAuthorize(c);
+    if (denied) return denied;
+    const id = c.req.param("id");
+    if (!(await one(db, "SELECT id FROM users WHERE id = ?", id))) return scimFail(c, 404, "user not found");
+    await exec(db, "UPDATE users SET status = 'disabled' WHERE id = ?", id);
+    await exec(db, "DELETE FROM sessions WHERE user_id = ?", id);
+    await exec(db, "DELETE FROM api_tokens WHERE user_id = ?", id);
+    await audit(null, null, "scim.user_delete", "user", id);
+    return c.body(null, 204);
   });
 
   api.post("/admin/orgs/:org/wallet", async (c) => {

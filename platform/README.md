@@ -134,6 +134,29 @@ session exists. The sidebar and the sign-in card use that identity, and the
 browser title follows it; leaving the logo empty keeps the built-in icon. Both
 settings are managed on the platform admin page and are never masked.
 
+## SCIM provisioning
+
+Set `scim_token` (at least 16 characters) on the platform admin page to let an
+identity provider manage accounts. Clients send `Authorization: Bearer <token>`
+and the endpoints under `/scim/v2` answer SCIM 2.0 payloads (errors use the
+`...messages:2.0:Error` schema):
+
+```
+GET    /scim/v2/ServiceProviderConfig
+GET    /scim/v2/Users?filter=userName eq "a@example.com"&startIndex=1&count=100
+POST   /scim/v2/Users            {userName, name: {formatted}, active}
+GET    /scim/v2/Users/{id}
+PATCH  /scim/v2/Users/{id}       {Operations: [{op: "replace", path: "active", value: false}]}
+DELETE /scim/v2/Users/{id}
+```
+
+`userName` must be an email address and is matched case-insensitively; only
+`userName eq` filtering is accepted. Provisioned accounts carry no password, so
+they sign in through SSO or after a password reset. `PATCH` supports `active`,
+`name.formatted` and a valueless path with an object body; disabling and
+`DELETE` revoke the account's sessions and API tokens, and `DELETE` keeps the
+record with `active: false` so the provider can re-enable it.
+
 ## Command line
 
 `easytier-cli platform login --control-url … --org-id … --identifier … --password …`
