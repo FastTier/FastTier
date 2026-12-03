@@ -10,7 +10,7 @@ use crate::state::State;
 use crate::types::{Job, MapResponse, NetworkMap, Report, UpgradeReport, UpgradeRequest, Verdict};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::{collections::{BTreeMap, BTreeSet}, future::Future, path::PathBuf, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet}, future::Future, path::PathBuf, sync::{Arc, Mutex}, time::Duration};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -112,11 +112,14 @@ pub struct Options {
     pub poll_every: Duration,
     pub report_every: Duration,
     pub upgrade_after: Duration,
+    /// The `ssh` client used for browser sessions; overridable for tests and
+    /// for hosts where the binary is not on `PATH`.
+    pub ssh_binary: String,
 }
 
 impl Options {
     pub fn new(state_path: PathBuf) -> Self {
-        Self { state_path, base_port: 11010, public_host: None, transport: Transport::Sse, wait_secs: 25, poll_every: Duration::from_secs(15), report_every: Duration::from_secs(60), upgrade_after: Duration::from_secs(300) }
+        Self { state_path, base_port: 11010, public_host: None, transport: Transport::Sse, wait_secs: 25, poll_every: Duration::from_secs(15), report_every: Duration::from_secs(60), upgrade_after: Duration::from_secs(300), ssh_binary: "ssh".into() }
     }
 
     /// Where staged binaries live: beside the state file, so one profile's
@@ -149,6 +152,8 @@ pub struct Runner<A: Applier> {
     /// A staging outcome the platform has not acknowledged yet, with the
     /// `version:sha256` key so the same build is not staged twice.
     pending_upgrade: Option<(String, UpgradeReport)>,
+    /// Browser SSH sessions this node already started, shared with their tasks.
+    ssh_running: Arc<Mutex<BTreeSet<String>>>,
 }
 
 fn port_is_free(port: u16) -> bool {
@@ -159,7 +164,7 @@ impl<A: Applier> Runner<A> {
     pub fn new(state: State, options: Options, applier: A) -> Result<Self> {
         let client = ControlClient::new(&state.control_url, Some(state.device_token.clone()))?;
         let transport = options.transport;
-        Ok(Self { client, state, options, applier, running: BTreeMap::new(), instance_network: BTreeMap::new(), baselines: BTreeMap::new(), pending: BTreeMap::new(), blocked: false, networks: Vec::new(), revision: None, transport, upgrade_at: None, last_report: None, failures: 0, idle: false, attempted: BTreeSet::new(), pending_upgrade: None })
+        Ok(Self { client, ssh_running: Arc::new(Mutex::new(BTreeSet::new())), state, options, applier, running: BTreeMap::new(), instance_network: BTreeMap::new(), baselines: BTreeMap::new(), pending: BTreeMap::new(), blocked: false, networks: Vec::new(), revision: None, transport, upgrade_at: None, last_report: None, failures: 0, idle: false, attempted: BTreeSet::new(), pending_upgrade: None })
     }
 
     pub fn transport(&self) -> Transport {
@@ -299,6 +304,7 @@ impl<A: Applier> Runner<A> {
             self.run_jobs(&map.networks).await;
         }
         self.stage_upgrade(map.upgrade.as_ref()).await;
+        crate::ssh::start(&self.client, &self.options.ssh_binary, &map.ssh, &self.ssh_running);
         self.state.save(&self.options.state_path)?;
         self.revision = Some(map.revision);
         Ok(())

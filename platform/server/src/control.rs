@@ -86,7 +86,7 @@ pub async fn join_device(app: &App, kind: &str, device_id: &str, network: &Value
     Ok(ip)
 }
 
-fn is_online(device: &Value) -> bool {
+pub(crate) fn is_online(device: &Value) -> bool {
     device["last_seen"].as_i64().is_some_and(|t| t > now() - ONLINE_WINDOW)
 }
 
@@ -660,12 +660,22 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
             None => Value::Null,
         };
         response["upgrade"] = Value::Null;
+        response["ssh"] = json!([]);
     } else {
         // A queued upgrade is sent until the node reports back, so a restart keeps staging it.
         response["upgrade"] = match (d["upgrade_version"].as_str(), d["upgrade_status"].as_str()) {
             (Some(version), Some("pending")) => json!({ "version": version, "url": d["upgrade_url"], "sha256": d["upgrade_sha256"] }),
             _ => Value::Null,
         };
+        // Pending SSH sessions stay here until the node produces its first output.
+        response["ssh"] = json!(
+            all(
+                &app.pool,
+                "SELECT id, target, title FROM ssh_sessions WHERE device_id = ? AND status = 'pending' ORDER BY created_at",
+                p![s(d, "id")],
+            )
+            .await?
+        );
     }
     ok(response)
 }

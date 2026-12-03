@@ -42,6 +42,7 @@ const nav: NavEntry[] = [
     { name: 'p-networks', icon: 'pi pi-sitemap', label: 'nav.networks', show: () => true },
     { name: 'p-nodes', icon: 'pi pi-server', label: 'nav.nodes', show: () => true },
     { name: 'p-terminals', icon: 'pi pi-mobile', label: 'nav.terminals', show: () => true },
+    { name: 'p-ssh', icon: 'pi pi-desktop', label: 'nav.ssh', show: () => can.network() },
     { name: 'p-files', icon: 'pi pi-paperclip', label: 'nav.files', show: () => true },
     { name: 'p-usage', icon: 'pi pi-chart-line', label: 'nav.usage', show: () => can.network() },
     { name: 'p-billing', icon: 'pi pi-wallet', label: 'nav.billing', show: () => can.billing() },

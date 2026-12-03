@@ -9,8 +9,9 @@ license = "LGPL-3.0"
 [dependencies]
 reqwest = { workspace = true, features = ["json", "stream", "rustls-no-provider"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
-tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "fs"] }
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "fs", "process", "io-util"] }
 futures = { workspace = true, features = ["std"] }
+base64.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 url.workspace = true

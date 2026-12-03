@@ -1033,6 +1033,80 @@ describe("vless terminals", () => {
   });
 });
 
+describe("browser ssh", () => {
+  const enc = (text) => Buffer.from(text).toString("base64");
+  const base = () => `/orgs/${state.org}/ssh-sessions`;
+
+  it("rejects malformed sessions and non-nodes", async () => {
+    await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: {} });
+    await fails("POST", base(), { token: state.bob, body: { device_id: state.nodeA.device_id, target: "-oProxyCommand=x" } }, 400, "invalid_target");
+    await fails("POST", base(), { token: state.bob, body: { device_id: state.nodeA.device_id, target: "root@host:0" } }, 400, "invalid_target");
+    await fails("POST", base(), { token: state.bob, body: { device_id: "nope", target: "root@host" } }, 404, "node_not_found");
+    await fails("POST", base(), { token: state.carol, body: { device_id: state.nodeA.device_id, target: "root@host" } }, 404, "org_not_found");
+    await fails("POST", base(), { token: state.nodeA.device_token, body: { device_id: state.nodeA.device_id, target: "root@host" } }, 401);
+    await fails("GET", base(), {}, 401);
+  });
+
+  it("queues a session for one node and lists it", async () => {
+    const created = await ok("POST", base(), { token: state.bob, body: { device_id: state.nodeA.device_id, target: "root@10.126.0.5:2222", title: "Patch host" } }, 201);
+    state.ssh = created;
+    assert.equal(created.status, "pending");
+    assert.equal(created.device_name, "node-a");
+    assert.equal(created.title, "Patch host");
+    assert.equal(created.user, "bob");
+    const map = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.deepEqual(map.ssh.map((s) => [s.id, s.target, s.title]), [[created.id, "root@10.126.0.5:2222", "Patch host"]]);
+    const other = await ok("GET", "/control/v2/map", { token: state.nodeB.device_token });
+    assert.deepEqual(other.ssh, []);
+    const list = await ok("GET", base(), { token: state.bob });
+    assert.equal(list.sessions.find((s) => s.id === created.id).status, "pending");
+  });
+
+  it("records output, relays input and honours cursors", async () => {
+    const id = state.ssh.id;
+    const posted = await ok("POST", `/control/v2/ssh-sessions/${id}/output`, { token: state.nodeA.device_token, body: { data: enc("Welcome to node-a\n") } });
+    assert.equal(posted.status, "open");
+    assert.equal(posted.seq, 1);
+    await fails("POST", `/control/v2/ssh-sessions/${id}/output`, { token: state.terminal.device_token, body: { data: enc("x") } }, 403, "nodes_only");
+    const detail = await ok("GET", `${base()}/${id}`, { token: state.bob });
+    assert.equal(detail.session.status, "open");
+    assert.deepEqual(detail.output, [{ seq: 1, data: enc("Welcome to node-a\n") }]);
+    assert.deepEqual(detail.input, []);
+    await ok("POST", `${base()}/${id}/input`, { token: state.bob, body: { data: enc("uptime\n") } });
+    const after = await ok("GET", `${base()}/${id}?after_output=1&after_input=0`, { token: state.bob });
+    assert.deepEqual(after.output, []);
+    assert.deepEqual(after.input, [{ seq: 1, data: enc("uptime\n") }]);
+    const polled = await ok("GET", `/control/v2/ssh-sessions/${id}/input?after=0`, { token: state.nodeA.device_token });
+    assert.deepEqual(polled.input, [{ seq: 1, data: enc("uptime\n") }]);
+    assert.equal(polled.status, "open");
+    const drained = await ok("GET", `/control/v2/ssh-sessions/${id}/input?after=1`, { token: state.nodeA.device_token });
+    assert.deepEqual(drained.input, []);
+    await fails("POST", `${base()}/${id}/input`, { token: state.bob, body: {} }, 400, "empty_chunk");
+  });
+
+  it("closes with an exit code and refuses further traffic", async () => {
+    const id = state.ssh.id;
+    const done = await ok("POST", `/control/v2/ssh-sessions/${id}/output`, { token: state.nodeA.device_token, body: { data: enc("bye\n"), final: true, exit_code: 0 } });
+    assert.equal(done.status, "closed");
+    const detail = await ok("GET", `${base()}/${id}`, { token: state.bob });
+    assert.equal(detail.session.exit_code, 0);
+    assert.ok(detail.session.closed_at > 0);
+    assert.equal(detail.output.length, 2);
+    await fails("POST", `${base()}/${id}/input`, { token: state.bob, body: { data: enc("x") } }, 409, "session_not_open");
+    await fails("POST", `/control/v2/ssh-sessions/${id}/output`, { token: state.nodeA.device_token, body: { data: enc("x") } }, 409, "session_closed");
+    const closed = await ok("POST", `${base()}/${id}/close`, { token: state.bob });
+    assert.equal(closed.status, "closed");
+  });
+
+  it("caps chunk sizes and deletes recordings", async () => {
+    const created = await ok("POST", base(), { token: state.bob, body: { device_id: state.nodeA.device_id, target: "root@10.126.0.5" } }, 201);
+    const huge = Buffer.alloc(20 * 1024, 0x61).toString("base64");
+    await fails("POST", `/control/v2/ssh-sessions/${created.id}/output`, { token: state.nodeA.device_token, body: { data: huge } }, 400, "chunk_too_large");
+    await ok("DELETE", `${base()}/${created.id}`, { token: state.bob });
+    await fails("GET", `${base()}/${created.id}`, { token: state.bob }, 404, "session_not_found");
+  });
+});
+
 describe("remote upgrade", () => {
   const base = () => `/orgs/${state.org}/nodes/${state.nodeA.device_id}/upgrade`;
   const binary = { version: "3.1.0", url: "https://downloads.example.com/easytier-3.1.0.exe", sha256: "a".repeat(64) };
@@ -1374,6 +1448,7 @@ describe("api specification", () => {
     for (const path of [
       "/control/v2/enroll", "/control/v2/map", "/control/v2/events", "/control/v2/report",
       "/control/v2/jobs/{id}", "/control/v2/networks/{id}/join", "/control/v2/networks/{id}/leave", "/control/v2/wg-config", "/control/v2/vless-config",
+      "/control/v2/ssh-sessions/{id}/output", "/control/v2/ssh-sessions/{id}/input",
     ]) {
       assert.ok(spec.paths[path], `the spec documents ${path}`);
     }

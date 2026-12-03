@@ -509,6 +509,34 @@ TUN, and a public address/port clients can reach (NAT the return path when the
 overlay is behind one). OpenVPN clients authenticate with certificates from the
 same CA; the bridge does not issue them.
 
+## Browser SSH
+
+A manager opens a session on a node from **SSH** in the console, and the node
+runs its system `ssh` client against the target:
+
+```sh
+# queued by the console, run by the node agent
+ssh -tt -p 2222 -o StrictHostKeyChecking=accept-new root@10.126.0.5
+```
+
+The session is a recording, not a proxy: the node appends base64 output in
+chunks of at most 16 KiB (`POST /control/v2/ssh-sessions/{id}/output`), polls
+for keystrokes (`GET /control/v2/ssh-sessions/{id}/input?after=<seq>`) and closes
+with the process exit code. The console polls
+`GET /orgs/{org}/ssh-sessions/{id}?after_output=<seq>&after_input=<seq>` so the
+terminal replays even while the node is unreachable; a dropped node connection
+does not lose bytes already stored. Sessions are capped at 4 MiB per direction,
+and a closed session refuses further chunks.
+
+The queue lives on the node map: `GET /control/v2/map` repeats
+`ssh: [{id, target, title}]` until the node produces its first output, so a
+restart of the agent picks the session up again. `Options::ssh_binary` (default
+`ssh`) points the agent at another client, which is how the end-to-end test
+drives a stand-in process. Targets are validated on both sides —
+`[user@]host[:port]`, host as a DNS name or IPv4 address, no leading `-` — so a
+queued session can never smuggle command-line flags into `ssh`. Auditing records
+`ssh.session.start`, `ssh.session.close` and `ssh.session.delete`.
+
 ## Device idempotency
 
 Device writes — `POST /control/v2/report`, `POST /control/v2/jobs/{id}` and a

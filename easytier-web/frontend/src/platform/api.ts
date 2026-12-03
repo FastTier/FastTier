@@ -61,6 +61,9 @@ export interface NodeTemplateConfig { allow_relay: boolean; allow_terminal: bool
 export interface NodeTemplate { id: string; org_id: string; name: string; config: NodeTemplateConfig; created_at: number }
 export interface FileDrop { id: string; name: string; size: number; sha256: string; content_type: string; target_kind: string; target_id: string | null; uploader_user_id: string; downloads: number; created_at: number; expires_at: number }
 export interface TerminalInfo { id: string; user_id: string; name: string; protocol: string; node_id: string | null; status: string; alerted: boolean; last_seen: number | null; key_expires_at: number | null; expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
+export interface SshSession { id: string; org_id: string; device_id: string; device_name: string | null; user_id: string | null; user: string | null; target: string; title: string; status: 'pending' | 'open' | 'closed'; exit_code: number | null; output_bytes: number; input_bytes: number; created_at: number; opened_at: number | null; closed_at: number | null }
+export interface SshChunk { seq: number; data: string }
+export interface SshDetail { session: SshSession; output: SshChunk[]; input: SshChunk[] }
 export interface Member { id: string; email: string | null; username: string | null; display_name: string; role: string; created_at: number }
 export interface Invitation { id: string; code: string; kind: string; target: string | null; role: string; max_uses: number; used_count: number; expires_at: number | null; created_at: number }
 export interface Route { id: string; cidr: string; mapped_cidr: string | null; kind: string; via_node_id: string; backup_node_id: string | null; approved: boolean; enabled: boolean }
@@ -274,6 +277,14 @@ export const api = {
     rotateTerminal: (org: string, id: string, expires_in?: number) => post<{ device_token: string; key_expires_at: number | null }>(`${o(org)}/terminals/${id}/rotate`, expires_in ? { expires_in } : {}),
     enrollTerminal: (b: { org_id: string; identifier: string; password: string; name: string }) =>
         post<{ device_id: string; status: string; device_token: string; wg_private_key: string; wg_config: string | null }>('/control/v2/enroll', { kind: 'terminal', method: 'user_login', generate_key: true, ...b }),
+
+    sshSessions: (org: string) => get<{ sessions: SshSession[] }>(`${o(org)}/ssh-sessions`),
+    createSshSession: (org: string, b: { device_id: string; target: string; title?: string }) => post<SshSession>(`${o(org)}/ssh-sessions`, b),
+    sshSession: (org: string, id: string, afterOutput = 0, afterInput = 0) =>
+        get<SshDetail>(`${o(org)}/ssh-sessions/${id}?after_output=${afterOutput}&after_input=${afterInput}`),
+    sendSshInput: (org: string, id: string, data: string) => post<{ seq: number }>(`${o(org)}/ssh-sessions/${id}/input`, { data }),
+    closeSshSession: (org: string, id: string) => post<SshSession>(`${o(org)}/ssh-sessions/${id}/close`),
+    deleteSshSession: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/ssh-sessions/${id}`),
 
     limits: (org: string) => get<{ policies: LimitPolicy[] }>(`${o(org)}/limits`),
     saveLimit: (org: string, b: { scope_kind: string; scope_id?: string; traffic_bytes?: number | null; bandwidth_up_bps?: number | null; bandwidth_down_bps?: number | null; cycle: ResetCycle; on_exceed: OnExceed }) => put<LimitPolicy>(`${o(org)}/limits`, b),

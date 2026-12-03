@@ -34,6 +34,7 @@ mod networks;
 mod oidc;
 mod passkey;
 mod scim;
+mod ssh;
 mod templates;
 mod webhooks;
 pub mod util;
@@ -74,6 +75,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0027_webhook_payload.sql", include_str!("../../migrations/0027_webhook_payload.sql")),
     ("0028_node_upgrade.sql", include_str!("../../migrations/0028_node_upgrade.sql")),
     ("0029_vless_portal.sql", include_str!("../../migrations/0029_vless_portal.sql")),
+    ("0030_ssh_sessions.sql", include_str!("../../migrations/0030_ssh_sessions.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -201,6 +203,10 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/terminals", get(d::list_terminals))
         .route("/orgs/{org}/terminals/{id}", patch(d::patch_terminal).delete(d::delete_terminal))
         .route("/orgs/{org}/terminals/{id}/rotate", post(d::rotate_terminal))
+        .route("/orgs/{org}/ssh-sessions", get(ssh::list).post(ssh::start))
+        .route("/orgs/{org}/ssh-sessions/{id}", get(ssh::get_one).delete(ssh::delete))
+        .route("/orgs/{org}/ssh-sessions/{id}/input", post(ssh::input))
+        .route("/orgs/{org}/ssh-sessions/{id}/close", post(ssh::close))
         .route("/orgs/{org}/limits", get(lim::list).put(lim::put))
         .route("/orgs/{org}/limits/{id}", delete(lim::delete))
         .route("/orgs/{org}/usage", get(lim::usage))
@@ -240,6 +246,8 @@ pub fn router(app: App) -> Router {
         .route("/control/v2/networks/{id}/leave", delete(c::self_leave))
         .route("/control/v2/wg-config", post(c::wg_config))
         .route("/control/v2/vless-config", post(c::vless_config))
+        .route("/control/v2/ssh-sessions/{id}/output", post(ssh::device_output))
+        .route("/control/v2/ssh-sessions/{id}/input", get(ssh::device_input))
         .route("/control/v2/report", post(c::report))
         .route("/legacy/validate-token", post(lg::validate))
         .route("/legacy/webhook/node-connected", post(lg::node_connected))

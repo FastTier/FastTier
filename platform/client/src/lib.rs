@@ -8,6 +8,7 @@ pub mod client;
 pub mod compile;
 pub mod enroll;
 pub mod runner;
+pub mod ssh;
 pub mod state;
 pub mod types;
 pub mod upgrade;

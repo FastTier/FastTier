@@ -1,6 +1,6 @@
 //! HTTP access to control protocol v2.
 
-use crate::types::{EnrollRequest, EnrollResponse, MapResponse, Report};
+use crate::types::{EnrollRequest, EnrollResponse, MapResponse, Report, SshPoll};
 use futures::StreamExt;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -156,6 +156,17 @@ impl ControlClient {
 
     pub async fn report(&self, report: &Report) -> Result<Value> {
         self.send_idempotent(reqwest::Method::POST, "/control/v2/report", Some(report), Duration::from_secs(30)).await
+    }
+
+    /// Appends one recorded SSH chunk; `final` closes the session with `exit_code`.
+    pub async fn ssh_output(&self, id: &str, data: &str, final_chunk: bool, exit_code: Option<i32>) -> Result<Value> {
+        let body = serde_json::json!({ "data": data, "final": final_chunk, "exit_code": exit_code });
+        self.send(reqwest::Method::POST, &format!("/control/v2/ssh-sessions/{id}/output"), Some(&body), Duration::from_secs(30)).await
+    }
+
+    /// Polls the keystrokes a manager typed after `after`.
+    pub async fn ssh_input(&self, id: &str, after: i64) -> Result<SshPoll> {
+        self.send::<(), _>(reqwest::Method::GET, &format!("/control/v2/ssh-sessions/{id}/input?after={after}"), None, Duration::from_secs(30)).await
     }
 
     /// Follows `/control/v2/events` until the revision differs from `known`,

@@ -458,3 +458,82 @@ async fn a_queued_upgrade_is_staged_verified_and_reported() {
     handle.await.unwrap();
     std::fs::remove_dir_all(dir).ok();
 }
+
+/// A stand-in for `ssh` that writes two lines and exits with code 3.
+fn fake_ssh(dir: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    let (path, script) = (dir.join("fake-ssh.cmd"), "@echo off\r\necho hello from fake ssh\r\necho bye\r\nexit /b 3\r\n");
+    #[cfg(not(windows))]
+    let (path, script) = (dir.join("fake-ssh.sh"), "#!/bin/sh\necho 'hello from fake ssh'\necho bye\nexit 3\n");
+    std::fs::write(&path, script).unwrap();
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_ssh_runs_the_client_and_records_the_session() {
+    let fx = fixture().await;
+    let http = reqwest::Client::new();
+    let dir = std::env::temp_dir().join(format!("ft-e2e-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.json");
+    let state = enroll_node(&fx.url, "ssh-node", EnrollMethod::JoinKey { join_key: fx.join_key.clone() }, &state_path).await.unwrap();
+
+    let recorder = Recorder::default();
+    let mut options = Options::new(state_path.clone());
+    options.poll_every = Duration::from_millis(100);
+    options.wait_secs = 2;
+    options.base_port = 29410;
+    options.ssh_binary = fake_ssh(&dir).to_string_lossy().into_owned();
+    let mut runner = Runner::new(state.clone(), options, recorder.clone()).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move { runner.run(async { let _ = stopped.await; }).await.unwrap() });
+
+    // Sessions are refused until the platform has seen the node recently.
+    let base = format!("{}/orgs/{}/ssh-sessions", fx.api, fx.org);
+    let body = json!({ "device_id": state.device_id, "target": "root@10.144.0.9:2222", "title": "Audit" });
+    let mut created = Value::Null;
+    for _ in 0..200 {
+        let response = http.post(&base).bearer_auth(&fx.token).json(&body).send().await.unwrap();
+        let status = response.status();
+        created = response.json().await.unwrap_or(Value::Null);
+        if status.is_success() || status.as_u16() != 409 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let id = created["id"].as_str().unwrap_or_else(|| panic!("could not queue a session: {created}")).to_string();
+    assert_eq!(created["status"], "pending");
+
+    let mut detail = Value::Null;
+    for _ in 0..400 {
+        detail = http.get(format!("{base}/{id}")).bearer_auth(&fx.token).send().await.unwrap().json().await.unwrap();
+        if detail["session"]["status"] == "closed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(detail["session"]["status"], "closed", "{detail}");
+    assert_eq!(detail["session"]["exit_code"], 3, "the exit code is recorded: {detail}");
+    use base64::Engine as _;
+    let transcript: String = detail["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chunk| String::from_utf8(base64::engine::general_purpose::STANDARD.decode(chunk["data"].as_str().unwrap()).unwrap()).unwrap())
+        .collect();
+    assert!(transcript.contains("hello from fake ssh"), "{transcript:?}");
+    assert!(transcript.contains("bye"), "{transcript:?}");
+
+    // A closed session is not offered again, even though the map keeps polling.
+    let map: Value = http.get(format!("{}/control/v2/map", fx.api)).bearer_auth(&state.device_token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(map["ssh"], json!([]), "closed sessions leave the map");
+
+    stop.send(()).unwrap();
+    handle.await.unwrap();
+    std::fs::remove_dir_all(dir).ok();
+}

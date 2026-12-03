@@ -55,6 +55,9 @@ jobs:
       - name: Rust platform server
         run: cargo test -p fasttier-platform-server
 
+      - name: Platform client
+        run: cargo test -p fasttier-platform-client
+
       - name: Directory sync
         run: cargo test -p fasttier-directory-sync
 

@@ -497,6 +497,80 @@ test('a user adds a WireGuard terminal and receives a scannable config', async (
     assert.equal(updated.nodes.find(n => n.name === 'wg-edge').wg_port, 51900);
 });
 
+test('an admin runs a browser SSH session and reads its recording', async () => {
+    const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
+    const call = async (method, path, body) => {
+        const response = await fetch(`${base}/api/platform/v1${path}`, {
+            method,
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        assert.ok(response.ok, `${method} ${path} -> ${response.status}`);
+        return response.status === 204 ? null : response.json();
+    };
+    const org = (await call('GET', '/me')).orgs[0].id;
+    const network = (await call('GET', `/orgs/${org}/networks`)).networks[0];
+    const key = await call('POST', `/orgs/${org}/join-keys`, { label: 'ssh', network_ids: [network.id], max_uses: 1 });
+    const node = await call('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'ssh-edge' });
+    await fetch(`${base}/api/platform/v1/control/v2/report`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${node.device_token}` },
+        body: '{}',
+    });
+
+    await page.goto(`${base}/#/p/ssh`);
+    await page.reload();
+    await page.locator('[data-testid=ssh-add]').click();
+    const dialog = page.getByRole('dialog');
+    await dialog.locator('.p-select').click();
+    await page.getByRole('option', { name: 'ssh-edge', exact: true }).click();
+    await dialog.locator('[data-testid=ssh-target]').fill('root@10.126.0.9:2222');
+    await dialog.locator('[data-testid=ssh-label]').fill('Patch build host');
+    await dialog.locator('[data-testid=ssh-create]').click();
+
+    const terminal = page.locator('[data-testid=ssh-terminal]');
+    await terminal.waitFor({ timeout: 8000 });
+    const viewer = page.getByRole('dialog').filter({ has: page.locator('[data-testid=ssh-terminal]') });
+    const created = (await call('GET', `/orgs/${org}/ssh-sessions`)).sessions.find(session => session.title === 'Patch build host');
+    assert.equal(created.target, 'root@10.126.0.9:2222');
+    assert.equal(created.status, 'pending');
+
+    // Stand in for the node: append output, then read back what the console typed.
+    const nodeCall = async (method, path, body) => {
+        const response = await fetch(`${base}/api/platform/v1${path}`, {
+            method,
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${node.device_token}` },
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        assert.ok(response.ok, `${method} ${path} -> ${response.status}`);
+        return response.json();
+    };
+    await nodeCall('POST', `/control/v2/ssh-sessions/${created.id}/output`, { data: Buffer.from('Welcome to build-01\r\n').toString('base64') });
+    await terminal.getByText('Welcome to build-01').waitFor({ timeout: 8000 });
+
+    await page.locator('[data-testid=ssh-input]').fill('uptime');
+    await page.locator('[data-testid=ssh-send]').click();
+    const polled = await nodeCall('GET', `/control/v2/ssh-sessions/${created.id}/input?after=0`);
+    assert.equal(Buffer.from(polled.input[0].data, 'base64').toString(), 'uptime\r');
+    assert.equal(polled.status, 'open');
+    await shot('ssh-session');
+
+    await nodeCall('POST', `/control/v2/ssh-sessions/${created.id}/output`, { data: Buffer.from('bye\r\n').toString('base64'), final: true, exit_code: 0 });
+    await viewer.getByText('Closed').waitFor({ timeout: 8000 });
+    assert.match(await terminal.innerText(), /Welcome to build-01[\s\S]*bye/);
+
+    const recorded = await call('GET', `/orgs/${org}/ssh-sessions/${created.id}`);
+    assert.equal(recorded.session.status, 'closed');
+    assert.equal(recorded.session.exit_code, 0);
+    await viewer.getByRole('button', { name: 'Close', exact: true }).click();
+    const row = page.locator('tr', { hasText: 'root@10.126.0.9:2222' });
+    await row.waitFor();
+    await row.locator('[data-testid=ssh-delete]').click();
+    await page.locator('.p-confirmdialog').getByRole('button', { name: 'Delete' }).click();
+    await row.waitFor({ state: 'detached' });
+    await call('DELETE', `/orgs/${org}/nodes/${node.device_id}`);
+});
+
 test('an admin queues a node upgrade and the node reports it staged', async () => {
     const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
     const call = async (method, path, body) => {

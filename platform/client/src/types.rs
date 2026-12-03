@@ -176,6 +176,34 @@ pub struct MapResponse {
     /// A binary an administrator queued; present until this node reports on it.
     #[serde(default)]
     pub upgrade: Option<UpgradeRequest>,
+    /// Browser SSH sessions waiting for this node, resent until it produces output.
+    #[serde(default)]
+    pub ssh: Vec<SshRequest>,
+}
+
+/// One browser SSH session a manager opened on this node.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SshRequest {
+    pub id: String,
+    /// `[user@]host[:port]`.
+    pub target: String,
+    #[serde(default)]
+    pub title: String,
+}
+
+/// A recorded chunk, either keystrokes to replay or output to append.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SshChunk {
+    pub seq: i64,
+    /// Base64 payload.
+    pub data: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SshPoll {
+    #[serde(default)]
+    pub input: Vec<SshChunk>,
+    pub status: String,
 }
 
 impl MapResponse {

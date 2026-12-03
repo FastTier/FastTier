@@ -3919,6 +3919,181 @@ export function createApp(deps: Deps) {
     return c.json({ uuid, links });
   });
 
+  // ------------------------------------------------------------- browser ssh
+  const SSH_MAX_CHUNK = 16 * 1024;
+  const SSH_MAX_SESSION_BYTES = 4 * 1024 * 1024;
+  const SSH_READ_LIMIT = 200;
+
+  const sshSessionView = (x: any) => ({
+    id: x.id,
+    org_id: x.org_id,
+    device_id: x.device_id,
+    device_name: x.device_name ?? null,
+    user_id: x.user_id ?? null,
+    user: x.user_display_name || x.user_email || x.user_username || null,
+    target: x.target,
+    title: x.title,
+    status: x.status,
+    exit_code: x.exit_code ?? null,
+    output_bytes: x.output_bytes,
+    input_bytes: x.input_bytes,
+    created_at: x.created_at,
+    opened_at: x.opened_at ?? null,
+    closed_at: x.closed_at ?? null,
+  });
+
+  const SSH_SESSION_SELECT =
+    "SELECT x.*, n.name AS device_name, u.display_name AS user_display_name, u.email AS user_email, u.username AS user_username " +
+    "FROM ssh_sessions x LEFT JOIN nodes n ON n.id = x.device_id LEFT JOIN users u ON u.id = x.user_id ";
+
+  async function findSshSession(orgId: string, id: string) {
+    const row = await one<any>(db, `${SSH_SESSION_SELECT} WHERE x.id = ? AND x.org_id = ?`, id, orgId);
+    if (!row) throw notFound("session_not_found");
+    return row;
+  }
+
+  async function findDeviceSshSession(deviceId: string, id: string) {
+    const row = await one<any>(db, "SELECT * FROM ssh_sessions WHERE id = ? AND device_id = ?", id, deviceId);
+    if (!row) throw notFound("session_not_found");
+    return row;
+  }
+
+  /** `[user@]host[:port]`, host being a DNS name or IPv4 address. */
+  function validSshTarget(target: string): boolean {
+    if (!target || target.length > 200 || target.startsWith("-")) return false;
+    const at = target.lastIndexOf("@");
+    const user = at >= 0 ? target.slice(0, at) : null;
+    const hostPort = at >= 0 ? target.slice(at + 1) : target;
+    if (user !== null && (!user || user.length > 64 || !/^[A-Za-z0-9._-]+$/.test(user))) return false;
+    let host = hostPort;
+    const colon = hostPort.lastIndexOf(":");
+    if (colon >= 0) {
+      host = hostPort.slice(0, colon);
+      const port = hostPort.slice(colon + 1);
+      if (host.includes(":") || !/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) return false;
+    }
+    return !!host && host.length <= 253 && /^[A-Za-z0-9._-]+$/.test(host) && !host.startsWith(".") && !host.endsWith(".");
+  }
+
+  function sshChunk(body: any, required: boolean): { data: string; size: number } {
+    const data = typeof body?.data === "string" ? body.data : "";
+    let binary: string;
+    try {
+      binary = atob(data);
+    } catch {
+      throw bad("invalid_chunk");
+    }
+    if (required && !binary.length) throw bad("empty_chunk");
+    if (binary.length > SSH_MAX_CHUNK) throw bad("chunk_too_large");
+    return { data, size: binary.length };
+  }
+
+  async function appendSshChunk(session: any, direction: "output" | "input", data: string, size: number): Promise<number> {
+    const used = session[`${direction}_bytes`];
+    if (used + size > SSH_MAX_SESSION_BYTES) throw new HttpError(409, "session_too_large");
+    const next = (await one<{ next: number }>(db, "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM ssh_chunks WHERE session_id = ? AND direction = ?", session.id, direction))!;
+    await exec(db, "INSERT INTO ssh_chunks (session_id, direction, seq, data, created_at) VALUES (?,?,?,?,?)", session.id, direction, next.next, data, now());
+    await exec(db, `UPDATE ssh_sessions SET ${direction}_bytes = ${direction}_bytes + ? WHERE id = ?`, size, session.id);
+    return next.next;
+  }
+
+  api.post("/orgs/:org/ssh-sessions", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const body = await c.req.json().catch(() => ({}));
+    const deviceId = str(body, "device_id", { required: true, max: 64 })!;
+    const target = str(body, "target", { required: true, max: 200 })!;
+    if (!validSshTarget(target)) throw bad("invalid_target");
+    const title = str(body, "title", { max: 100 }) ?? "";
+    const node = await one<any>(db, "SELECT * FROM nodes WHERE id = ? AND org_id = ?", deviceId, org.id);
+    if (!node) throw notFound("node_not_found");
+    if (node.status !== "active" || !node.last_seen || node.last_seen <= now() - ONLINE_WINDOW) throw new HttpError(409, "device_offline");
+    const id = uuid();
+    await exec(
+      db,
+      "INSERT INTO ssh_sessions (id, org_id, device_id, user_id, target, title, status, created_at) VALUES (?,?,?,?,?,?, 'pending', ?)",
+      id, org.id, deviceId, user.id, target, title, now(),
+    );
+    await bump(org.id);
+    await audit(org.id, user.id, "ssh.session.start", "ssh_session", id, { device_id: deviceId, target });
+    return c.json(sshSessionView(await findSshSession(org.id, id)), 201);
+  });
+
+  api.get("/orgs/:org/ssh-sessions", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const rows = await many(db, `${SSH_SESSION_SELECT} WHERE x.org_id = ? ORDER BY x.created_at DESC LIMIT 200`, org.id);
+    return c.json({ sessions: rows.map(sshSessionView) });
+  });
+
+  api.get("/orgs/:org/ssh-sessions/:id", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const session = await findSshSession(org.id, c.req.param("id"));
+    const cursor = (key: string) => Math.max(0, Math.floor(Number(c.req.query(key) ?? 0)) || 0);
+    const streams: any[] = [];
+    for (const [direction, key] of [["output", "after_output"], ["input", "after_input"]] as const) {
+      streams.push(await many(db, "SELECT seq, data FROM ssh_chunks WHERE session_id = ? AND direction = ? AND seq > ? ORDER BY seq LIMIT ?", session.id, direction, cursor(key), SSH_READ_LIMIT));
+    }
+    return c.json({ session: sshSessionView(session), output: streams[0], input: streams[1] });
+  });
+
+  api.post("/orgs/:org/ssh-sessions/:id/input", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const session = await findSshSession(org.id, c.req.param("id"));
+    if (session.status !== "open") throw new HttpError(409, "session_not_open");
+    const body = await c.req.json().catch(() => ({}));
+    const { data, size } = sshChunk(body, true);
+    return c.json({ seq: await appendSshChunk(session, "input", data, size) });
+  });
+
+  api.post("/orgs/:org/ssh-sessions/:id/close", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const session = await findSshSession(org.id, c.req.param("id"));
+    if (session.status !== "closed") {
+      await exec(db, "UPDATE ssh_sessions SET status = 'closed', closed_at = ? WHERE id = ?", now(), session.id);
+      await audit(org.id, user.id, "ssh.session.close", "ssh_session", session.id, {});
+    }
+    return c.json(sshSessionView(await findSshSession(org.id, session.id)));
+  });
+
+  api.delete("/orgs/:org/ssh-sessions/:id", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const session = await findSshSession(org.id, c.req.param("id"));
+    await exec(db, "DELETE FROM ssh_chunks WHERE session_id = ?", session.id);
+    await exec(db, "DELETE FROM ssh_sessions WHERE id = ? AND org_id = ?", session.id, org.id);
+    await bump(org.id);
+    await audit(org.id, user.id, "ssh.session.delete", "ssh_session", session.id, {});
+    return c.json({ ok: true });
+  });
+
+  api.post("/control/v2/ssh-sessions/:id/output", async (c) => {
+    const { kind, device } = await deviceAuth(c);
+    if (kind !== "node") throw forbidden("nodes_only");
+    const session = await findDeviceSshSession(device.id, c.req.param("id"));
+    if (session.status === "closed") throw new HttpError(409, "session_closed");
+    const body = await c.req.json().catch(() => ({}));
+    const { data, size } = sshChunk(body, false);
+    const seq = data ? await appendSshChunk(session, "output", data, size) : null;
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    if (session.status === "pending") (sets.push("status = 'open'", "opened_at = ?"), values.push(now()));
+    if (body.final === true) {
+      sets.push("status = 'closed'", "closed_at = ?");
+      values.push(now());
+      if (Number.isInteger(body.exit_code)) (sets.push("exit_code = ?"), values.push(body.exit_code));
+    }
+    if (sets.length) await exec(db, `UPDATE ssh_sessions SET ${sets.join(", ")} WHERE id = ?`, ...values, session.id);
+    const row = await findDeviceSshSession(device.id, session.id);
+    return c.json({ ok: true, seq, status: row.status });
+  });
+
+  api.get("/control/v2/ssh-sessions/:id/input", async (c) => {
+    const { kind, device } = await deviceAuth(c);
+    if (kind !== "node") throw forbidden("nodes_only");
+    const session = await findDeviceSshSession(device.id, c.req.param("id"));
+    const after = Math.max(0, Math.floor(Number(c.req.query("after") ?? 0)) || 0);
+    const input = await many(db, "SELECT seq, data FROM ssh_chunks WHERE session_id = ? AND direction = 'input' AND seq > ? ORDER BY seq LIMIT ?", session.id, after, SSH_READ_LIMIT);
+    return c.json({ input, status: session.status });
+  });
+
   /** A WireGuard client config for a terminal, or null while no suitable node can serve it. */
   async function renderWgConfig(terminal: any, privateKey: string): Promise<string | null> {
     const nodeId = await scheduleTerminal(terminal);
@@ -4140,12 +4315,15 @@ export function createApp(deps: Deps) {
       const node = nodeId ? await one<any>(db, "SELECT id, name, public_key, public_addrs, wg_port FROM nodes WHERE id = ?", nodeId) : null;
       response.node = node ? { id: node.id, name: node.name, public_key: node.public_key, endpoints: json(node.public_addrs), wg_port: node.wg_port } : null;
       response.upgrade = null;
+      response.ssh = [];
     } else {
       // A queued upgrade is resent until the node reports back, so a restart keeps staging it.
       response.upgrade =
         device.upgrade_version && device.upgrade_status === "pending"
           ? { version: device.upgrade_version, url: device.upgrade_url, sha256: device.upgrade_sha256 }
           : null;
+      // Pending SSH sessions stay here until the node produces its first output.
+      response.ssh = await many(db, "SELECT id, target, title FROM ssh_sessions WHERE device_id = ? AND status = 'pending' ORDER BY created_at", device.id);
     }
     return c.json(response);
   });
