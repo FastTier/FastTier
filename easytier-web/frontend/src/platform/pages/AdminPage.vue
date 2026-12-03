@@ -22,6 +22,7 @@ const registration = ref('open');
 const defaults = ref('{}');
 const gateway = ref({ public_url: '', epay_url: '', epay_pid: '', epay_key: '' });
 const mail = ref({ provider: 'capture', from: '', key: '' });
+const oidc = ref({ issuer: '', client_id: '', secret: '', label: '' });
 const messages = ref<MailMessage[]>([]);
 const ready = ref(false);
 const MASK = '********';
@@ -59,6 +60,7 @@ async function load() {
         defaults.value = s.settings.billing_default_entitlements ?? '{}';
         gateway.value = { public_url: s.settings.public_url ?? '', epay_url: s.settings.epay_url ?? '', epay_pid: s.settings.epay_pid ?? '', epay_key: s.settings.epay_key ?? '' };
         mail.value = { provider: s.settings.mail_provider ?? 'capture', from: s.settings.mail_from ?? '', key: s.settings.resend_key ?? '' };
+        oidc.value = { issuer: s.settings.oidc_issuer ?? '', client_id: s.settings.oidc_client_id ?? '', secret: s.settings.oidc_client_secret ?? '', label: s.settings.oidc_label ?? '' };
     } catch (error) { notify.fail(error); } finally { ready.value = true; }
 }
 onMounted(load);
@@ -82,6 +84,17 @@ async function saveMail() {
         await api.saveSetting('mail_provider', mail.value.provider);
         if (mail.value.from) await api.saveSetting('mail_from', mail.value.from.trim());
         if (mail.value.key && mail.value.key !== MASK) await api.saveSetting('resend_key', mail.value.key.trim());
+        notify.ok(tr('common.saved'));
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
+async function saveOidc() {
+    try {
+        if (oidc.value.issuer) await api.saveSetting('oidc_issuer', oidc.value.issuer.trim());
+        if (oidc.value.client_id) await api.saveSetting('oidc_client_id', oidc.value.client_id.trim());
+        if (oidc.value.label) await api.saveSetting('oidc_label', oidc.value.label.trim());
+        if (oidc.value.secret && oidc.value.secret !== MASK) await api.saveSetting('oidc_client_secret', oidc.value.secret.trim());
         notify.ok(tr('common.saved'));
         await load();
     } catch (error) { notify.fail(error); }
@@ -195,6 +208,18 @@ function removeCode(code: RedeemCode) {
                 <div class="ft-field"><label>{{ tr('mail.key') }}</label><InputText v-model="mail.key" type="password" autocomplete="new-password" data-testid="mail-key" /></div>
                 <small class="ft-muted">{{ tr('mail.capture_hint') }}</small>
                 <div class="ft-row" style="justify-content: flex-end"><Button type="submit" :label="tr('common.save')" data-testid="mail-save" /></div>
+            </form>
+        </section>
+
+        <section class="ft-card">
+            <h2>{{ tr('oidc.title') }}</h2>
+            <form class="ft-form" style="max-width: 560px" @submit.prevent="saveOidc">
+                <div class="ft-field"><label>{{ tr('oidc.issuer') }}</label><InputText v-model="oidc.issuer" placeholder="https://id.example.com" data-testid="oidc-issuer" /></div>
+                <div class="ft-field"><label>{{ tr('oidc.client_id') }}</label><InputText v-model="oidc.client_id" data-testid="oidc-client" /></div>
+                <div class="ft-field"><label>{{ tr('oidc.secret') }}</label><InputText v-model="oidc.secret" type="password" autocomplete="new-password" data-testid="oidc-secret" /></div>
+                <div class="ft-field"><label>{{ tr('oidc.label') }}</label><InputText v-model="oidc.label" placeholder="Company SSO" data-testid="oidc-label" /></div>
+                <small class="ft-muted">{{ tr('oidc.hint') }}</small>
+                <div class="ft-row" style="justify-content: flex-end"><Button type="submit" :label="tr('common.save')" data-testid="oidc-save" /></div>
             </form>
         </section>
 

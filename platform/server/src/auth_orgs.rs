@@ -82,7 +82,7 @@ pub async fn register(State(app): State<App>, headers: HeaderMap, bytes: Bytes) 
     created(json!({ "token": token, "user": public_user(&user) }))
 }
 
-async fn create_session(app: &App, user_id: &str, headers: &HeaderMap) -> Res<String> {
+pub(crate) async fn create_session(app: &App, user_id: &str, headers: &HeaderMap) -> Res<String> {
     let token = random_token(32);
     let agent: String = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").chars().take(200).collect();
     run(

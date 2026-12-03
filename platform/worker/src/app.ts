@@ -89,6 +89,19 @@ function validEmail(value: string): boolean {
     && !domain.includes("..") && !/\s/.test(value);
 }
 
+const b64url = (data: string | Uint8Array | ArrayBuffer): string => {
+  const bytes = typeof data === "string" ? new TextEncoder().encode(data)
+    : data instanceof Uint8Array ? data : new Uint8Array(data);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
+
+const unb64url = (text: string): Uint8Array => {
+  const padded = text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "=");
+  return Uint8Array.from(atob(padded), (character) => character.charCodeAt(0));
+};
+
 function flag(body: any, key: string): number | undefined {
   const value = body?.[key];
   if (value === undefined) return undefined;
@@ -347,6 +360,110 @@ export function createApp(deps: Deps) {
     await exec(db, "DELETE FROM sessions WHERE user_id = ?", user.id);
     await audit(null, user.id, "auth.password_reset", "user", user.id);
     return c.json({ ok: true });
+  });
+
+  api.get("/auth/oidc/meta", async (c) => {
+    const enabled = Boolean((await setting("oidc_issuer")) && (await setting("oidc_client_id")));
+    return c.json({ enabled, label: (await setting("oidc_label")) ?? "" });
+  });
+
+  api.post("/auth/oidc/start", async (c) => {
+    const provider = await oidcProvider();
+    const body = await c.req.json().catch(() => ({}));
+    const wanted = str(body, "redirect", { max: 512 }) ?? "/p";
+    const redirectTo = wanted.startsWith("/p") ? wanted : "/p";
+    const state = randomToken(24);
+    const verifier = randomToken(32);
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+    const redirectUri = await oidcCallbackUrl(c);
+    await exec(db, "DELETE FROM oidc_states WHERE created_at < ?", now() - 3600);
+    await exec(
+      db,
+      "INSERT INTO oidc_states (state, verifier, redirect_uri, redirect_to, created_at) VALUES (?,?,?,?,?)",
+      state, verifier, redirectUri, redirectTo, now(),
+    );
+    const params = new URLSearchParams({
+      response_type: "code", client_id: provider.client_id, redirect_uri: redirectUri,
+      scope: "openid email profile", state, nonce: state,
+      code_challenge: b64url(new Uint8Array(digest)), code_challenge_method: "S256",
+    });
+    return c.json({ url: `${provider.auth_url}?${params}`, state });
+  });
+
+  api.get("/auth/oidc/callback", async (c) => {
+    const code = c.req.query("code") ?? "";
+    const state = c.req.query("state") ?? "";
+    if (!code || !state) throw bad("invalid_state");
+    const pending = await one<any>(db, "SELECT * FROM oidc_states WHERE state = ?", state);
+    if (!pending) throw bad("invalid_state");
+    await exec(db, "DELETE FROM oidc_states WHERE state = ?", state);
+    if (pending.created_at < now() - 600) throw bad("invalid_state");
+
+    const provider = await oidcProvider();
+    const form = new URLSearchParams({
+      grant_type: "authorization_code", code, redirect_uri: pending.redirect_uri,
+      client_id: provider.client_id, code_verifier: pending.verifier,
+    });
+    if (provider.client_secret) form.set("client_secret", provider.client_secret);
+    let tokens: any;
+    try {
+      const response = await fetch(provider.token_url, {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form,
+      });
+      if (!response.ok) throw bad("oidc_failed");
+      tokens = await response.json();
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw bad("oidc_failed");
+    }
+    if (!tokens?.id_token) throw bad("oidc_failed");
+    const claims = await verifyIdToken(provider, tokens.id_token, state);
+    const subject = typeof claims.sub === "string" && claims.sub ? claims.sub : "";
+    if (!subject) throw bad("oidc_failed");
+    if (claims.email_verified === false || claims.email_verified === "false") throw bad("email_unverified");
+    const email = typeof claims.email === "string" ? claims.email.toLowerCase() : "";
+    if (!email) throw bad("oidc_no_email");
+
+    let user = await one<any>(db, "SELECT * FROM users WHERE oidc_issuer = ? AND oidc_subject = ?", provider.issuer, subject);
+    if (!user) {
+      user = await one<any>(db, "SELECT * FROM users WHERE email = ?", email);
+      if (user) {
+        if (user.oidc_subject && user.oidc_subject !== subject) throw bad("oidc_conflict");
+        await exec(db, "UPDATE users SET oidc_issuer = ?, oidc_subject = ? WHERE id = ?", provider.issuer, subject, user.id);
+      } else {
+        const id = uuid();
+        await exec(
+          db,
+          "INSERT INTO users (id, email, username, password_hash, display_name, is_super_admin, created_at, oidc_issuer, oidc_subject) VALUES (?,?,NULL,NULL,?,0,?,?,?)",
+          id, email, typeof claims.name === "string" && claims.name ? claims.name : email, now(), provider.issuer, subject,
+        );
+        user = await one<any>(db, "SELECT * FROM users WHERE id = ?", id);
+      }
+    }
+
+    const ticket = randomToken(24);
+    await exec(
+      db,
+      "INSERT INTO oidc_tickets (ticket_hash, user_id, redirect_to, expires_at, created_at) VALUES (?,?,?,?,?)",
+      await sha256Hex(ticket), user.id, pending.redirect_to, now() + 120, now(),
+    );
+    const base = ((await setting("public_url")) ?? "").replace(/\/+$/, "");
+    return c.redirect(`${base}/#/p/oidc?ticket=${ticket}`, 303);
+  });
+
+  api.post("/auth/oidc/exchange", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const ticket = str(body, "ticket", { required: true, max: 128 })!;
+    const hash = await sha256Hex(ticket);
+    const row = await one<any>(db, "SELECT * FROM oidc_tickets WHERE ticket_hash = ?", hash);
+    if (!row) throw bad("invalid_ticket");
+    await exec(db, "DELETE FROM oidc_tickets WHERE ticket_hash = ?", hash);
+    if (row.expires_at < now()) throw bad("invalid_ticket");
+    const user = await one<any>(db, "SELECT * FROM users WHERE id = ? AND status = 'active'", row.user_id);
+    if (!user) throw bad("invalid_ticket");
+    const token = await createSession(user.id, c.req.header("user-agent") ?? "");
+    await audit(null, user.id, "auth.oidc_login", "user", user.id);
+    return c.json({ token, user: publicUser(user), redirect: row.redirect_to });
   });
 
   api.post("/auth/totp/setup", async (c) => {
@@ -1601,8 +1718,8 @@ export function createApp(deps: Deps) {
   });
 
   // ----------------------------------------------------------------- billing
-  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key"];
-  const SECRET_SETTINGS = ["epay_key", "resend_key"];
+  const SETTINGS = ["registration", "billing_enforce", "billing_default_entitlements", "public_url", "epay_url", "epay_pid", "epay_key", "mail_provider", "mail_from", "resend_key", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_label"];
+  const SECRET_SETTINGS = ["epay_key", "resend_key", "oidc_client_secret"];
   const MASK = "********";
   const cents = (value: unknown, key: string, min = 0) => {
     if (!Number.isInteger(value) || (value as number) < min || (value as number) > 10 ** 12) throw bad("invalid_request", `${key} must be an integer >= ${min}`);
@@ -1643,6 +1760,84 @@ export function createApp(deps: Deps) {
       "INSERT INTO mail_outbox (id, to_addr, subject, body, provider, error, created_at) VALUES (?,?,?,?,?,?,?)",
       uuid(), to, subject, body, used, error, now(),
     );
+  }
+
+  /** Discovery, the callback URL and RS256 verification shared by the OIDC routes. */
+  async function oidcProvider() {
+    const configured = await setting("oidc_issuer");
+    const clientId = await setting("oidc_client_id");
+    if (!configured || !clientId) throw bad("oidc_unavailable");
+    const issuer = configured.replace(/\/+$/, "");
+    let meta: any;
+    try {
+      const response = await fetch(`${issuer}/.well-known/openid-configuration`);
+      if (!response.ok) throw new Error("discovery");
+      meta = await response.json();
+    } catch {
+      throw bad("oidc_unavailable");
+    }
+    if (String(meta?.issuer ?? "").replace(/\/+$/, "") !== issuer) throw bad("oidc_unavailable");
+    const endpoint = (key: string) => {
+      const value = meta?.[key];
+      if (typeof value !== "string" || !value.startsWith("http")) throw bad("oidc_unavailable");
+      return value;
+    };
+    return {
+      issuer,
+      auth_url: endpoint("authorization_endpoint"),
+      token_url: endpoint("token_endpoint"),
+      jwks_url: endpoint("jwks_uri"),
+      client_id: clientId,
+      client_secret: (await setting("oidc_client_secret")) ?? "",
+    };
+  }
+
+  async function oidcCallbackUrl(c: Context) {
+    const base = ((await setting("public_url")) ?? "").replace(/\/+$/, "");
+    return `${base || new URL(c.req.url).origin}/api/platform/v1/auth/oidc/callback`;
+  }
+
+  async function verifyIdToken(provider: any, token: string, nonce: string): Promise<any> {
+    const [head, payload, signature] = token.split(".");
+    if (!head || !payload || !signature) throw bad("oidc_failed");
+    let header: any, claims: any;
+    try {
+      header = JSON.parse(new TextDecoder().decode(unb64url(head)));
+      claims = JSON.parse(new TextDecoder().decode(unb64url(payload)));
+    } catch {
+      throw bad("oidc_failed");
+    }
+    const audience = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+    if (header.alg !== "RS256"
+      || String(claims.iss ?? "").replace(/\/+$/, "") !== provider.issuer
+      || !audience.includes(provider.client_id)
+      || !(Number(claims.exp) >= now())
+      || claims.nonce !== nonce) {
+      throw bad("oidc_failed");
+    }
+    let keys: any[] = [];
+    try {
+      const document: any = await (await fetch(provider.jwks_url)).json();
+      keys = document?.keys ?? [];
+    } catch {
+      throw bad("oidc_failed");
+    }
+    const jwk = keys.find((key) => key.kty === "RSA" && (!header.kid || key.kid === header.kid));
+    if (!jwk) throw bad("oidc_failed");
+    let valid = false;
+    try {
+      const key = await crypto.subtle.importKey(
+        "jwk", { kty: "RSA", n: jwk.n, e: jwk.e, alg: "RS256", ext: true },
+        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"],
+      );
+      valid = await crypto.subtle.verify(
+        "RSASSA-PKCS1-v1_5", key, unb64url(signature), new TextEncoder().encode(`${head}.${payload}`),
+      );
+    } catch {
+      throw bad("oidc_failed");
+    }
+    if (!valid) throw bad("oidc_failed");
+    return claims;
   }
 
   /** Plans, add-ons and the free-tier default merged into one set of quotas. */
@@ -1781,7 +1976,7 @@ export function createApp(deps: Deps) {
     if (key === "registration" && !["open", "closed", "invite_only"].includes(value)) throw bad("invalid_request", "value");
     if (key === "billing_enforce" && !["0", "1"].includes(value)) throw bad("invalid_request", "value");
     if (key === "billing_default_entitlements") call("pricing.entitlements", { plans: [json(value, null)] });
-    if ((key === "public_url" || key === "epay_url") && !/^https?:\/\/[^\s/]+[^\s]*$/.test(value)) throw bad("invalid_request", "value must be an http(s) URL");
+    if ((key === "public_url" || key === "epay_url" || key === "oidc_issuer") && !/^https?:\/\/[^\s/]+[^\s]*$/.test(value)) throw bad("invalid_request", "value must be an http(s) URL");
     if (key === "mail_provider" && !["capture", "resend"].includes(value)) throw bad("invalid_request", "value");
     const secret = SECRET_SETTINGS.includes(key);
     await exec(db, "INSERT INTO settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value);

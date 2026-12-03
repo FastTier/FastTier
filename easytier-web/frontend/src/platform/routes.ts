@@ -16,6 +16,7 @@ import OrgSettingsPage from './pages/OrgSettingsPage.vue';
 import OrgsPage from './pages/OrgsPage.vue';
 import GatewaySigninPage from './pages/GatewaySigninPage.vue';
 import JoinPage from './pages/JoinPage.vue';
+import OidcPage from './pages/OidcPage.vue';
 import { applyAppearance, clearAppearance } from './theme';
 import { refreshSession, session } from './session';
 import { setUnauthorizedHandler } from './api';
@@ -25,6 +26,7 @@ export const platformRoutes: RouteRecordRaw[] = [
     { path: '/p/login', name: 'p-login', component: AuthPage, props: { registering: false }, meta: { platform: true } },
     { path: '/p/register', name: 'p-register', component: AuthPage, props: { registering: true }, meta: { platform: true } },
     { path: '/p/gateway', name: 'p-gateway', component: GatewaySigninPage, meta: { platform: true, auth: true } },
+    { path: '/p/oidc', name: 'p-oidc', component: OidcPage, meta: { platform: true } },
     {
         path: '/p', component: PlatformShell, meta: { platform: true, auth: true }, children: [
             { path: '', name: 'p-overview', component: OverviewPage },

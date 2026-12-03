@@ -23,6 +23,7 @@ mod gateway;
 mod plugins;
 mod limits;
 mod networks;
+mod oidc;
 mod webhooks;
 pub mod util;
 
@@ -48,6 +49,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0013_device_keys.sql", include_str!("../../migrations/0013_device_keys.sql")),
     ("0014_device_health.sql", include_str!("../../migrations/0014_device_health.sql")),
     ("0015_password_reset.sql", include_str!("../../migrations/0015_password_reset.sql")),
+    ("0016_oidc.sql", include_str!("../../migrations/0016_oidc.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -106,6 +108,10 @@ pub fn router(app: App) -> Router {
         .route("/auth/tokens/{id}", delete(a::delete_token))
         .route("/auth/password/forgot", post(account::forgot_password))
         .route("/auth/password/reset", post(account::reset_password))
+        .route("/auth/oidc/meta", get(oidc::meta))
+        .route("/auth/oidc/start", post(oidc::start))
+        .route("/auth/oidc/callback", get(oidc::callback))
+        .route("/auth/oidc/exchange", post(oidc::exchange))
         .route("/me", get(a::me))
         .route("/orgs/discover", get(a::discover))
         .route("/orgs", post(a::create_org))

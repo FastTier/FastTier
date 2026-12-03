@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { mkdir } from 'node:fs/promises';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { createServer } from 'node:http';
 import { chromium } from 'playwright';
 
@@ -768,6 +768,89 @@ test('an invited user joins through the emailed deep link', async () => {
         await guest.locator('[data-testid=org-switch]').getByText(org.name).waitFor({ timeout: 8000 });
         if (screenshotDir) await guest.screenshot({ path: `${screenshotDir}/join-deep-link.png` });
     } finally { await guest.close(); }
+});
+
+test('a user signs in through OpenID Connect', async () => {
+    const email = `sso-${suffix}@example.com`;
+    const pair = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const jwk = pair.publicKey.export({ format: 'jwk' });
+    const codes = new Map();
+    let idpUrl = '';
+    const idp = createServer(async (request, response) => {
+        const url = new URL(request.url, 'http://127.0.0.1');
+        const send = (status, data, headers = {}) => {
+            response.writeHead(status, { 'content-type': 'application/json', ...headers });
+            response.end(JSON.stringify(data));
+        };
+        if (url.pathname === '/.well-known/openid-configuration') {
+            return send(200, {
+                issuer: idpUrl,
+                authorization_endpoint: `${idpUrl}/authorize`,
+                token_endpoint: `${idpUrl}/token`,
+                jwks_uri: `${idpUrl}/jwks`,
+            });
+        }
+        if (url.pathname === '/jwks') return send(200, { keys: [{ ...jwk, kid: 'test-key', alg: 'RS256', use: 'sig' }] });
+        if (url.pathname === '/authorize') {
+            const code = randomBytes(8).toString('hex');
+            codes.set(code, { nonce: url.searchParams.get('nonce'), challenge: url.searchParams.get('code_challenge') });
+            const location = `${url.searchParams.get('redirect_uri')}?code=${code}&state=${url.searchParams.get('state')}`;
+            return send(302, {}, { location });
+        }
+        if (url.pathname === '/token') {
+            let body = '';
+            for await (const chunk of request) body += chunk;
+            const params = new URLSearchParams(body);
+            const entry = codes.get(params.get('code'));
+            codes.delete(params.get('code'));
+            if (!entry) return send(400, { error: 'invalid_grant' });
+            const challenge = createHash('sha256').update(params.get('code_verifier') ?? '').digest('base64url');
+            if (challenge !== entry.challenge) return send(400, { error: 'invalid_grant' });
+            const seconds = Math.floor(Date.now() / 1000);
+            const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'test-key' })).toString('base64url');
+            const payload = Buffer.from(JSON.stringify({
+                iss: idpUrl, aud: 'fasttier-test', sub: `sso-${suffix}`, email, email_verified: true,
+                nonce: entry.nonce, iat: seconds, exp: seconds + 300,
+            })).toString('base64url');
+            const signature = sign('sha256', Buffer.from(`${header}.${payload}`), pair.privateKey).toString('base64url');
+            return send(200, { access_token: 'test', token_type: 'Bearer', id_token: `${header}.${payload}.${signature}` });
+        }
+        send(404, { error: 'not_found' });
+    });
+    await new Promise(resolve => idp.listen(0, '127.0.0.1', resolve));
+    idpUrl = `http://127.0.0.1:${idp.address().port}`;
+
+    const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
+    const save = (key, value) => fetch(`${base}/api/platform/v1/admin/settings`, {
+        method: 'PUT', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ key, value }),
+    });
+
+    const guest = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    try {
+        for (const [key, value] of [
+            ['public_url', base], ['oidc_issuer', idpUrl], ['oidc_client_id', 'fasttier-test'], ['oidc_client_secret', 'test-secret'],
+        ]) {
+            assert.equal((await save(key, value)).status, 200, key);
+        }
+        await guest.addInitScript(() => { try { localStorage.setItem('ft-locale', 'en'); } catch { /* opaque origin */ } });
+        await guest.goto(`${base}/#/p/login`);
+        await guest.locator('[data-testid=oidc-login]').waitFor({ timeout: 8000 });
+        await guest.locator('[data-testid=oidc-login]').click();
+        await guest.waitForURL(/#\/p$/, { timeout: 20000 });
+        const me = await guest.evaluate(async () => {
+            const response = await fetch('/api/platform/v1/me', {
+                headers: { authorization: `Bearer ${localStorage.getItem('ft-platform-token')}` },
+            });
+            return response.json();
+        });
+        assert.equal(me.user.email, email);
+        await guest.locator('[data-testid=org-switch]').waitFor();
+        if (screenshotDir) await guest.screenshot({ path: `${screenshotDir}/single-sign-on.png` });
+    } finally {
+        await guest.close();
+        idp.close();
+    }
 });
 
 test('collapsing the sidebar keeps two-character labels', async () => {

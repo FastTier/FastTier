@@ -5,7 +5,7 @@
 // It expects a freshly created, empty database: the first registered user
 // becomes the super admin.
 import assert from "node:assert/strict";
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { createServer } from "node:http";
 import { after, before, describe, it } from "node:test";
 
@@ -272,6 +272,137 @@ describe("password recovery", () => {
     assert.ok(fresh.token);
     await fails("GET", "/me", { token }, 401);
     await fails("POST", "/auth/password/reset", { body: { email, code, password: "another-password-1" } }, 400, "invalid_code");
+  });
+});
+
+describe("single sign-on (OpenID Connect)", () => {
+  let idp;
+  let idpBase;
+  let privateKey;
+  let identity;
+  const codes = new Map();
+
+  before(async () => {
+    const pair = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    privateKey = pair.privateKey;
+    const jwk = pair.publicKey.export({ format: "jwk" });
+    idp = createServer(async (request, response) => {
+      const url = new URL(request.url, "http://127.0.0.1");
+      const send = (status, data, headers = {}) => {
+        response.writeHead(status, { "content-type": "application/json", ...headers });
+        response.end(JSON.stringify(data));
+      };
+      if (url.pathname === "/.well-known/openid-configuration") {
+        return send(200, {
+          issuer: idpBase,
+          authorization_endpoint: `${idpBase}/authorize`,
+          token_endpoint: `${idpBase}/token`,
+          jwks_uri: `${idpBase}/jwks`,
+        });
+      }
+      if (url.pathname === "/jwks") {
+        return send(200, { keys: [{ ...jwk, kid: "test-key", alg: "RS256", use: "sig" }] });
+      }
+      if (url.pathname === "/authorize") {
+        const code = randomBytes(8).toString("hex");
+        codes.set(code, {
+          nonce: url.searchParams.get("nonce"),
+          challenge: url.searchParams.get("code_challenge"),
+          identity,
+        });
+        const location = `${url.searchParams.get("redirect_uri")}?code=${code}&state=${url.searchParams.get("state")}`;
+        return send(302, {}, { location });
+      }
+      if (url.pathname === "/token") {
+        let body = "";
+        for await (const chunk of request) body += chunk;
+        const params = new URLSearchParams(body);
+        const entry = codes.get(params.get("code"));
+        codes.delete(params.get("code"));
+        if (!entry || entry.identity.verified === false) return send(400, { error: "invalid_grant" });
+        const challenge = createHash("sha256").update(params.get("code_verifier") ?? "").digest("base64url");
+        if (challenge !== entry.challenge) return send(400, { error: "invalid_grant" });
+        const seconds = Math.floor(Date.now() / 1000);
+        const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "test-key" })).toString("base64url");
+        const payload = Buffer.from(JSON.stringify({
+          iss: idpBase,
+          aud: "fasttier-test",
+          sub: entry.identity.sub,
+          email: entry.identity.email,
+          email_verified: true,
+          nonce: entry.nonce,
+          iat: seconds,
+          exp: seconds + 300,
+        })).toString("base64url");
+        const signature = sign("sha256", Buffer.from(`${header}.${payload}`), privateKey).toString("base64url");
+        return send(200, { access_token: "test-access-token", token_type: "Bearer", id_token: `${header}.${payload}.${signature}` });
+      }
+      send(404, { error: "not_found" });
+    });
+    await new Promise((resolve) => idp.listen(0, "127.0.0.1", resolve));
+    idpBase = `http://127.0.0.1:${idp.address().port}`;
+    for (const [key, value] of [
+      ["oidc_issuer", idpBase],
+      ["oidc_client_id", "fasttier-test"],
+      ["oidc_client_secret", "test-secret"],
+      ["public_url", BASE],
+    ]) {
+      await ok("PUT", "/admin/settings", { token: state.admin, body: { key, value } });
+    }
+  });
+
+  after(() => idp?.close());
+
+  /** Runs the authorisation step and returns the callback URL the IdP chose. */
+  const begin = async (email, sub, redirect = "/p") => {
+    identity = { email, sub };
+    const start = await ok("POST", "/auth/oidc/start", { body: { redirect } });
+    assert.match(start.url, new RegExp(`^${idpBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/authorize\\?`));
+    const authorize = await fetch(start.url, { redirect: "manual" });
+    assert.equal(authorize.status, 302);
+    return authorize.headers.get("location");
+  };
+
+  const ticketOf = async (callback) => {
+    const response = await fetch(callback, { redirect: "manual" });
+    assert.equal(response.status, 303, `callback -> ${response.status}`);
+    const location = response.headers.get("location");
+    const hash = location.includes("#") ? location.slice(location.indexOf("#") + 1) : location;
+    const ticket = new URL(hash, "http://ticket.invalid").searchParams.get("ticket");
+    assert.ok(ticket, location);
+    assert.ok(location.includes("/#/p/oidc?ticket="), location);
+    return ticket;
+  };
+
+  it("signs in a new user with PKCE and a one-time ticket", async () => {
+    const meta = await ok("GET", "/auth/oidc/meta");
+    assert.equal(meta.enabled, true);
+    const ticket = await ticketOf(await begin("sso@example.com", "sso-1", "/p/networks"));
+    const exchanged = await ok("POST", "/auth/oidc/exchange", { body: { ticket } });
+    assert.equal(exchanged.user.email, "sso@example.com");
+    assert.equal(exchanged.redirect, "/p/networks");
+    await ok("GET", "/me", { token: exchanged.token });
+    await fails("POST", "/auth/oidc/exchange", { body: { ticket } }, 400, "invalid_ticket");
+  });
+
+  it("links an existing account by email and refuses another subject", async () => {
+    const bob = await ok("POST", "/auth/login", { body: { identifier: "bob@example.com", password: "battery-staple" } });
+    const ticket = await ticketOf(await begin("bob@example.com", "sso-bob"));
+    const exchanged = await ok("POST", "/auth/oidc/exchange", { body: { ticket } });
+    assert.equal(exchanged.user.id, bob.user.id);
+    const conflict = await fetch(await begin("bob@example.com", "sso-other"), { redirect: "manual" });
+    assert.equal(conflict.status, 400);
+    assert.equal((await conflict.json()).error.code, "oidc_conflict");
+  });
+
+  it("rejects unverified addresses and unknown states", async () => {
+    identity = { email: "unverified@example.com", sub: "sso-unverified", verified: false };
+    const start = await ok("POST", "/auth/oidc/start", { body: {} });
+    const authorize = await fetch(start.url, { redirect: "manual" });
+    const callback = await fetch(authorize.headers.get("location"), { redirect: "manual" });
+    assert.equal(callback.status, 400);
+    await fails("GET", "/auth/oidc/callback?code=x&state=unknown", {}, 400, "invalid_state");
+    await fails("POST", "/auth/oidc/exchange", { body: { ticket: "nope" } }, 400, "invalid_ticket");
   });
 });
 

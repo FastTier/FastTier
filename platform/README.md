@@ -161,6 +161,36 @@ is visible instead of silently dropping codes. The console lists the same
 outbox under the mail settings, with the provider and delivery error of each
 message.
 
+## Single sign-on
+
+Set `oidc_issuer` (the issuer URL), `oidc_client_id` and optionally
+`oidc_client_secret` and `oidc_label` on the platform admin page; the login
+screen then offers a single sign-on button whenever the issuer and client ID
+are both present.
+
+```
+GET  /auth/oidc/meta
+POST /auth/oidc/start      {redirect?}
+GET  /auth/oidc/callback   ?code&state
+POST /auth/oidc/exchange   {ticket}
+```
+
+`start` discovers the provider through
+`{issuer}/.well-known/openid-configuration`, creates a state with a PKCE
+`S256` challenge and answers `{url}` for the browser. The callback spends the
+state, exchanges the code at the token endpoint and verifies the `id_token`
+signature (RS256, the `kid` from the provider's JWKS) plus `iss`, `aud`, `exp`
+and `nonce`. A matching `oidc_issuer`/`oidc_subject` signs in an existing
+account; otherwise the address links to a local account, or a new account is
+created without a password. An identity already bound to another subject
+answers 400 `oidc_conflict`, an unverified address 400 `email_unverified`.
+
+The browser then receives a one-time ticket, valid for two minutes, and trades
+it for a session at `exchange`; the frontend returns to the requested page
+afterwards. The callback URL is `{public_url}/api/platform/v1/auth/oidc/callback`,
+so `public_url` must be the address users reach the platform at when it is set
+behind a proxy.
+
 ## Access gateway
 
 An application published on a network is served by the node named as its

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import Button from 'primevue/button';
 import InputText from 'primevue/inputtext';
@@ -29,6 +29,25 @@ const recovery = ref<'off' | 'forgot' | 'reset'>('off');
 const resetEmail = ref('');
 const resetCode = ref('');
 const newPassword = ref('');
+const sso = ref({ enabled: false, label: '' });
+
+onMounted(async () => {
+    try { sso.value = await api.oidcMeta(); } catch { /* single sign-on simply stays hidden */ }
+});
+
+function targetPath(): string {
+    const redirect = route.query.redirect;
+    return typeof redirect === 'string' && redirect.startsWith('/p') ? redirect : '/p';
+}
+
+async function startSso() {
+    if (busy.value) return;
+    busy.value = true;
+    try {
+        const { url } = await api.oidcStart(targetPath());
+        window.location.href = url;
+    } catch (error) { notify.fail(error); busy.value = false; }
+}
 
 const canSubmit = computed(() => (props.registering ? email.value.trim() !== '' : identifier.value.trim() !== '') && password.value.length > 0 && (!needsTotp.value || totp.value.trim().length === 6));
 const canRecover = computed(() => recovery.value === 'forgot'
@@ -78,8 +97,7 @@ async function submit() {
             : await api.login(identifier.value.trim(), password.value, needsTotp.value ? totp.value.trim() : undefined);
         startSession(result.token, result.user);
         await refreshSession();
-        const redirect = route.query.redirect;
-        router.replace(typeof redirect === 'string' && redirect.startsWith('/p') ? redirect : '/p');
+        router.replace(targetPath());
     } catch (error) {
         if (error instanceof ApiError && error.code === 'totp_required') {
             needsTotp.value = true;
@@ -149,6 +167,7 @@ function cycleMode() {
                         {{ tr(registering ? 'auth.to_login' : 'auth.to_register') }}
                     </router-link>
                     <Button v-if="!registering" type="button" :label="tr('auth.forgot')" severity="secondary" text size="small" data-testid="forgot-link" @click="openRecovery" />
+                    <Button v-if="!registering && sso.enabled" type="button" :label="sso.label || tr('auth.sso')" icon="pi pi-key" severity="secondary" outlined data-testid="oidc-login" @click="startSso" />
                 </template>
             </div>
         </form>
