@@ -299,9 +299,9 @@ mod tests {
     fn routes_become_proxy_and_exit_settings() {
         let mut n = net();
         n.routes = vec![
-            Route { cidr: "192.168.1.0/24".into(), mapped_cidr: Some("10.200.1.0/24".into()), kind: "subnet".into(), via_node_id: Some("dev".into()), backup_node_id: None },
-            Route { cidr: "192.168.9.0/24".into(), mapped_cidr: None, kind: "subnet".into(), via_node_id: Some("p1".into()), backup_node_id: None },
-            Route { cidr: "0.0.0.0/0".into(), mapped_cidr: None, kind: "exit".into(), via_node_id: Some("p1".into()), backup_node_id: None },
+            Route { id: String::new(), generation: 0, cidr: "192.168.1.0/24".into(), mapped_cidr: Some("10.200.1.0/24".into()), kind: "subnet".into(), via_node_id: Some("dev".into()), backup_node_id: None },
+            Route { id: String::new(), generation: 0, cidr: "192.168.9.0/24".into(), mapped_cidr: None, kind: "subnet".into(), via_node_id: Some("p1".into()), backup_node_id: None },
+            Route { id: String::new(), generation: 0, cidr: "0.0.0.0/0".into(), mapped_cidr: None, kind: "exit".into(), via_node_id: Some("p1".into()), backup_node_id: None },
         ];
         let t = parsed(&compile("dev", &n, 11020).unwrap());
         let proxies = t["proxy_network"].as_array().unwrap();
@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(t["exit_nodes"][0].as_str(), Some("10.126.0.2"));
         assert!(t.get("flags").is_none());
 
-        n.routes = vec![Route { cidr: "0.0.0.0/0".into(), mapped_cidr: None, kind: "exit".into(), via_node_id: Some("dev".into()), backup_node_id: None }];
+        n.routes = vec![Route { id: String::new(), generation: 0, cidr: "0.0.0.0/0".into(), mapped_cidr: None, kind: "exit".into(), via_node_id: Some("dev".into()), backup_node_id: None }];
         let t = parsed(&compile("dev", &n, 11020).unwrap());
         assert_eq!(t["flags"]["enable_exit_node"].as_bool(), Some(true));
         assert!(t.get("exit_nodes").is_none());

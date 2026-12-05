@@ -27,6 +27,7 @@ mod files;
 mod gateway;
 pub mod import;
 mod idempotency;
+mod lan_assets;
 mod legacy;
 mod plugins;
 mod limits;
@@ -76,6 +77,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0028_node_upgrade.sql", include_str!("../../migrations/0028_node_upgrade.sql")),
     ("0029_vless_portal.sql", include_str!("../../migrations/0029_vless_portal.sql")),
     ("0030_ssh_sessions.sql", include_str!("../../migrations/0030_ssh_sessions.sql")),
+    ("0031_route_receipts.sql", include_str!("../../migrations/0031_route_receipts.sql")),
+    ("0032_lan_assets.sql", include_str!("../../migrations/0032_lan_assets.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -200,6 +203,8 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/node-templates/{id}/apply", post(tpl::apply))
         .route("/orgs/{org}/files", get(fl::list).post(fl::upload))
         .route("/orgs/{org}/files/{id}", get(fl::download).delete(fl::delete))
+        .route("/orgs/{org}/lan-assets", get(lan_assets::list).post(lan_assets::create))
+        .route("/orgs/{org}/lan-assets/{id}", delete(lan_assets::remove))
         .route("/orgs/{org}/terminals", get(d::list_terminals))
         .route("/orgs/{org}/terminals/{id}", patch(d::patch_terminal).delete(d::delete_terminal))
         .route("/orgs/{org}/terminals/{id}/rotate", post(d::rotate_terminal))

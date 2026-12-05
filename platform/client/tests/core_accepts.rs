@@ -37,7 +37,7 @@ trait Tap: Sized {
 impl Tap for NetworkMap {}
 
 fn route(kind: &str, cidr: &str, via: &str) -> Route {
-    Route { cidr: cidr.into(), mapped_cidr: None, kind: kind.into(), via_node_id: Some(via.into()), backup_node_id: None }
+    Route { id: String::new(), generation: 0, cidr: cidr.into(), mapped_cidr: None, kind: kind.into(), via_node_id: Some(via.into()), backup_node_id: None }
 }
 
 #[test]
@@ -66,6 +66,8 @@ fn core_loads_subnet_proxy_and_exit_configs() {
 #[test]
 fn core_loads_a_mapped_subnet_proxy() {
     let mapped = Route {
+        id: "mapped-route".into(),
+        generation: 1,
         cidr: "192.168.50.0/24".into(),
         mapped_cidr: Some("10.200.50.0/24".into()),
         kind: "subnet".into(),

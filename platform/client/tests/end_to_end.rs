@@ -16,6 +16,10 @@ use uuid::Uuid;
 struct Recorder(Arc<Mutex<Vec<Plan>>>, Arc<Mutex<BTreeMap<Uuid, Counters>>>, Arc<Mutex<Vec<Vec<String>>>>, Arc<Mutex<Vec<(String, String)>>>);
 
 impl Applier for Recorder {
+    fn instance_running(&self, id: Uuid) -> Option<bool> {
+        Some(self.0.lock().unwrap().iter().any(|plan| plan.start.iter().chain(&plan.replace).any(|c| c.instance_id == id)))
+    }
+
     async fn apply(&mut self, plan: &Plan) -> Result<()> {
         self.0.lock().unwrap().push(plan.clone());
         Ok(())
@@ -195,6 +199,14 @@ async fn managed_gateway_updates_its_core_config_when_a_subnet_is_paused() {
         })
     };
     wait_for(&recorder.0, "initial proxy configuration", |plans| has_proxy_config(plans, previous, true)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let listing: Value = http.get(&routes).bearer_auth(&fx.token).send().await.unwrap().json().await.unwrap();
+            let row = &listing["routes"][0];
+            if row["receipt_status"] == "applied" && row["generation"] == row["receipt_generation"] { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("the running gateway must acknowledge the current generation");
     for enabled in [false, true] {
         let previous = recorder.0.lock().unwrap().len();
         send(http.patch(&route_url), &route_url, Some(&fx.token), json!({ "enabled": enabled })).await;

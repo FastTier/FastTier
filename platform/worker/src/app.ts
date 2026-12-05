@@ -2409,6 +2409,44 @@ export function createApp(deps: Deps) {
     return c.json({ ok: true });
   });
 
+  api.get("/orgs/:org/lan-assets", async (c) => {
+    const { org } = await orgAccess(c, c.req.param("org"));
+    return c.json({ assets: await many(db, "SELECT * FROM lan_assets WHERE org_id = ? ORDER BY name, id", org.id) });
+  });
+
+  api.post("/orgs/:org/lan-assets", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const body = await c.req.json().catch(() => ({}));
+    const name = str(body, "name", { required: true, max: 64 })!.trim();
+    if (!name) throw bad("invalid_request");
+    const network = str(body, "network_id", { required: true, max: 64 })!;
+    const gateway = str(body, "gateway_id", { required: true, max: 64 })!;
+    const address = str(body, "address", { required: true, max: 15 })!;
+    const parts = address.split(".");
+    if (parts.length !== 4 || parts.some(p => !/^\d{1,3}$/.test(p) || String(Number(p)) !== p || Number(p) > 255)) throw bad("invalid_address");
+    const mac = str(body, "mac", { max: 17 })?.toLowerCase() ?? null;
+    if (mac && (mac.length !== 17 || !/^([a-f0-9]{2}:){5}[a-f0-9]{2}$/.test(mac))) throw bad("invalid_mac");
+    const id = uuid();
+    const inserted = await exec(db, `INSERT INTO lan_assets(id,org_id,name,address,network_id,gateway_id,mac)
+      SELECT ?,?,?,?,?,?,? FROM node_networks nn JOIN nodes n ON n.id=nn.node_id JOIN networks w ON w.id=nn.network_id
+      WHERE n.id=? AND w.id=? AND n.org_id=? AND w.org_id=? ON CONFLICT(network_id,address) DO NOTHING`,
+      id, org.id, name, address, network, gateway, mac, gateway, network, org.id, org.id);
+    if (!inserted.meta.changes) {
+      if (await one(db, "SELECT 1 FROM lan_assets WHERE org_id=? AND network_id=? AND address=?", org.id, network, address)) throw new HttpError(409, "address_taken");
+      throw bad("invalid_gateway");
+    }
+    await audit(org.id, user.id, "lan_asset.create", "lan_asset", id, {});
+    return c.json({ id, org_id: org.id, name, address, network_id: network, gateway_id: gateway, mac }, 201);
+  });
+
+  api.delete("/orgs/:org/lan-assets/:id", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const id = c.req.param("id");
+    if (!(await exec(db, "DELETE FROM lan_assets WHERE id=? AND org_id=?", id, org.id)).meta.changes) throw notFound("asset_not_found");
+    await audit(org.id, user.id, "lan_asset.delete", "lan_asset", id, {});
+    return c.json({ ok: true });
+  });
+
   // ------------------------------------------------------------- terminals
   const terminalView = (t: any) => ({
     id: t.id,
@@ -4273,7 +4311,7 @@ export function createApp(deps: Deps) {
     const networks = [];
     for (const [vlessIndex, network] of joined.entries()) {
       const acl = (await one<any>(db, "SELECT * FROM acl_policies WHERE network_id = ?", network.id))!;
-      const routes = await many<any>(db, "SELECT cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes r WHERE network_id = ? AND approved = 1 AND enabled = 1 AND (kind != 'subnet' OR EXISTS (SELECT 1 FROM node_networks m WHERE m.network_id = r.network_id AND m.node_id = r.via_node_id))", network.id);
+      const routes = await many<any>(db, "SELECT id, generation, cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes r WHERE network_id = ? AND approved = 1 AND enabled = 1 AND (kind != 'subnet' OR EXISTS (SELECT 1 FROM node_networks m WHERE m.network_id = r.network_id AND m.node_id = r.via_node_id))", network.id);
       const dns = await many(db, "SELECT name, type, value, ttl FROM dns_records WHERE network_id = ?", network.id);
       const entry: any = {
         id: network.id,
@@ -4360,8 +4398,13 @@ export function createApp(deps: Deps) {
     const { kind, device } = await deviceAuth(c);
     const body = await c.req.json().catch(() => ({}));
     const health = healthReport(body.health);
+    const receipts = body.route_receipts;
+    if (receipts !== undefined && (!Array.isArray(receipts) || receipts.length > 64 || receipts.some(r => !r || !["applied", "failed"].includes(r.status) || !Number.isSafeInteger(r.generation) || r.generation < 1 || typeof r.id !== "string" || !r.id || new TextEncoder().encode(r.id).length > 64))) throw bad("invalid_route_receipts");
     return idempotent(c, kind, device.id, async () => {
       if (kind === "node") {
+        for (const receipt of receipts ?? []) {
+          await exec(db, "UPDATE routes SET receipt_status = ?, receipt_generation = generation, receipt_at = ? WHERE id = ? AND generation = ? AND kind = 'subnet' AND enabled = 1 AND approved = 1 AND via_node_id = ? AND EXISTS (SELECT 1 FROM node_networks m JOIN nodes n ON n.id = m.node_id WHERE m.network_id = routes.network_id AND m.node_id = routes.via_node_id AND n.status = 'active')", receipt.status, now(), receipt.id, receipt.generation, device.id);
+        }
         const sets = ["last_seen = ?"];
         const values: unknown[] = [now()];
         if (typeof body.load === "number" && body.load >= 0 && body.load <= 1) (sets.push("load = ?"), values.push(body.load));

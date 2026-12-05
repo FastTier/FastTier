@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
+import Dialog from 'primevue/dialog';
+import type { LanAsset } from '../api';
+import { useConfirmDelete } from '../use';
 import InputText from 'primevue/inputtext';
 import Button from 'primevue/button';
 import Select from 'primevue/select';
@@ -9,6 +12,7 @@ import { tr } from '../i18n';
 import { can, currentOrg } from '../session';
 import { formatTime, useNotify } from '../use';
 
+const displayName = (items: { id: string; name: string }[], id: string) => items.find(item => item.id === id)?.name ?? id;
 const route = useRoute();
 const notify = useNotify();
 const nodes = ref<NodeInfo[]>([]);
@@ -17,14 +21,63 @@ const networks = ref<Network[]>([]);
 const filter = ref('');
 const loading = ref(false);
 const failed = ref(false);
+const assets = ref<LanAsset[]>([]);
+const router = useRouter();
+const confirmDelete = useConfirmDelete();
+const showForm = ref(false);
+const busy = ref(false);
+const blank = () => ({ name: '', address: '', network_id: '', gateway_id: '', mac: '' });
+const draft = ref(blank());
+const formNetworks = ref<Network[]>([]);
+const gateways = computed(() => formNetworks.value.find(n => n.id === draft.value.network_id)?.members?.filter(m => m.kind === 'node') ?? []);
+watch(() => draft.value.network_id, () => { draft.value.gateway_id = ''; });
+async function openForm() {
+    const org = currentOrg.value?.id;
+    if (!org) return;
+    busy.value = true;
+    try {
+        const { networks: list } = await api.networks(org);
+        const details = await Promise.all(list.map(n => api.network(org, n.id)));
+        if (currentOrg.value?.id !== org) return;
+        formNetworks.value = details;
+        draft.value = blank();
+        showForm.value = true;
+    } catch (e) { notify.fail(e); } finally { busy.value = false; }
+}
+async function register() {
+    const org = currentOrg.value?.id;
+    if (!org || busy.value) return;
+    busy.value = true;
+    try {
+        const asset = await api.registerAsset(org, { ...draft.value, mac: draft.value.mac.trim() || null });
+        if (currentOrg.value?.id !== org) return;
+        assets.value.push(asset);
+        showForm.value = false;
+        await router.push({ name: 'p-device', params: { kind: 'lan', deviceId: asset.id } });
+    } catch (e) { notify.fail(e); } finally { busy.value = false; }
+}
+function removeAsset(asset: LanAsset) {
+    confirmDelete(asset.name, async () => {
+        if (currentOrg.value?.id !== asset.org_id) return;
+        try {
+            await api.deleteAsset(asset.org_id, asset.id);
+            if (currentOrg.value?.id !== asset.org_id) return;
+            assets.value = assets.value.filter(a => a.id !== asset.id);
+            await router.push({ name: 'p-devices' });
+        } catch (e) { notify.fail(e); }
+    });
+}
+const kindLabel = (kind: string) => tr(kind === 'lan' ? 'devices.lan' : kind === 'node' ? 'devices.managed_host' : 'devices.access_terminal');
 const devices = computed(() => [
+    ...assets.value.map(asset => ({ ...asset, kind: 'lan' as const, protocol: 'LAN', status: 'registered', online: null, last_seen: null })),
     ...nodes.value.map(node => ({ ...node, kind: 'node' as const, protocol: 'EasyTier' })),
     ...terminals.value.map(terminal => ({ ...terminal, kind: 'terminal' as const, online: null })),
 ]);
-const deviceKind = ref<'all' | 'node' | 'terminal'>('all');
+const deviceKind = ref<'all' | 'node' | 'terminal' | 'lan'>('all');
 const refreshVersion = ref(0);
 const kindOptions = computed(() => [
     { value: 'all', label: tr('nav.devices') },
+    { value: 'lan', label: tr('devices.lan') },
     { value: 'node', label: tr('devices.managed_host') },
     { value: 'terminal', label: tr('devices.access_terminal') },
 ]);
@@ -50,6 +103,8 @@ const memberships = computed(() => {
 watch([() => currentOrg.value?.id, refreshVersion], async ([org], _, onCleanup) => {
     let current = true;
     onCleanup(() => { current = false; });
+    showForm.value = false;
+    assets.value = [];
     nodes.value = [];
     terminals.value = [];
     networks.value = [];
@@ -57,8 +112,9 @@ watch([() => currentOrg.value?.id, refreshVersion], async ([org], _, onCleanup) 
     loading.value = !!org;
     if (!org) return;
     try {
-        const [hosts, endpoints] = await Promise.all([api.nodes(org), api.terminals(org)]);
+        const [hosts, endpoints, inventory] = await Promise.all([api.nodes(org), api.terminals(org), api.lanAssets(org)]);
         if (!current) return;
+        assets.value = inventory.assets;
         nodes.value = hosts.nodes;
         terminals.value = endpoints.terminals;
     } catch (error) {
@@ -104,7 +160,18 @@ watch([() => currentOrg.value?.id, () => selected.value?.id], async ([org, devic
     </section>
     <section v-else-if="route.params.deviceId" class="ft-card">
         <RouterLink :to="{ name: 'p-devices' }">{{ tr('nav.devices') }}</RouterLink>
-        <template v-if="selected">
+        <template v-if="selected?.kind === 'lan'">
+            <h2>{{ selected.name }}</h2>
+            <p>{{ tr('devices.lan') }} · {{ tr('devices.registered') }}</p>
+            <dl>
+                <dt>{{ tr('devices.address') }}</dt><dd>{{ selected.address }}</dd>
+                <dt>MAC</dt><dd>{{ selected.mac || tr('common.none') }}</dd>
+                <dt>{{ tr('nav.networks') }}</dt><dd><RouterLink :to="{ name: 'p-network', params: { id: selected.network_id } }">{{ displayName(networks, selected.network_id) }}</RouterLink></dd>
+                <dt>{{ tr('devices.gateway') }}</dt><dd><RouterLink :to="{ name: 'p-device', params: { kind: 'node', deviceId: selected.gateway_id } }">{{ displayName(nodes, selected.gateway_id) }}</RouterLink></dd>
+            </dl>
+            <Button v-if="can.network()" :label="tr('common.delete')" severity="danger" outlined @click="removeAsset(selected)" />
+        </template>
+        <template v-else-if="selected">
             <h2>{{ selected.name }}</h2>
             <p>{{ tr(selected.kind === 'node' ? 'devices.managed_host' : 'devices.access_terminal') }} · {{ selected.protocol }}</p>
             <dl>
@@ -147,6 +214,7 @@ watch([() => currentOrg.value?.id, () => selected.value?.id], async ([org, devic
     </section>
     <section v-else class="ft-card">
         <div class="ft-row">
+            <Button v-if="can.network()" :label="tr('devices.register_asset')" icon="pi pi-plus" :disabled="busy" @click="openForm" />
             <InputText v-model="filter" :placeholder="tr('devices.search')" :aria-label="tr('devices.search')" />
             <Select v-model="deviceKind" :options="kindOptions" option-label="label" option-value="value" :aria-label="tr('networks.kind')" />
         </div>
@@ -156,11 +224,21 @@ watch([() => currentOrg.value?.id, () => selected.value?.id], async ([org, devic
             <tbody>
                 <tr v-for="device in visible" :key="`${device.kind}:${device.id}`">
                     <td><RouterLink :to="{ name: 'p-device', params: { kind: device.kind, deviceId: device.id } }">{{ device.name }}</RouterLink></td>
-                    <td>{{ tr(device.kind === 'node' ? 'devices.managed_host' : 'devices.access_terminal') }}</td>
+                    <td>{{ kindLabel(device.kind) }}</td>
                     <td>{{ tr(device.status === 'pending' ? 'common.pending' : device.status === 'disabled' ? 'common.disabled' : device.online === null ? 'devices.registered' : device.online ? 'common.online' : 'common.offline') }}</td>
                     <td>{{ device.last_seen ? formatTime(device.last_seen) : tr('common.none') }}</td>
                 </tr>
             </tbody>
         </table></div>
     </section>
+    <Dialog v-model:visible="showForm" modal :header="tr('devices.register_asset')">
+        <form class="ft-form" @submit.prevent="register">
+            <label class="ft-field">{{ tr('common.name') }}<InputText v-model.trim="draft.name" required maxlength="64" /></label>
+            <label class="ft-field">{{ tr('devices.address') }}<InputText v-model.trim="draft.address" required placeholder="192.168.1.10" maxlength="15" /></label>
+            <label class="ft-field">{{ tr('nav.networks') }}<select v-model="draft.network_id" required><option disabled value="">—</option><option v-for="n in formNetworks" :key="n.id" :value="n.id">{{ n.name }}</option></select></label>
+            <label class="ft-field">{{ tr('devices.gateway') }}<select v-model="draft.gateway_id" required :disabled="!draft.network_id"><option disabled value="">—</option><option v-for="g in gateways" :key="g.id" :value="g.id">{{ g.name }}</option></select></label>
+            <label class="ft-field">{{ tr('devices.optional_mac') }}<InputText v-model.trim="draft.mac" maxlength="17" placeholder="02:00:00:00:00:01" /></label>
+            <Button type="submit" :label="tr('devices.register_asset')" :disabled="busy || !draft.gateway_id" />
+        </form>
+    </Dialog>
 </template>

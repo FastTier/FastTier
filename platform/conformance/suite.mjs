@@ -776,6 +776,30 @@ describe("nodes: join keys, map, routes", () => {
     state.revision = map.revision;
   });
 
+  it("registers LAN inventory with organisation and gateway scope", async () => {
+    const path = `/orgs/${state.org}/lan-assets`;
+    const body = { name: "Printer", address: "192.168.88.10", network_id: state.net, gateway_id: state.nodeA.device_id, mac: "02:AA:BB:CC:00:01" };
+    const token = state.bob;
+    await fails("POST", path, { token, body: { ...body, gateway_id: "missing" } }, 400, "invalid_gateway");
+    await fails("POST", path, { token, body: { ...body, address: "bad" } }, 400, "invalid_address");
+    await fails("POST", path, { token, body: { ...body, mac: "bad" } }, 400, "invalid_mac");
+    await fails("GET", path, { token: state.carol }, 404, "org_not_found");
+    await fails("POST", path, { token: state.carol, body }, 404, "org_not_found");
+    const invite = await ok("POST", `/orgs/${state.org}/invitations`, { token: state.admin, body: { kind: "code", max_uses: 1 } }, 201);
+    const reader = await ok("POST", "/auth/register", { body: { username: "lan-reader", password: "lan-reader-password", invite_code: invite.code } }, 201);
+    await fails("POST", path, { token: reader.token, body }, 403, "forbidden");
+    const asset = await ok("POST", path, { token, body }, 201);
+    assert.equal(asset.mac, "02:aa:bb:cc:00:01");
+    assert.deepEqual((await ok("GET", path, { token })).assets, [asset]);
+    await fails("POST", path, { token, body }, 409, "address_taken");
+    assert.deepEqual((await ok("GET", path, { token: reader.token })).assets, [asset]);
+    await fails("DELETE", `${path}/${asset.id}`, { token: reader.token }, 403, "forbidden");
+    await fails("DELETE", `${path}/${asset.id}`, { token: state.carol }, 404, "org_not_found");
+    await ok("DELETE", `/orgs/${state.org}/members/${reader.user.id}`, { token: state.admin });
+    await ok("DELETE", `${path}/${asset.id}`, { token });
+    assert.deepEqual((await ok("GET", path, { token })).assets, []);
+  });
+
   it("returns changed=false when the revision is current and bumps on change", async () => {
     const same = await ok("GET", `/control/v2/map?since=${state.revision}`, { token: state.nodeA.device_token });
     assert.deepEqual(same, { changed: false, revision: state.revision });
@@ -908,7 +932,23 @@ describe("nodes: join keys, map, routes", () => {
     assert.equal(before.networks[0].routes.some((row) => row.cidr === "192.168.60.5/24"), false, "a pending route stays out of the map");
     await ok("POST", `${base}/${route.id}/approve`, { token: state.bob });
     const after = await ok("GET", "/control/v2/map", { token: state.nodeB.device_token });
-    assert.equal(after.networks[0].routes.find((row) => row.cidr === "192.168.60.5/24")?.mapped_cidr, "10.201.60.0/24");
+    const desired = after.networks[0].routes.find((row) => row.id === route.id);
+    assert.equal(desired?.mapped_cidr, "10.201.60.0/24");
+    const receipt = (node, generation, status) => ok("POST", "/control/v2/report", { token: node.device_token, body: { route_receipts: [{ id: route.id, generation, status }] } });
+    const current = async () => (await ok("GET", base, { token: state.bob })).routes.find(row => row.id === route.id);
+    await receipt(state.nodeB, desired.generation, "applied");
+    assert.equal((await current()).receipt_status, null);
+    await receipt(state.nodeA, desired.generation, "failed");
+    assert.equal((await current()).receipt_status, "failed");
+    await receipt(state.nodeA, desired.generation, "applied");
+    assert.equal((await current()).receipt_status, "applied");
+    await ok("PATCH", `${base}/${route.id}`, { token: state.bob, body: { enabled: false } });
+    await ok("PATCH", `${base}/${route.id}`, { token: state.bob, body: { enabled: true } });
+    await receipt(state.nodeA, desired.generation, "failed");
+    const stale = await current();
+    assert.equal(stale.receipt_generation, desired.generation);
+    assert.ok(stale.generation > stale.receipt_generation);
+    assert.equal(stale.receipt_status, "applied");
   });
 
   it("accepts reports and marks the node online", async () => {

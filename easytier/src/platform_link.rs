@@ -102,6 +102,15 @@ impl ManagerApplier {
 }
 
 impl Applier for ManagerApplier {
+    fn instance_running(&self, id: uuid::Uuid) -> Option<bool> {
+        use easytier_core::instance::CoreInstanceState;
+        match self.manager.instance(id).map(|instance| instance.state()) {
+            Some(CoreInstanceState::Running) => Some(true),
+            Some(CoreInstanceState::Created | CoreInstanceState::Starting) => None,
+            _ => Some(false),
+        }
+    }
+
     async fn apply(&mut self, plan: &Plan) -> Result<()> {
         let removing: Vec<_> = plan.stop.iter().copied().chain(plan.replace.iter().map(|c| c.instance_id)).collect();
         if !removing.is_empty() {

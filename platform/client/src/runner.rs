@@ -71,6 +71,9 @@ impl Counters {
 pub trait Applier {
     fn apply(&mut self, plan: &Plan) -> impl Future<Output = Result<()>> + Send;
 
+    /// None while starting or when this binding cannot attest to runtime state.
+    fn instance_running(&self, _id: Uuid) -> Option<bool> { None }
+
     /// The networks this device should currently serve, after `apply`.
     /// Empty when the device is pending, blocked or has left every network.
     fn publish(&mut self, _networks: &[NetworkMap]) {}
@@ -135,6 +138,8 @@ pub struct Runner<A: Applier> {
     options: Options,
     applier: A,
     running: BTreeMap<Uuid, String>,
+    /// Route generation and the instance expected to serve it (None on compile/apply failure).
+    route_targets: Vec<(String, u64, Option<Uuid>)>,
     instance_network: BTreeMap<Uuid, String>,
     baselines: BTreeMap<Uuid, Counters>,
     /// Traffic per network that the platform has not acknowledged yet.
@@ -164,7 +169,7 @@ impl<A: Applier> Runner<A> {
     pub fn new(state: State, options: Options, applier: A) -> Result<Self> {
         let client = ControlClient::new(&state.control_url, Some(state.device_token.clone()))?;
         let transport = options.transport;
-        Ok(Self { client, ssh_running: Arc::new(Mutex::new(BTreeSet::new())), state, options, applier, running: BTreeMap::new(), instance_network: BTreeMap::new(), baselines: BTreeMap::new(), pending: BTreeMap::new(), blocked: false, networks: Vec::new(), revision: None, transport, upgrade_at: None, last_report: None, failures: 0, idle: false, attempted: BTreeSet::new(), pending_upgrade: None })
+        Ok(Self { client, ssh_running: Arc::new(Mutex::new(BTreeSet::new())), state, options, applier, running: BTreeMap::new(), route_targets: Vec::new(), instance_network: BTreeMap::new(), baselines: BTreeMap::new(), pending: BTreeMap::new(), blocked: false, networks: Vec::new(), revision: None, transport, upgrade_at: None, last_report: None, failures: 0, idle: false, attempted: BTreeSet::new(), pending_upgrade: None })
     }
 
     pub fn transport(&self) -> Transport {
@@ -296,7 +301,20 @@ impl<A: Applier> Runner<A> {
                 }
             }
         }
-        self.reconcile_to(desired).await?;
+        let compiled: BTreeMap<_, _> = desired.iter().map(|c| (c.network_id.clone(), c.instance_id)).collect();
+        let outcome = self.reconcile_to(desired).await;
+        self.route_targets.clear();
+        for network in &map.networks {
+            let instance = compiled.get(&network.id).copied().filter(|_| outcome.is_ok());
+            for route in &network.routes {
+                if route.kind == "subnet" && route.via_node_id.as_deref() == Some(&map.device.id) && !route.id.is_empty() && route.generation > 0 {
+                    self.route_targets.push((route.id.clone(), route.generation, instance));
+                }
+            }
+        }
+        // Apply errors reset the map revision; deliver those outcomes before retrying.
+        self.report_routes().await;
+        outcome?;
         let blocked = map.limit.as_ref().is_some_and(|v| v.is_blocked());
         let served = if blocked { &[][..] } else { &map.networks[..] };
         self.applier.publish(served);
@@ -404,6 +422,19 @@ impl<A: Applier> Runner<A> {
         (!total.is_zero()).then(|| json!({ "up": total.up, "down": total.down, "networks": networks }))
     }
 
+    async fn report_routes(&self) {
+        let receipts: Vec<_> = self.route_targets.iter().filter_map(|(id, generation, target)| {
+            let running = target.map_or(Some(false), |instance| self.applier.instance_running(instance))?;
+            Some(crate::types::RouteReceipt { id: id.clone(), generation: *generation, status: if running { "applied" } else { "failed" } })
+        }).collect();
+        for chunk in receipts.chunks(64) {
+            if let Err(error) = self.client.report(&Report { route_receipts: chunk.to_vec(), ..Report::default() }).await {
+                tracing::warn!(%error, "route receipts deferred until the next report");
+                break;
+            }
+        }
+    }
+
     /// Time until the next report is due, or `None` while there is no map to report on.
     fn report_in(&self) -> Option<Duration> {
         self.revision?;
@@ -415,6 +446,7 @@ impl<A: Applier> Runner<A> {
             return Ok(());
         }
         self.last_report = Some(Instant::now());
+        self.report_routes().await;
         self.collect_usage();
         let public_addrs = self.options.public_host.as_ref().map(|host| self.networks.iter().map(|(id, port)| tag_endpoint(&format!("tcp://{host}:{port}"), id)).collect());
         let report = Report { public_addrs, version: Some(env!("CARGO_PKG_VERSION").into()), os: Some(std::env::consts::OS.into()), usage: self.usage_payload(), upgrade: self.pending_upgrade.as_ref().map(|(_, report)| report.clone()), ..Report::default() };

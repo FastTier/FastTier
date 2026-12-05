@@ -564,7 +564,7 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
     {
         let nid = s(&network, "id").to_string();
         let acl = first(&app.pool, "SELECT * FROM acl_policies WHERE network_id = ?", p![&nid]).await?.unwrap();
-        let routes = all(&app.pool, "SELECT cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes r WHERE network_id = ? AND approved = 1 AND enabled = 1 AND (kind != 'subnet' OR EXISTS (SELECT 1 FROM node_networks m WHERE m.network_id = r.network_id AND m.node_id = r.via_node_id))", p![&nid]).await?;
+        let routes = all(&app.pool, "SELECT id, generation, cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes r WHERE network_id = ? AND approved = 1 AND enabled = 1 AND (kind != 'subnet' OR EXISTS (SELECT 1 FROM node_networks m WHERE m.network_id = r.network_id AND m.node_id = r.via_node_id))", p![&nid]).await?;
         let dns = all(&app.pool, "SELECT name, type, value, ttl FROM dns_records WHERE network_id = ?", p![&nid]).await?;
         let mut entry = json!({
             "id": nid, "name": network["name"], "cidr": network["cidr"], "ip": network["ip"],
@@ -695,9 +695,18 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
     let device = device_auth(&app, &headers).await?;
     let b = body(&bytes);
     let health = health_of(&b)?;
+    if let Some(receipts) = b.get("route_receipts") {
+        let rows = receipts.as_array().ok_or_else(|| bad("invalid_route_receipts"))?;
+        if rows.len() > 64 || rows.iter().any(|r| !matches!(r["status"].as_str(), Some("applied" | "failed")) || !r["generation"].as_i64().is_some_and(|n| (1..=9007199254740991).contains(&n)) || !r["id"].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64)) {
+            return Err(bad("invalid_route_receipts"));
+        }
+    }
     idempotency::once(&app, &device, &headers, || async {
         let d = &device.row;
         if device.kind == "node" {
+            for receipt in b["route_receipts"].as_array().into_iter().flatten() {
+                run(&app.pool, "UPDATE routes SET receipt_status = ?, receipt_generation = generation, receipt_at = ? WHERE id = ? AND generation = ? AND kind = 'subnet' AND enabled = 1 AND approved = 1 AND via_node_id = ? AND EXISTS (SELECT 1 FROM node_networks m JOIN nodes n ON n.id = m.node_id WHERE m.network_id = routes.network_id AND m.node_id = routes.via_node_id AND n.status = 'active')", p![s(receipt, "status"), now(), s(receipt, "id"), i(receipt, "generation"), s(d, "id")]).await?;
+            }
             let mut sets = vec!["last_seen = ?"];
             let mut values: Vec<P> = vec![now().into()];
             if let Some(load) = b["load"].as_f64().filter(|l| (0.0..=1.0).contains(l)) {

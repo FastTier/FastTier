@@ -306,7 +306,7 @@
           "cidr": { "type": "string" },
           "ip": { "type": "string", "description": "The device's address in this network." },
           "peers": { "type": "array", "items": { "type": "object" } },
-          "routes": { "type": "array", "items": { "type": "object" } },
+          "routes": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "generation": { "type": "integer", "minimum": 1 } } } },
           "dns": { "type": "object" },
           "acl": { "type": "object" },
           "forwards": { "type": "array", "items": { "type": "object" } },
@@ -351,7 +351,8 @@
           "vless_port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Nodes only: the first port of the VLESS portal; each joined network adds one." },
           "health": { "$ref": "#/components/schemas/Health" },
           "usage": { "$ref": "#/components/schemas/Usage" },
-          "upgrade": { "$ref": "#/components/schemas/UpgradeReport" }
+          "upgrade": { "$ref": "#/components/schemas/UpgradeReport" },
+          "route_receipts": { "type": "array", "maxItems": 64, "description": "Authenticated primary subnet gateways attest to application of this route generation. A receipt is not a traffic probe. Reports for obsolete or unassigned routes are ignored.", "items": { "type": "object", "required": ["id", "generation", "status"], "properties": { "id": { "type": "string", "minLength": 1, "maxLength": 64 }, "generation": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }, "status": { "enum": ["applied", "failed"] } } } }
         }
       },
       "SshChunk": {

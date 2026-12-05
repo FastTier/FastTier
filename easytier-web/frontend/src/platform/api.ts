@@ -60,13 +60,14 @@ export interface NodeInfo { id: string; name: string; status: string; online: bo
 export interface NodeTemplateConfig { allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; tags: string[] }
 export interface NodeTemplate { id: string; org_id: string; name: string; config: NodeTemplateConfig; created_at: number }
 export interface FileDrop { id: string; name: string; size: number; sha256: string; content_type: string; target_kind: string; target_id: string | null; uploader_user_id: string; downloads: number; created_at: number; expires_at: number }
+export interface LanAsset { id: string; org_id: string; name: string; address: string; gateway_id: string; network_id: string; mac: string | null }
 export interface TerminalInfo { id: string; user_id: string; name: string; protocol: string; node_id: string | null; status: string; alerted: boolean; last_seen: number | null; key_expires_at: number | null; expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
 export interface SshSession { id: string; org_id: string; device_id: string; device_name: string | null; user_id: string | null; user: string | null; target: string; title: string; status: 'pending' | 'open' | 'closed'; exit_code: number | null; output_bytes: number; input_bytes: number; created_at: number; opened_at: number | null; closed_at: number | null }
 export interface SshChunk { seq: number; data: string }
 export interface SshDetail { session: SshSession; output: SshChunk[]; input: SshChunk[] }
 export interface Member { id: string; email: string | null; username: string | null; display_name: string; role: string; created_at: number }
 export interface Invitation { id: string; code: string; kind: string; target: string | null; role: string; max_uses: number; used_count: number; expires_at: number | null; created_at: number }
-export interface Route { id: string; cidr: string; mapped_cidr: string | null; kind: string; via_node_id: string; backup_node_id: string | null; approved: boolean; enabled: boolean }
+export interface Route { id: string; generation?: number; receipt_generation?: number | null; receipt_status?: 'applied' | 'failed' | null; receipt_at?: number | null; cidr: string; mapped_cidr: string | null; kind: string; via_node_id: string; backup_node_id: string | null; approved: boolean; enabled: boolean }
 export interface Forward { id: string; node_id: string; proto: 'tcp' | 'udp'; public_port: number; target_ip: string; target_port: number; label: string; enabled: boolean }
 export interface AppPolicy { require: 'public' | 'login' | 'org' | 'rules'; roles: string[]; emails: string[]; email_domains: string[] }
 export interface GatewayApp { id: string; network_id: string; node_id: string; host: string; scheme: 'http' | 'https'; target_ip: string; target_port: number; label: string; policy: AppPolicy; enabled: boolean; created_at: number }
@@ -272,6 +273,9 @@ export const api = {
         post<{ id: string; key: string }>(`${o(org)}/join-keys`, b),
     deleteJoinKey: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/join-keys/${id}`),
 
+    lanAssets: (org: string) => get<{ assets: LanAsset[] }>(`${o(org)}/lan-assets`),
+    registerAsset: (org: string, b: Omit<LanAsset, 'id' | 'org_id'>) => post<LanAsset>(`${o(org)}/lan-assets`, b),
+    deleteAsset: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/lan-assets/${id}`),
     terminals: (org: string) => get<{ terminals: TerminalInfo[] }>(`${o(org)}/terminals`),
     updateTerminal: (org: string, id: string, b: Record<string, unknown>) => patch<TerminalInfo>(`${o(org)}/terminals/${id}`, b),
     deleteTerminal: (org: string, id: string) => del<{ ok: boolean }>(`${o(org)}/terminals/${id}`),

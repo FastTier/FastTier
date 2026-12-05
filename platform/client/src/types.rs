@@ -54,6 +54,10 @@ pub struct DeviceInfo {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Route {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub generation: u64,
     pub cidr: String,
     #[serde(default)]
     pub mapped_cidr: Option<String>,
@@ -232,8 +236,17 @@ pub struct UpgradeReport {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RouteReceipt {
+    pub id: String,
+    pub generation: u64,
+    pub status: &'static str,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Report {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub route_receipts: Vec<RouteReceipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub load: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]

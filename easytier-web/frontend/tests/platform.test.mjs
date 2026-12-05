@@ -570,6 +570,37 @@ test('the legacy config-server card is offered only by the rust backend', async 
     else await page.locator('[data-testid=legacy-save]').waitFor();
 });
 
+test('registers a LAN asset behind a network gateway and removes the inventory entry', async () => {
+    const session = await (await fetch(`${base}/api/platform/v1/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ identifier: `admin-${suffix}@example.com`, password: 'correct-horse-battery' }) })).json();
+    const api = async (path, body) => {
+        const r = await fetch(`${base}/api/platform/v1${path}`, { method: body ? 'POST' : 'GET', headers: { authorization: `Bearer ${session.token}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        assert.ok(r.ok, `${path} ${r.status}`);
+        return r.json();
+    };
+    const org = (await api('/me')).orgs.find(o => o.name === `Acme ${suffix}`);
+    const network = (await api(`/orgs/${org.id}/networks`)).networks[0];
+    const key = await api(`/orgs/${org.id}/join-keys`, { network_ids: [network.id], label: 'LAN inventory' });
+    const node = await api('/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'lan-gateway' });
+    await page.goto(`${base}/#/p/devices`);
+    await page.getByRole('button', { name: 'Register LAN asset' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('Name', { exact: true }).fill('Office printer');
+    await dialog.getByLabel('LAN IPv4 address').fill('192.168.10.20');
+    await dialog.getByLabel('Networks').selectOption(network.id);
+    await dialog.getByLabel('Gateway').selectOption(node.device_id);
+    await dialog.getByRole('button', { name: 'Register LAN asset' }).click();
+    await page.getByRole('heading', { name: 'Office printer' }).waitFor();
+    await page.getByText('192.168.10.20', { exact: true }).waitFor();
+    await page.getByRole('link', { name: 'lan-gateway' }).waitFor();
+    assert.equal(await page.getByRole('link', { name: 'New session' }).count(), 0);
+    await page.goto(`${base}/#/p/devices`);
+    await page.getByRole('link', { name: 'Office printer' }).click();
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
+    await page.waitForURL('**/#/p/devices');
+    assert.equal(await page.getByRole('link', { name: 'Office printer' }).count(), 0);
+});
+
 test('a user adds a WireGuard terminal and receives a scannable config', async () => {
     const api = async (method, path, body, token) => {
         const response = await fetch(`${base}/api/platform/v1${path}`, {
