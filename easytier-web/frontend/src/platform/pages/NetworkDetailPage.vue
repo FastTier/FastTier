@@ -52,6 +52,7 @@ watch([() => route.query.gateway, memberNodes], ([gateway, members]) => {
 }, { immediate: true });
 const joinableNodes = computed(() => nodes.value.filter(node => node.status === 'active' && !memberNodes.value.some(member => member.id === node.id)));
 const joinNodeId = ref<string | null>(null);
+const joinIp = ref('');
 const joiningNode = ref(false);
 const routeNodes = computed(() => routeForm.value.kind === 'subnet' ? memberNodes.value : nodes.value);
 const routeReady = computed(() => {
@@ -139,8 +140,9 @@ async function joinNetworkNode() {
     if (joiningNode.value || !joinableNodes.value.some(node => node.id === nodeId) || !nodeId) return;
     joiningNode.value = true;
     try {
-        await api.joinNode(orgId.value, nodeId, { network_id: id.value });
+        await api.joinNode(orgId.value, nodeId, { network_id: id.value, ip: joinIp.value.trim() || undefined });
         joinNodeId.value = null;
+        joinIp.value = '';
         await load();
     } catch (error) { notify.fail(error); }
     finally { joiningNode.value = false; }
@@ -325,6 +327,7 @@ function removeDns(record: DnsRecord) {
                 <TabPanel value="members">
                     <div v-if="can.network() && joinableNodes.length" class="ft-row" style="margin-bottom: 14px">
                         <Select v-model="joinNodeId" :options="joinableNodes" option-label="name" option-value="id" :placeholder="tr('networks.select_node')" data-testid="network-join-node" />
+                        <InputText v-model="joinIp" :placeholder="tr('networks.fixed_ip')" :aria-label="tr('networks.fixed_ip')" data-testid="network-join-ip" />
                         <Button :label="tr('networks.join_node')" :disabled="!joinNodeId" :loading="joiningNode" @click="joinNetworkNode" />
                     </div>
                     <div v-if="!network.members?.length" class="ft-empty">{{ tr('common.empty') }}</div>

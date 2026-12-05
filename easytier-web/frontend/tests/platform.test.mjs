@@ -420,7 +420,10 @@ test('an admin remaps an overlapping subnet onto a translated range', async () =
     await page.reload();
     await page.getByTestId('network-join-node').click();
     await page.getByRole('option', { name, exact: true }).click();
+    const fixedIp = network.cidr.split('.').slice(0, 3).concat('42').join('.');
+    await page.getByTestId('network-join-ip').fill(fixedIp);
     await page.getByRole('button', { name: 'Add to network' }).click();
+    await page.getByRole('cell', { name: fixedIp, exact: true }).waitFor();
     await page.getByRole('link', { name, exact: true }).click();
     await page.getByRole('heading', { name, exact: true }).waitFor();
     await page.getByRole('link', { name: 'Add subnet proxy' }).click();
