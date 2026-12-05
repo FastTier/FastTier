@@ -584,12 +584,10 @@ test('an admin runs a browser SSH session and reads its recording', async () => 
         body: '{}',
     });
 
-    await page.goto(`${base}/#/p/ssh`);
-    await page.reload();
-    await page.locator('[data-testid=ssh-add]').click();
+    await page.goto(`${base}/#/p/devices/node/${node.device_id}`);
+    await page.getByRole('link', { name: 'New session', exact: true }).click();
     const dialog = page.getByRole('dialog');
-    await dialog.locator('.p-select').click();
-    await page.getByRole('option', { name: 'ssh-edge', exact: true }).click();
+    assert.equal(await dialog.getByTestId('ssh-target').inputValue(), 'localhost');
     await dialog.locator('[data-testid=ssh-target]').fill('root@10.126.0.9:2222');
     await dialog.locator('[data-testid=ssh-label]').fill('Patch build host');
     await dialog.locator('[data-testid=ssh-create]').click();

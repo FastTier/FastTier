@@ -1,14 +1,17 @@
 <script setup lang="ts">
 import { nextTick, onUnmounted, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import Button from 'primevue/button';
 import Dialog from 'primevue/dialog';
 import InputText from 'primevue/inputtext';
 import Select from 'primevue/select';
 import { api, type NodeInfo, type SshChunk, type SshSession } from '../api';
-import { currentOrg } from '../session';
+import { can, currentOrg } from '../session';
 import { tr } from '../i18n';
 import { formatTime, useConfirmDelete, useNotify } from '../use';
 
+const route = useRoute();
+const router = useRouter();
 const notify = useNotify();
 const confirmDelete = useConfirmDelete();
 const sessions = ref<SshSession[]>([]);
@@ -22,11 +25,17 @@ async function load() {
     if (!org) return;
     try {
         const [list, fleet] = await Promise.all([api.sshSessions(org.id), api.nodes(org.id)]);
+        if (currentOrg.value?.id !== org.id) return;
         sessions.value = list.sessions;
         nodes.value = fleet.nodes;
     } catch (error) { notify.fail(error); }
 }
-watch(() => currentOrg.value?.id, load, { immediate: true });
+watch(() => currentOrg.value?.id, () => {
+    adding.value = false;
+    nodes.value = [];
+    sessions.value = [];
+    void load();
+}, { immediate: true });
 
 const nodeOptions = () => nodes.value.map(node => ({ label: `${node.name}${node.online ? '' : ' (offline)'}`, value: node.id }));
 
@@ -34,6 +43,16 @@ function openAdd() {
     form.value = { device_id: nodeOptions()[0]?.value ?? '', target: '', title: '' };
     adding.value = true;
 }
+
+watch([() => route.query.device, () => route.query.org, nodes], ([id, org, fleet]) => {
+    if (route.name !== 'p-ssh' || org !== currentOrg.value?.id || !can.network()) return;
+    const device = fleet.find(node => node.id === id && node.online && node.status === 'active');
+    if (!device) return;
+    form.value = { device_id: device.id, target: 'localhost', title: device.name };
+    adding.value = true;
+    const { device: _device, org: _org, ...query } = route.query;
+    void router.replace({ query });
+}, { immediate: true });
 
 const targetLooksValid = () => /^([A-Za-z0-9._-]{1,64}@)?[A-Za-z0-9._-]{1,253}(:\d{1,5})?$/.test(form.value.target.trim()) && !form.value.target.trim().startsWith('-');
 

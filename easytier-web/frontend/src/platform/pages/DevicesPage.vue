@@ -109,6 +109,10 @@ watch([() => currentOrg.value?.id, () => selected.value?.id], async ([org, devic
                     </dd>
                 </template>
             </dl>
+            <RouterLink v-if="selected.kind === 'node' && selected.online && selected.status === 'active' && can.network()"
+                :to="{ name: 'p-ssh', query: { device: selected.id, org: currentOrg.id } }">
+                {{ tr('ssh.new') }}
+            </RouterLink>
             <h3>{{ tr('nav.networks') }}</h3>
             <p v-if="membershipsLoading" role="status">{{ tr('devices.loading') }}</p>
             <p v-else-if="membershipsFailed" role="status">{{ tr('devices.load_failed') }}</p>
