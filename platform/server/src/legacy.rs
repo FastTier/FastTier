@@ -198,6 +198,7 @@ async fn sync(app: &App, machine: &str, node: &Value, b: &Value, instance: &str)
     if legacy_user.is_empty() || base.is_empty() || internal.is_empty() {
         return Ok(String::new());
     }
+    crate::control::reconcile_gateways(app, s(node, "org_id")).await?;
     let revision = format!("legacy-{}", org_revision(app, s(node, "org_id")).await?);
     let persisted = b["persisted_config_revision"].as_str().unwrap_or_default();
     if s(&row, "config_revision") == revision && persisted == revision {
@@ -221,6 +222,7 @@ async fn refresh(app: &App, machine: &str) {
     }
     let Ok(internal) = setting(app, "legacy_internal_token").await else { return };
     let Some(internal) = internal.filter(|value| !value.is_empty()) else { return };
+    if crate::control::reconcile_gateways(app, s(&node, "org_id")).await.is_err() { return; }
     let Ok(revision) = org_revision(app, s(&node, "org_id")).await else { return };
     let revision = format!("legacy-{revision}");
     let Ok(configs) = managed_configs(app, s(&node, "id")).await else { return };
@@ -275,7 +277,7 @@ async fn managed_configs(app: &App, node_id: &str) -> Res<Vec<Value>> {
         }
         let routes = all(
             &app.pool,
-            "SELECT cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1",
+            "SELECT cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM advertised_routes WHERE network_id = ?",
             p![&network_id],
         )
         .await?;

@@ -3005,6 +3005,46 @@ describe("audit log and cleanup", () => {
     await ok("GET", `/orgs/${state.org}/audit`, { token: state.bob });
   });
 
+  it("elects one subnet gateway, fences previous owners and withdraws after both leave", async () => {
+    const admin = { token: state.admin };
+    const [primary, backup] = [state.nodeA, state.nodeB];
+    const net = await ok("POST", `/orgs/${state.org}/networks`, { ...admin, body: { name: "Redundant subnet", cidr: "10.218.41.0/24" } }, 201);
+    const base = `/orgs/${state.org}/networks/${net.id}`;
+    const join = node => ok("POST", `/orgs/${state.org}/nodes/${node.device_id}/networks`, { ...admin, body: { network_id: net.id } }, 201);
+    const leave = node => ok("DELETE", `/control/v2/networks/${net.id}/leave`, { token: node.device_token });
+    const map = async node => (await ok("GET", "/control/v2/map", { token: node.device_token })).networks.find(n => n.id === net.id);
+    await join(primary);
+    await join(backup);
+    await map(primary);
+    const body = { cidr: "192.168.53.0/24", via_node_id: primary.device_id, backup_node_id: backup.device_id, approved: true };
+    await fails("POST", `${base}/routes`, { ...admin, body: { ...body, backup_node_id: primary.device_id } }, 400, "duplicate_gateway");
+    const route = await ok("POST", `${base}/routes`, { ...admin, body }, 201);
+    const current = async () => (await ok("GET", `${base}/routes`, admin)).routes[0];
+    const receipt = (node, generation, status) => ok("POST", "/control/v2/report", { token: node.device_token, body: { route_receipts: [{ id: route.id, generation, status }] } });
+    const [first] = (await map(backup)).routes;
+    assert.equal(first.via_node_id, primary.device_id);
+    await leave(primary);
+    assert.equal(await map(primary), undefined);
+    const taken = (await map(backup)).routes;
+    assert.deepEqual(taken.map(r => r.via_node_id), [backup.device_id]);
+    assert.ok(taken[0].generation > first.generation);
+    await receipt(backup, taken[0].generation, "applied");
+    await receipt(primary, taken[0].generation, "failed");
+    assert.equal((await current()).receipt_status, "applied");
+    await leave(backup);
+    assert.equal((await current()).forwarding_node_id, null);
+    await join(primary);
+    await join(backup);
+    const restored = (await map(backup)).routes;
+    assert.deepEqual(restored.map(r => r.via_node_id), [primary.device_id]);
+    await receipt(primary, first.generation, "failed");
+    const final = await current();
+    assert.equal(final.forwarding_node_id, primary.device_id);
+    assert.ok(final.generation > final.receipt_generation);
+    assert.equal(final.receipt_status, "applied");
+    await ok("DELETE", base, admin);
+  });
+
   it("removing a member removes their terminals", async () => {
     await ok("DELETE", `/orgs/${state.org}/members/${state.bobId}`, { token: state.admin });
     const terminals = await ok("GET", `/orgs/${state.org}/terminals`, { token: state.admin });

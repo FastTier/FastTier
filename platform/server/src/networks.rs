@@ -170,7 +170,8 @@ pub async fn list_routes(State(app): State<App>, headers: HeaderMap, Path((org, 
     let c = ctx(&app, &headers).await?;
     let a = org_access(&app, &c, &org, None).await?;
     get_network(&app, s(&a.org, "id"), &id).await?;
-    let rows = all(&app.pool, "SELECT * FROM routes WHERE network_id = ? ORDER BY created_at", p![&id]).await?;
+    crate::control::reconcile_gateways(&app, s(&a.org, "id")).await?;
+    let rows = all(&app.pool, "SELECT r.*, a.via_node_id AS forwarding_node_id FROM routes r LEFT JOIN advertised_routes a ON a.id = r.id WHERE r.network_id = ? ORDER BY r.created_at", p![&id]).await?;
     let routes: Vec<Value> = rows
         .into_iter()
         .map(|mut r| {
@@ -233,6 +234,7 @@ pub async fn create_route(State(app): State<App>, headers: HeaderMap, Path((org,
     }
     let via = str_req(&b, "via_node_id", 64)?;
     let backup = str_opt(&b, "backup_node_id", 64)?;
+    if kind == "subnet" && backup.as_ref() == Some(&via) { return Err(bad("duplicate_gateway")); }
     for node_id in std::iter::once(&via).chain(backup.iter()) {
         if !exists(&app.pool, "SELECT 1 FROM nodes WHERE id = ? AND org_id = ?", p![node_id, &org_id]).await? {
             return Err(bad("node_not_found").msg(node_id.clone()));

@@ -67,7 +67,7 @@ export interface SshChunk { seq: number; data: string }
 export interface SshDetail { session: SshSession; output: SshChunk[]; input: SshChunk[] }
 export interface Member { status: 'active' | 'suspended'; id: string; email: string | null; username: string | null; display_name: string; role: string; created_at: number }
 export interface Invitation { id: string; code: string; kind: string; target: string | null; role: string; max_uses: number; used_count: number; expires_at: number | null; created_at: number }
-export interface Route { id: string; generation?: number; receipt_generation?: number | null; receipt_status?: 'applied' | 'failed' | null; receipt_at?: number | null; cidr: string; mapped_cidr: string | null; kind: string; via_node_id: string; backup_node_id: string | null; approved: boolean; enabled: boolean }
+export interface Route { forwarding_node_id: string | null; id: string; generation?: number; receipt_generation?: number | null; receipt_status?: 'applied' | 'failed' | null; receipt_at?: number | null; cidr: string; mapped_cidr: string | null; kind: string; via_node_id: string; backup_node_id: string | null; approved: boolean; enabled: boolean }
 export interface Forward { id: string; node_id: string; proto: 'tcp' | 'udp'; public_port: number; target_ip: string; target_port: number; label: string; enabled: boolean }
 export interface AppPolicy { require: 'public' | 'login' | 'org' | 'rules'; roles: string[]; emails: string[]; email_domains: string[] }
 export interface GatewayApp { id: string; network_id: string; node_id: string; host: string; scheme: 'http' | 'https'; target_ip: string; target_port: number; label: string; policy: AppPolicy; enabled: boolean; created_at: number }

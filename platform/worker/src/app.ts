@@ -1292,7 +1292,8 @@ export function createApp(deps: Deps) {
   api.get("/orgs/:org/networks/:id/routes", async (c) => {
     const { org } = await orgAccess(c, c.req.param("org"));
     const network = await getNetwork(org.id, c.req.param("id"));
-    const rows = await many(db, "SELECT * FROM routes WHERE network_id = ? ORDER BY created_at", network.id);
+    await reconcileGateways(org.id);
+    const rows = await many(db, "SELECT r.*, a.via_node_id AS forwarding_node_id FROM routes r LEFT JOIN advertised_routes a ON a.id = r.id WHERE r.network_id = ? ORDER BY r.created_at", network.id);
     return c.json({ routes: rows.map((r) => ({ ...r, approved: !!r.approved, enabled: !!r.enabled })) });
   });
 
@@ -1313,6 +1314,7 @@ export function createApp(deps: Deps) {
     if (mapped && kind !== "subnet") throw bad("invalid_mapped_cidr", "only subnet routes can be remapped");
     const via = str(body, "via_node_id", { required: true })!;
     const backup = str(body, "backup_node_id");
+    if (kind === "subnet" && backup === via) throw bad("duplicate_gateway");
     for (const nodeId of [via, backup].filter(Boolean) as string[]) {
       if (!(await one(db, "SELECT 1 FROM nodes WHERE id = ? AND org_id = ?", nodeId, org.id))) throw bad("node_not_found", nodeId);
       if (kind === "subnet" || kind === "static") await requireRouteMembership(network.id, nodeId);
@@ -4260,7 +4262,7 @@ export function createApp(deps: Deps) {
     if (!joined.length) return null;
     const routes = await many<any>(
       db,
-      `SELECT COALESCE(mapped_cidr, cidr) AS cidr FROM routes WHERE network_id IN (${joined.map(() => "?").join(",")}) AND approved = 1 AND enabled = 1 AND cidr IS NOT NULL AND (kind NOT IN ('subnet', 'static') OR EXISTS (SELECT 1 FROM node_networks m WHERE m.network_id = routes.network_id AND m.node_id = routes.via_node_id)) ORDER BY created_at`,
+      `SELECT COALESCE(mapped_cidr, cidr) AS cidr FROM advertised_routes WHERE network_id IN (${joined.map(() => "?").join(",")}) ORDER BY created_at`,
       ...joined.map((n) => n.id),
     );
     const allowed = [...new Set([...joined.map((n) => n.cidr), ...routes.map((r) => r.cidr)])];
@@ -4347,6 +4349,10 @@ export function createApp(deps: Deps) {
     return picked;
   }
 
+  async function reconcileGateways(orgId: string) {
+    await exec(db, "UPDATE subnet_gateway_choices SET chosen = chosen WHERE network_id IN (SELECT id FROM networks WHERE org_id = ?) AND chosen IS NOT (SELECT active_node_id FROM routes WHERE routes.id = subnet_gateway_choices.id)", orgId);
+  }
+
   async function orgRevision(orgId: string): Promise<number> {
     return (await one<{ revision: number }>(db, "SELECT revision FROM organizations WHERE id = ?", orgId))?.revision ?? 0;
   }
@@ -4392,6 +4398,7 @@ export function createApp(deps: Deps) {
 
     let nodeId: string | null = null;
     if (kind === "terminal") nodeId = await scheduleTerminal(device);
+    await reconcileGateways(device.org_id);
     const org = (await one<any>(db, "SELECT revision FROM organizations WHERE id = ?", device.org_id))!;
     if (since && since === org.revision) return c.json({ changed: false, revision: org.revision });
 
@@ -4405,7 +4412,7 @@ export function createApp(deps: Deps) {
     const networks = [];
     for (const [vlessIndex, network] of joined.entries()) {
       const acl = (await one<any>(db, "SELECT * FROM acl_policies WHERE network_id = ?", network.id))!;
-      const routes = await many<any>(db, "SELECT id, generation, cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes r WHERE network_id = ? AND approved = 1 AND enabled = 1 AND (kind NOT IN ('subnet', 'static') OR EXISTS (SELECT 1 FROM node_networks m WHERE m.network_id = r.network_id AND m.node_id = r.via_node_id))", network.id);
+      const routes = await many<any>(db, "SELECT id, generation, cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM advertised_routes WHERE network_id = ?", network.id);
       const dns = await many(db, "SELECT name, type, value, ttl FROM dns_records WHERE network_id = ?", network.id);
       const entry: any = {
         id: network.id,
@@ -4498,7 +4505,7 @@ export function createApp(deps: Deps) {
     return idempotent(c, kind, device.id, async () => {
       if (kind === "node") {
         for (const receipt of receipts ?? []) {
-          await exec(db, "UPDATE routes SET receipt_status = ?, receipt_generation = generation, receipt_at = ? WHERE id = ? AND generation = ? AND kind = 'subnet' AND enabled = 1 AND approved = 1 AND via_node_id = ? AND EXISTS (SELECT 1 FROM node_networks m JOIN nodes n ON n.id = m.node_id WHERE m.network_id = routes.network_id AND m.node_id = routes.via_node_id AND n.status = 'active')", receipt.status, now(), receipt.id, receipt.generation, device.id);
+          await exec(db, "UPDATE routes SET receipt_status = ?, receipt_generation = generation, receipt_at = ? WHERE id = ? AND generation = ? AND kind = 'subnet' AND enabled = 1 AND approved = 1 AND EXISTS (SELECT 1 FROM advertised_routes a JOIN nodes n ON n.id = a.via_node_id WHERE a.id = routes.id AND n.status = 'active' AND a.via_node_id = ?) AND (backup_node_id IS NULL OR active_node_id = (SELECT chosen FROM subnet_gateway_choices WHERE id = routes.id))", receipt.status, now(), receipt.id, receipt.generation, device.id);
         }
         const sets = ["last_seen = ?"];
         const values: unknown[] = [now()];
@@ -4538,7 +4545,8 @@ export function createApp(deps: Deps) {
         await exec(db, `UPDATE terminals SET ${sets.join(", ")} WHERE id = ?`, ...values, device.id);
       }
       await creditUsage(kind, device, body);
-      const org = (await one<any>(db, "SELECT revision FROM organizations WHERE id = ?", device.org_id))!;
+      await reconcileGateways(device.org_id);
+    const org = (await one<any>(db, "SELECT revision FROM organizations WHERE id = ?", device.org_id))!;
       return c.json({ ok: true, revision: org.revision, limit: await verdictFor(kind, device) });
     });
   });

@@ -58,7 +58,7 @@ const routeNodes = memberNodes;
 const routeReady = computed(() => {
     const form = routeForm.value;
     return routeNodes.value.some(node => node.id === form.via_node_id)
-        && (form.kind !== 'exit' || !form.backup_node_id || routeNodes.value.some(node => node.id === form.backup_node_id))
+        && (form.kind === 'static' || !form.backup_node_id || routeNodes.value.some(node => node.id === form.backup_node_id))
         && (form.kind === 'exit' || !!form.cidr.trim());
 });
 const apps = ref<GatewayApp[]>([]);
@@ -211,7 +211,7 @@ async function addRoute() {
         await api.createRoute(orgId.value, id.value, {
             kind: f.kind, cidr: f.kind === 'exit' ? undefined : f.cidr.trim(),
             mapped_cidr: f.kind === 'subnet' && f.mapped_cidr.trim() ? f.mapped_cidr.trim() : undefined,
-            via_node_id: f.via_node_id, backup_node_id: f.kind === 'exit' ? f.backup_node_id || undefined : undefined, approved: true,
+            via_node_id: f.via_node_id, backup_node_id: f.kind !== 'static' ? f.backup_node_id || undefined : undefined, approved: true,
         });
         routeForm.value = { kind: 'subnet', cidr: '', mapped_cidr: '', via_node_id: '', backup_node_id: '' };
         notify.ok(tr('common.created'));
@@ -412,18 +412,19 @@ function removeDns(record: DnsRecord) {
                         <InputText v-if="routeForm.kind !== 'exit'" v-model="routeForm.cidr" :placeholder="tr('routes.cidr')" class="ft-mono" />
                         <InputText v-if="routeForm.kind === 'subnet'" v-model="routeForm.mapped_cidr" :placeholder="tr('routes.mapped')" class="ft-mono" data-testid="route-mapped" />
                         <Select v-model="routeForm.via_node_id" :options="routeNodes" option-label="name" option-value="id" :placeholder="tr('routes.via')" data-testid="route-via" />
-                        <Select v-if="routeForm.kind === 'exit'" v-model="routeForm.backup_node_id" :options="routeNodes" option-label="name" option-value="id" :placeholder="tr('routes.backup')" show-clear />
+                        <Select v-if="routeForm.kind !== 'static'" v-model="routeForm.backup_node_id" :options="routeNodes.filter(n => n.id !== routeForm.via_node_id)" option-label="name" option-value="id" :placeholder="tr('routes.backup')" show-clear />
                         <Button icon="pi pi-plus" :label="tr('routes.new')" :disabled="!routeReady" @click="addRoute" />
                     </div>
                     <p v-if="can.network() && routeForm.kind === 'subnet' && !memberNodes.length" class="ft-muted">{{ tr('routes.no_gateway') }}</p>
                     <div v-if="!routes.length" class="ft-empty">{{ tr('common.empty') }}</div>
                     <div v-else class="ft-table-wrap"><table class="ft-table">
-                        <thead><tr><th>{{ tr('routes.cidr') }}</th><th>{{ tr('routes.kind') }}</th><th>{{ tr('routes.via') }}</th><th>{{ tr('routes.backup') }}</th><th>{{ tr('common.status') }}</th><th /></tr></thead>
+                        <thead><tr><th>{{ tr('routes.cidr') }}</th><th>{{ tr('routes.kind') }}</th><th>{{ tr('routes.via') }}</th><th>{{ tr('routes.backup') }}</th><th>{{ tr('routes.forwarder') }}</th><th>{{ tr('common.status') }}</th><th /></tr></thead>
                         <tbody><tr v-for="item in routes" :key="item.id">
                             <td class="ft-mono"><span data-testid="route-cidr">{{ item.cidr }}</span><span v-if="item.mapped_cidr" class="ft-muted"> → {{ item.mapped_cidr }}</span></td>
                             <td>{{ tr(`routes.${item.kind}` as MessageKey) }}</td>
                             <td>{{ nodeName(item.via_node_id) }}</td>
                             <td>{{ nodeName(item.backup_node_id) }}</td>
+                            <td>{{ nodeName(item.forwarding_node_id) }}</td>
                             <td>
                                 <span v-if="!item.enabled" class="ft-tag">{{ tr('common.disabled') }}</span>
                                 <span v-else-if="item.kind === 'subnet' && !memberNodes.some(member => member.id === item.via_node_id)" class="ft-tag warn">{{ tr('err.node_not_in_network') }}</span>

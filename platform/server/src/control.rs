@@ -23,6 +23,11 @@ use crate::{App, access::*, auth_orgs::authenticate, idempotency, limits, networ
 const MAX_WAIT: i64 = 25;
 const WATCH_INTERVAL: Duration = Duration::from_millis(400);
 
+pub(crate) async fn reconcile_gateways(app: &App, org_id: &str) -> Res<()> {
+    run(&app.pool, "UPDATE subnet_gateway_choices SET chosen = chosen WHERE network_id IN (SELECT id FROM networks WHERE org_id = ?) AND chosen IS NOT (SELECT active_node_id FROM routes WHERE routes.id = subnet_gateway_choices.id)", p![org_id]).await?;
+    Ok(())
+}
+
 async fn org_revision(app: &App, org_id: &str) -> Res<i64> {
     Ok(first(&app.pool, "SELECT revision FROM organizations WHERE id = ?", p![org_id]).await?.map(|o| i(&o, "revision")).unwrap_or(0))
 }
@@ -303,7 +308,7 @@ async fn render_wg_config(app: &App, terminal: &Value, private_key: &str) -> Res
     let mut allowed: Vec<String> = vec![];
     let marks = joined.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let values: Vec<P> = joined.iter().map(|n| P::from(s(n, "id"))).collect();
-    let routes = all(&app.pool, &format!("SELECT COALESCE(mapped_cidr, cidr) AS cidr FROM routes r WHERE network_id IN ({marks}) AND approved = 1 AND enabled = 1 AND (kind NOT IN ('subnet', 'static') OR EXISTS (SELECT 1 FROM node_networks m WHERE m.network_id = r.network_id AND m.node_id = r.via_node_id)) ORDER BY created_at"), values).await?;
+    let routes = all(&app.pool, &format!("SELECT COALESCE(mapped_cidr, cidr) AS cidr FROM advertised_routes WHERE network_id IN ({marks}) ORDER BY created_at"), values).await?;
     for cidr in joined.iter().map(|n| s(n, "cidr")).chain(routes.iter().map(|r| s(r, "cidr"))) {
         if !allowed.iter().any(|a| a == cidr) {
             allowed.push(cidr.to_string());
@@ -544,6 +549,7 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
         }
     }
     let node_id = if device.kind == "terminal" { schedule_terminal(&app, d).await? } else { None };
+    reconcile_gateways(&app, &org_id).await?;
     let revision = org_revision(&app, &org_id).await?;
     if since != 0 && since == revision {
         return ok(json!({ "changed": false, "revision": revision }));
@@ -561,7 +567,7 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
     {
         let nid = s(&network, "id").to_string();
         let acl = first(&app.pool, "SELECT * FROM acl_policies WHERE network_id = ?", p![&nid]).await?.unwrap();
-        let routes = all(&app.pool, "SELECT id, generation, cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes r WHERE network_id = ? AND approved = 1 AND enabled = 1 AND (kind NOT IN ('subnet', 'static') OR EXISTS (SELECT 1 FROM node_networks m WHERE m.network_id = r.network_id AND m.node_id = r.via_node_id))", p![&nid]).await?;
+        let routes = all(&app.pool, "SELECT id, generation, cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM advertised_routes WHERE network_id = ?", p![&nid]).await?;
         let dns = all(&app.pool, "SELECT name, type, value, ttl FROM dns_records WHERE network_id = ?", p![&nid]).await?;
         let mut entry = json!({
             "id": nid, "name": network["name"], "cidr": network["cidr"], "ip": network["ip"],
@@ -703,7 +709,7 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
         let d = &device.row;
         if device.kind == "node" {
             for receipt in b["route_receipts"].as_array().into_iter().flatten() {
-                run(&app.pool, "UPDATE routes SET receipt_status = ?, receipt_generation = generation, receipt_at = ? WHERE id = ? AND generation = ? AND kind = 'subnet' AND enabled = 1 AND approved = 1 AND via_node_id = ? AND EXISTS (SELECT 1 FROM node_networks m JOIN nodes n ON n.id = m.node_id WHERE m.network_id = routes.network_id AND m.node_id = routes.via_node_id AND n.status = 'active')", p![s(receipt, "status"), now(), s(receipt, "id"), i(receipt, "generation"), s(d, "id")]).await?;
+                run(&app.pool, "UPDATE routes SET receipt_status = ?, receipt_generation = generation, receipt_at = ? WHERE id = ? AND generation = ? AND kind = 'subnet' AND enabled = 1 AND approved = 1 AND EXISTS (SELECT 1 FROM advertised_routes a JOIN nodes n ON n.id = a.via_node_id WHERE a.id = routes.id AND n.status = 'active' AND a.via_node_id = ?) AND (backup_node_id IS NULL OR active_node_id = (SELECT chosen FROM subnet_gateway_choices WHERE id = routes.id))", p![s(receipt, "status"), now(), s(receipt, "id"), i(receipt, "generation"), s(d, "id")]).await?;
             }
             let mut sets = vec!["last_seen = ?"];
             let mut values: Vec<P> = vec![now().into()];
