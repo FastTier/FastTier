@@ -5,7 +5,8 @@ import Dialog from 'primevue/dialog';
 import InputNumber from 'primevue/inputnumber';
 import InputText from 'primevue/inputtext';
 import ToggleSwitch from 'primevue/toggleswitch';
-import { api, type JoinKey, type NodeInfo, type NodeTemplate, type NodeTemplateConfig } from '../api';
+import MultiSelect from 'primevue/multiselect';
+import { api, type JoinKey, type Network, type NodeInfo, type NodeTemplate, type NodeTemplateConfig } from '../api';
 import { can, currentOrg, session } from '../session';
 import { tr } from '../i18n';
 import { copyText, formatTime, useConfirmDelete, useNotify } from '../use';
@@ -74,8 +75,37 @@ function cancelUpgrade(node: NodeInfo) {
     });
 }
 
-async function approve(node: NodeInfo) {
-    try { await api.approveNode(currentOrg.value!.id, node.id, {}); notify.ok(tr('common.saved')); await load(); } catch (error) { notify.fail(error); }
+const approval = ref<{ orgId: string; node: NodeInfo; networks: Network[] } | null>(null);
+const approvalNetworks = ref<string[]>([]);
+const approving = ref(false);
+watch(() => currentOrg.value?.id, () => { approval.value = null; });
+
+async function openApproval(node: NodeInfo) {
+    const orgId = currentOrg.value?.id;
+    if (!orgId || approving.value) return;
+    approving.value = true;
+    try {
+        const { networks } = await api.networks(orgId);
+        if (currentOrg.value?.id !== orgId) return;
+        approvalNetworks.value = [];
+        approval.value = { orgId, node, networks };
+    } catch (error) { notify.fail(error); }
+    finally { approving.value = false; }
+}
+
+async function approve() {
+    const target = approval.value;
+    if (!target || approving.value || currentOrg.value?.id !== target.orgId) return;
+    approving.value = true;
+    try {
+        await api.approveNode(target.orgId, target.node.id, { network_ids: approvalNetworks.value });
+        if (currentOrg.value?.id === target.orgId) {
+            approval.value = null;
+            notify.ok(tr('common.saved'));
+            await load();
+        }
+    } catch (error) { notify.fail(error); }
+    finally { approving.value = false; }
 }
 
 async function toggle(node: NodeInfo) {
@@ -245,7 +275,7 @@ async function applyTemplate(template: NodeTemplate) {
                     <td class="ft-muted">{{ keyState(node) }}</td>
                     <td style="white-space: nowrap">
                         <template v-if="can.network()">
-                            <Button v-if="node.status === 'pending'" size="small" :label="tr('nodes.approve')" text @click="approve(node)" />
+                            <Button v-if="node.status === 'pending'" size="small" :label="tr('nodes.approve')" text @click="openApproval(node)" />
                             <Button v-else size="small" :label="node.status === 'disabled' ? tr('nodes.enable') : tr('nodes.disable')" text severity="secondary" @click="toggle(node)" />
                             <Button icon="pi pi-cloud-upload" text rounded severity="secondary" :aria-label="tr('nodes.upgrade')" data-testid="upgrade-node" @click="openUpgrade(node)" />
                             <Button v-if="node.upgrade" icon="pi pi-times" text rounded severity="danger" :aria-label="tr('nodes.upgrade_cancel')" data-testid="upgrade-cancel" @click="cancelUpgrade(node)" />
@@ -290,6 +320,20 @@ async function applyTemplate(template: NodeTemplate) {
             </table></div>
         </section>
     </template>
+
+    <Dialog :visible="!!approval" modal :header="tr('nodes.approve')" style="width: min(480px, 94vw)" @update:visible="visible => { if (!visible && !approving) approval = null; }">
+        <form v-if="approval" class="ft-form" @submit.prevent="approve">
+            <strong>{{ approval.node.name }}</strong>
+            <div class="ft-field">
+                <label for="approval-networks">{{ tr('nav.networks') }}</label>
+                <MultiSelect v-model="approvalNetworks" :options="approval.networks" option-label="name" option-value="id" input-id="approval-networks" :disabled="approving" data-testid="approval-networks" fluid />
+            </div>
+            <div class="ft-row" style="justify-content: flex-end">
+                <Button type="button" :label="tr('common.cancel')" severity="secondary" text :disabled="approving" @click="approval = null" />
+                <Button type="submit" :label="tr('nodes.approve')" :loading="approving" />
+            </div>
+        </form>
+    </Dialog>
 
     <Dialog :visible="!!upgrading" modal :header="tr('nodes.upgrade')" style="width: min(520px, 94vw)" @update:visible="value => { if (!value) upgrading = null; }">
         <form class="ft-form" @submit.prevent="queueUpgrade">

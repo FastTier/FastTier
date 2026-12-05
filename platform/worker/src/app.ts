@@ -2118,10 +2118,9 @@ export function createApp(deps: Deps) {
     const body = await c.req.json().catch(() => ({}));
     const owner = str(body, "owner_user_id");
     if (owner && !(await one(db, "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?", org.id, owner))) throw bad("owner_not_member");
+    const networks = await Promise.all((Array.isArray(body.network_ids) ? body.network_ids : []).map((id: unknown) => getNetwork(org.id, String(id))));
+    for (const network of networks) await joinDevice("node", node.id, network);
     await exec(db, "UPDATE nodes SET status = 'active', owner_user_id = ? WHERE id = ?", owner ?? null, node.id);
-    for (const id of Array.isArray(body.network_ids) ? body.network_ids : []) {
-      await joinDevice("node", node.id, await getNetwork(org.id, String(id)));
-    }
     await bump(org.id);
     await audit(org.id, user.id, "node.approve", "node", node.id, { owner });
     background(c, emitWebhook(org.id, "node.enrolled", { device_id: node.id, name: node.name, status: "active", approved: true }));

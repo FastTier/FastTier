@@ -448,6 +448,32 @@ test('an admin remaps an overlapping subnet onto a translated range', async () =
     await page.getByText('The entry node is not a member of this network.').waitFor();
 });
 
+test('an admin approves a managed device into a selected network', async () => {
+    const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
+    const call = async (method, path, body, auth = token) => {
+        const response = await fetch(`${base}/api/platform/v1${path}`, {
+            method, headers: { 'content-type': 'application/json', authorization: `Bearer ${auth}` },
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        assert.ok(response.ok, `${method} ${path} -> ${response.status}`);
+        return response.json();
+    };
+    const org = (await call('GET', '/me')).orgs.find(entry => entry.name === `Acme ${suffix}`);
+    await call('PATCH', `/orgs/${org.id}`, { allow_pending: true });
+    const name = `approval-${suffix}`;
+    const pending = await call('POST', '/control/v2/enroll', { kind: 'node', method: 'pending', org_id: org.id, name });
+    await page.goto(`${base}/#/p/nodes`);
+    await page.getByRole('row').filter({ hasText: name }).getByRole('button', { name: 'Approve', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByTestId('approval-networks').click();
+    await page.getByRole('option', { name: 'Office', exact: true }).click();
+    await page.keyboard.press('Escape');
+    await dialog.getByRole('button', { name: 'Approve', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    const map = await call('GET', '/control/v2/map', undefined, pending.device_token);
+    assert.deepEqual(map.networks.map(network => network.name), ['Office']);
+});
+
 test('a user drops a file for the organisation and downloads it', async () => {
     await page.goto(`${base}/#/p/files`);
     await page.reload();

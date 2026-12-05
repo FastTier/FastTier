@@ -2166,6 +2166,10 @@ describe("pending approval and device replacement", () => {
   });
 
   it("assigns an owner and networks on approval", async () => {
+    await fails("POST", `/orgs/${state.org}/nodes/${state.pending.device_id}/approve`, {
+      token: state.bob, body: { network_ids: [state.net, "missing-network"] },
+    }, 404, "network_not_found");
+    assert.deepEqual(await ok("GET", "/control/v2/map", { token: state.pending.device_token }), { status: "pending" });
     const approved = await ok("POST", `/orgs/${state.org}/nodes/${state.pending.device_id}/approve`, {
       token: state.bob,
       body: { owner_user_id: state.bobId, network_ids: [state.net] },

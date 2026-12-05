@@ -323,13 +323,16 @@ pub async fn approve_node(State(app): State<App>, headers: HeaderMap, Path((org,
             return Err(bad("owner_not_member"));
         }
     }
-    run(&app.pool, "UPDATE nodes SET status = 'active', owner_user_id = ? WHERE id = ?", p![owner.clone(), &id]).await?;
+    let mut networks = Vec::new();
     if let Some(ids) = b["network_ids"].as_array() {
         for network_id in ids {
-            let network = get_network(&app, &org_id, network_id.as_str().unwrap_or("")).await?;
-            join_device(&app, "node", &id, &network, None).await?;
+            networks.push(get_network(&app, &org_id, network_id.as_str().unwrap_or("")).await?);
         }
     }
+    for network in &networks {
+        join_device(&app, "node", &id, network, None).await?;
+    }
+    run(&app.pool, "UPDATE nodes SET status = 'active', owner_user_id = ? WHERE id = ?", p![owner.clone(), &id]).await?;
     bump(&app, &org_id).await?;
     audit(&app, Some(&org_id), Some(s(&a.user, "id")), "node.approve", "node", &id, json!({ "owner": owner })).await?;
     crate::webhooks::emit(&app, &org_id, "node.enrolled", json!({ "device_id": &id, "name": s(&node, "name"), "status": "active", "approved": true }));
