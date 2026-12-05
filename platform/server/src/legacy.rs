@@ -275,7 +275,7 @@ async fn managed_configs(app: &App, node_id: &str) -> Res<Vec<Value>> {
         }
         let routes = all(
             &app.pool,
-            "SELECT cidr, kind, via_node_id, backup_node_id FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1",
+            "SELECT cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1",
             p![&network_id],
         )
         .await?;
@@ -293,7 +293,11 @@ async fn managed_configs(app: &App, node_id: &str) -> Res<Vec<Value>> {
             match route["kind"].as_str().unwrap_or_default() {
                 "subnet" if via == node_id => {
                     if route["cidr"].as_str().is_some_and(|c| c.split_once('/').is_some_and(|(a, len)| a.parse::<Ipv4Addr>().is_ok() && len.parse::<u8>().is_ok_and(|len| len <= 32))) {
-                        proxy_network.push(json!({ "cidr": route["cidr"] }));
+                        let mut proxy = json!({ "cidr": route["cidr"] });
+                        if let Some(mapped) = route["mapped_cidr"].as_str() {
+                            proxy["mapped_cidr"] = json!(mapped);
+                        }
+                        proxy_network.push(proxy);
                     }
                 }
                 "exit" if via == node_id => is_exit = true,
@@ -431,6 +435,9 @@ mod tests {
         assert_eq!(doc["network_identity"]["network_secret"], "s3cret");
         assert_eq!(doc["peer"], json!([{ "uri": "tcp://198.51.100.7:11010" }]));
         assert_eq!(doc["proxy_network"], json!([{ "cidr": "192.168.7.0/24" }]));
+        run(&app.pool, "UPDATE routes SET mapped_cidr = ? WHERE id = ?", p!["10.201.7.0/24", "r1"]).await.unwrap();
+        let mapped = managed_configs(&app, NODE).await.unwrap();
+        assert_eq!(mapped[0]["network_config"]["proxy_network"], json!([{ "cidr": "192.168.7.0/24", "mapped_cidr": "10.201.7.0/24" }]));
         assert_eq!(doc["exit_nodes"], json!(["10.9.0.2"]));
         assert_eq!(doc["port_forward"], json!([{ "bind_addr": "0.0.0.0:8443", "dst_addr": "10.9.0.9:443", "proto": "tcp" }]));
         assert!(doc.get("flags").is_none(), "a node that is not an exit carries no flag");
