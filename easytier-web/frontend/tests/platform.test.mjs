@@ -525,7 +525,17 @@ test('file delivery from device details locks the recipient', async () => {
     const org = (await call('GET', '/me')).orgs.find(entry => entry.name === `Acme ${suffix}`);
     const key = await call('POST', `/orgs/${org.id}/join-keys`, { max_uses: 1 });
     const device = await call('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'File host' });
-    await page.goto(`${base}/#/p/devices/node/${device.device_id}`);
+    await page.goto(`${base}/#/p/devices`);
+    const host = page.getByRole('link', { name: 'File host', exact: true });
+    await host.waitFor();
+    const kind = page.getByRole('combobox', { name: 'Kind', exact: true });
+    await kind.click();
+    await page.getByRole('option', { name: 'Access terminal', exact: true }).click();
+    await host.waitFor({ state: 'hidden' });
+    await kind.click();
+    await page.getByRole('option', { name: 'Managed host', exact: true }).click();
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await host.click();
     await page.getByRole('link', { name: 'Drop a file', exact: true }).click();
     await page.getByTestId('file-device-recipient').getByText(/File host/).waitFor();
     assert.equal(await page.getByTestId('file-target').count(), 0);

@@ -2,6 +2,8 @@
 import { computed, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import InputText from 'primevue/inputtext';
+import Button from 'primevue/button';
+import Select from 'primevue/select';
 import { api, type Network, type NodeInfo, type TerminalInfo } from '../api';
 import { tr } from '../i18n';
 import { can, currentOrg } from '../session';
@@ -19,7 +21,18 @@ const devices = computed(() => [
     ...nodes.value.map(node => ({ ...node, kind: 'node' as const, protocol: 'EasyTier' })),
     ...terminals.value.map(terminal => ({ ...terminal, kind: 'terminal' as const, online: null })),
 ]);
-const visible = computed(() => devices.value.filter(device => device.name.toLowerCase().includes(filter.value.trim().toLowerCase())));
+const deviceKind = ref<'all' | 'node' | 'terminal'>('all');
+const refreshVersion = ref(0);
+const kindOptions = computed(() => [
+    { value: 'all', label: tr('nav.devices') },
+    { value: 'node', label: tr('devices.managed_host') },
+    { value: 'terminal', label: tr('devices.access_terminal') },
+]);
+const visible = computed(() => {
+    const name = filter.value.trim().toLowerCase();
+    return devices.value.filter(device => (deviceKind.value === 'all' || device.kind === deviceKind.value)
+        && device.name.toLowerCase().includes(name));
+});
 const selected = computed(() => devices.value.find(device => device.kind === route.params.kind && device.id === route.params.deviceId));
 const accessGateway = computed(() => {
     const device = selected.value;
@@ -34,7 +47,7 @@ const memberships = computed(() => {
     });
 });
 
-watch(() => currentOrg.value?.id, async (org, _, onCleanup) => {
+watch([() => currentOrg.value?.id, refreshVersion], async ([org], _, onCleanup) => {
     let current = true;
     onCleanup(() => { current = false; });
     nodes.value = [];
@@ -80,6 +93,7 @@ watch([() => currentOrg.value?.id, () => selected.value?.id], async ([org, devic
 <template>
     <div class="ft-page-head">
         <h1>{{ tr('nav.devices') }}</h1>
+        <Button icon="pi pi-refresh" text rounded :aria-label="tr('common.refresh')" :disabled="!currentOrg || loading" @click="refreshVersion++" />
         <div class="ft-row">
             <RouterLink :to="{ name: 'p-nodes' }">{{ tr('devices.managed_hosts') }}</RouterLink>
             <RouterLink :to="{ name: 'p-terminals' }">{{ tr('devices.access_terminals') }}</RouterLink>
@@ -132,7 +146,10 @@ watch([() => currentOrg.value?.id, () => selected.value?.id], async ([org, devic
         <p v-else>{{ tr('devices.unavailable') }}</p>
     </section>
     <section v-else class="ft-card">
-        <InputText v-model="filter" :placeholder="tr('devices.search')" :aria-label="tr('devices.search')" />
+        <div class="ft-row">
+            <InputText v-model="filter" :placeholder="tr('devices.search')" :aria-label="tr('devices.search')" />
+            <Select v-model="deviceKind" :options="kindOptions" option-label="label" option-value="value" :aria-label="tr('networks.kind')" />
+        </div>
         <p v-if="!visible.length" class="ft-empty">{{ tr('common.empty') }}</p>
         <div v-else class="ft-table-wrap"><table class="ft-table">
             <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('networks.kind') }}</th><th>{{ tr('common.status') }}</th><th>{{ tr('nodes.seen') }}</th></tr></thead>
