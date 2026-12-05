@@ -836,6 +836,18 @@ describe("nodes: join keys, map, routes", () => {
     await fails("GET", "/control/v2/map", {}, 401);
   });
 
+  it("requires subnet gateways to belong to the network", async () => {
+    const network = await ok("POST", `/orgs/${state.org}/networks`, {
+      token: state.bob, body: { name: "Route membership", cidr: "10.218.40.0/24" },
+    }, 201);
+    const base = `/orgs/${state.org}/networks/${network.id}`;
+    await fails("POST", `${base}/routes`, {
+      token: state.bob,
+      body: { cidr: "192.168.52.0/24", via_node_id: state.nodeA.device_id, approved: true },
+    }, 400, "node_not_in_network");
+    await ok("DELETE", base, { token: state.bob });
+  });
+
   it("requires approval before advertised subnets reach the map", async () => {
     const route = await ok("POST", `/orgs/${state.org}/networks/${state.net}/routes`, {
       token: state.bob,
@@ -939,7 +951,10 @@ describe("wireguard terminals", () => {
     assert.equal(keyLine(config, "PublicKey"), ALICE_PUBLIC);
     assert.equal(keyLine(config, "Endpoint"), "203.0.113.5:51999");
     assert.equal(keyLine(config, "PersistentKeepalive"), "25");
-    assert.ok(keyLine(config, "AllowedIPs").split(", ").includes("192.168.50.0/24"), "approved routes are reachable through the tunnel");
+    const allowedIps = keyLine(config, "AllowedIPs").split(", ");
+    assert.ok(allowedIps.includes("192.168.50.0/24"));
+    assert.ok(allowedIps.includes("10.201.60.0/24"));
+    assert.ok(!allowedIps.some((cidr) => cidr.startsWith("192.168.60.")), "mapped routes install only their translated range");
 
     const map = await ok("GET", "/control/v2/map", { token: t.device_token });
     assert.equal(map.node.wg_port, 51999);

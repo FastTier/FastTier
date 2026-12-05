@@ -209,6 +209,13 @@ async fn mapped_range(app: &App, network: &Value, network_id: &str, cidr: &str, 
     Ok(canonical)
 }
 
+async fn require_route_membership(app: &App, network_id: &str, node_id: &str) -> Res<()> {
+    if !exists(&app.pool, "SELECT 1 FROM node_networks WHERE node_id = ? AND network_id = ?", p![node_id, network_id]).await? {
+        return Err(bad("node_not_in_network").msg(node_id));
+    }
+    Ok(())
+}
+
 pub async fn create_route(State(app): State<App>, headers: HeaderMap, Path((org, id)): Path<(String, String)>, bytes: Bytes) -> Out {
     let c = ctx(&app, &headers).await?;
     let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
@@ -229,6 +236,9 @@ pub async fn create_route(State(app): State<App>, headers: HeaderMap, Path((org,
     for node_id in std::iter::once(&via).chain(backup.iter()) {
         if !exists(&app.pool, "SELECT 1 FROM nodes WHERE id = ? AND org_id = ?", p![node_id, &org_id]).await? {
             return Err(bad("node_not_found").msg(node_id.clone()));
+        }
+        if kind == "subnet" {
+            require_route_membership(&app, &id, node_id).await?;
         }
     }
     if kind != "exit" {
@@ -258,6 +268,15 @@ pub async fn approve_route(State(app): State<App>, headers: HeaderMap, Path((org
     let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
     let org_id = s(&a.org, "id").to_string();
     get_network(&app, &org_id, &id).await?;
+    let route = first(&app.pool, "SELECT kind, via_node_id, backup_node_id FROM routes WHERE id = ? AND network_id = ?", p![&rid, &id])
+        .await?.ok_or_else(|| not_found("not_found"))?;
+    if s(&route, "kind") == "subnet" {
+        for field in ["via_node_id", "backup_node_id"] {
+            if let Some(node_id) = route[field].as_str() {
+                require_route_membership(&app, &id, node_id).await?;
+            }
+        }
+    }
     if run(&app.pool, "UPDATE routes SET approved = 1 WHERE id = ? AND network_id = ?", p![&rid, &id]).await? == 0 {
         return Err(not_found("not_found"));
     }

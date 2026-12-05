@@ -314,7 +314,7 @@ async fn render_wg_config(app: &App, terminal: &Value, private_key: &str) -> Res
     let mut allowed: Vec<String> = vec![];
     let marks = joined.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let values: Vec<P> = joined.iter().map(|n| P::from(s(n, "id"))).collect();
-    let routes = all(&app.pool, &format!("SELECT cidr FROM routes WHERE network_id IN ({marks}) AND approved = 1 AND enabled = 1 ORDER BY created_at"), values).await?;
+    let routes = all(&app.pool, &format!("SELECT COALESCE(mapped_cidr, cidr) AS cidr FROM routes WHERE network_id IN ({marks}) AND approved = 1 AND enabled = 1 ORDER BY created_at"), values).await?;
     for cidr in joined.iter().map(|n| s(n, "cidr")).chain(routes.iter().map(|r| s(r, "cidr"))) {
         if !allowed.iter().any(|a| a == cidr) {
             allowed.push(cidr.to_string());

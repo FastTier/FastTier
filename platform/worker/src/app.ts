@@ -1279,6 +1279,12 @@ export function createApp(deps: Deps) {
     return c.json({ routes: rows.map((r) => ({ ...r, approved: !!r.approved, enabled: !!r.enabled })) });
   });
 
+  async function requireRouteMembership(networkId: string, nodeId: string) {
+    if (!(await one(db, "SELECT 1 FROM node_networks WHERE node_id = ? AND network_id = ?", nodeId, networkId))) {
+      throw bad("node_not_in_network", nodeId);
+    }
+  }
+
   api.post("/orgs/:org/networks/:id/routes", async (c) => {
     const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
     const network = await getNetwork(org.id, c.req.param("id"));
@@ -1292,6 +1298,7 @@ export function createApp(deps: Deps) {
     const backup = str(body, "backup_node_id");
     for (const nodeId of [via, backup].filter(Boolean) as string[]) {
       if (!(await one(db, "SELECT 1 FROM nodes WHERE id = ? AND org_id = ?", nodeId, org.id))) throw bad("node_not_found", nodeId);
+      if (kind === "subnet") await requireRouteMembership(network.id, nodeId);
     }
     if (kind !== "exit") {
       const clash = call<string[]>("ipam.overlaps", { cidr, others: [network.cidr] });
@@ -1328,6 +1335,13 @@ export function createApp(deps: Deps) {
   api.post("/orgs/:org/networks/:id/routes/:rid/approve", async (c) => {
     const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
     const network = await getNetwork(org.id, c.req.param("id"));
+    const route = await one<{ kind: string; via_node_id: string; backup_node_id: string | null }>(db,
+      "SELECT kind, via_node_id, backup_node_id FROM routes WHERE id = ? AND network_id = ?", c.req.param("rid"), network.id);
+    if (!route) throw notFound();
+    if (route.kind === "subnet") {
+      await requireRouteMembership(network.id, route.via_node_id);
+      if (route.backup_node_id) await requireRouteMembership(network.id, route.backup_node_id);
+    }
     const res = await exec(db, "UPDATE routes SET approved = 1 WHERE id = ? AND network_id = ?", c.req.param("rid"), network.id);
     if (!res.meta.changes) throw notFound();
     await bump(org.id);
@@ -4104,7 +4118,7 @@ export function createApp(deps: Deps) {
     if (!joined.length) return null;
     const routes = await many<any>(
       db,
-      `SELECT cidr FROM routes WHERE network_id IN (${joined.map(() => "?").join(",")}) AND approved = 1 AND enabled = 1 AND cidr IS NOT NULL ORDER BY created_at`,
+      `SELECT COALESCE(mapped_cidr, cidr) AS cidr FROM routes WHERE network_id IN (${joined.map(() => "?").join(",")}) AND approved = 1 AND enabled = 1 AND cidr IS NOT NULL ORDER BY created_at`,
       ...joined.map((n) => n.id),
     );
     const allowed = [...new Set([...joined.map((n) => n.cidr), ...routes.map((r) => r.cidr)])];

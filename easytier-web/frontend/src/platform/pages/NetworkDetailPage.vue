@@ -41,6 +41,16 @@ const routeKinds = ['subnet', 'exit', 'static'];
 const forwards = ref<Forward[]>([]);
 const forwardForm = ref({ node_id: '', proto: 'tcp', public_port: null as number | null, target_ip: '', target_port: null as number | null, label: '' });
 const memberNodes = computed(() => (network.value?.members ?? []).filter(member => member.kind === 'node'));
+const joinableNodes = computed(() => nodes.value.filter(node => node.status === 'active' && !memberNodes.value.some(member => member.id === node.id)));
+const joinNodeId = ref<string | null>(null);
+const joiningNode = ref(false);
+const routeNodes = computed(() => routeForm.value.kind === 'subnet' ? memberNodes.value : nodes.value);
+const routeReady = computed(() => {
+    const form = routeForm.value;
+    return routeNodes.value.some(node => node.id === form.via_node_id)
+        && (!form.backup_node_id || routeNodes.value.some(node => node.id === form.backup_node_id))
+        && (form.kind === 'exit' || !!form.cidr.trim());
+});
 const apps = ref<GatewayApp[]>([]);
 const appForm = ref({ node_id: '', host: '', scheme: 'http', target_ip: '', target_port: null as number | null, require: 'login', roles: '', emails: '', email_domains: '', label: '' });
 const appRequires = ['public', 'login', 'org', 'rules'];
@@ -115,7 +125,20 @@ async function testAcl() {
     } catch (error) { notify.fail(error instanceof SyntaxError ? { code: 'invalid_request' } : error); }
 }
 
+async function joinNetworkNode() {
+    const nodeId = joinNodeId.value;
+    if (joiningNode.value || !joinableNodes.value.some(node => node.id === nodeId) || !nodeId) return;
+    joiningNode.value = true;
+    try {
+        await api.joinNode(orgId.value, nodeId, { network_id: id.value });
+        joinNodeId.value = null;
+        await load();
+    } catch (error) { notify.fail(error); }
+    finally { joiningNode.value = false; }
+}
+
 async function addRoute() {
+    if (!routeReady.value) return;
     const f = routeForm.value;
     try {
         await api.createRoute(orgId.value, id.value, {
@@ -274,6 +297,10 @@ function removeDns(record: DnsRecord) {
             </TabList>
             <TabPanels>
                 <TabPanel value="members">
+                    <div v-if="can.network() && joinableNodes.length" class="ft-row" style="margin-bottom: 14px">
+                        <Select v-model="joinNodeId" :options="joinableNodes" option-label="name" option-value="id" :placeholder="tr('networks.select_node')" data-testid="network-join-node" />
+                        <Button :label="tr('networks.join_node')" :disabled="!joinNodeId" :loading="joiningNode" @click="joinNetworkNode" />
+                    </div>
                     <div v-if="!network.members?.length" class="ft-empty">{{ tr('common.empty') }}</div>
                     <div v-else class="ft-table-wrap"><table class="ft-table">
                         <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('networks.kind') }}</th><th>{{ tr('networks.ip') }}</th></tr></thead>
@@ -308,10 +335,11 @@ function removeDns(record: DnsRecord) {
                         </Select>
                         <InputText v-if="routeForm.kind !== 'exit'" v-model="routeForm.cidr" :placeholder="tr('routes.cidr')" class="ft-mono" />
                         <InputText v-if="routeForm.kind === 'subnet'" v-model="routeForm.mapped_cidr" :placeholder="tr('routes.mapped')" class="ft-mono" data-testid="route-mapped" />
-                        <Select v-model="routeForm.via_node_id" :options="nodes" option-label="name" option-value="id" :placeholder="tr('routes.via')" data-testid="route-via" />
-                        <Select v-model="routeForm.backup_node_id" :options="nodes" option-label="name" option-value="id" :placeholder="tr('routes.backup')" show-clear />
-                        <Button icon="pi pi-plus" :label="tr('routes.new')" :disabled="!routeForm.via_node_id || (routeForm.kind !== 'exit' && !routeForm.cidr.trim())" @click="addRoute" />
+                        <Select v-model="routeForm.via_node_id" :options="routeNodes" option-label="name" option-value="id" :placeholder="tr('routes.via')" data-testid="route-via" />
+                        <Select v-model="routeForm.backup_node_id" :options="routeNodes" option-label="name" option-value="id" :placeholder="tr('routes.backup')" show-clear />
+                        <Button icon="pi pi-plus" :label="tr('routes.new')" :disabled="!routeReady" @click="addRoute" />
                     </div>
+                    <p v-if="can.network() && routeForm.kind === 'subnet' && !memberNodes.length" class="ft-muted">{{ tr('routes.no_gateway') }}</p>
                     <div v-if="!routes.length" class="ft-empty">{{ tr('common.empty') }}</div>
                     <div v-else class="ft-table-wrap"><table class="ft-table">
                         <thead><tr><th>{{ tr('routes.cidr') }}</th><th>{{ tr('routes.kind') }}</th><th>{{ tr('routes.via') }}</th><th>{{ tr('routes.backup') }}</th><th>{{ tr('common.status') }}</th><th /></tr></thead>

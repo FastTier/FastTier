@@ -399,15 +399,28 @@ test('an admin remaps an overlapping subnet onto a translated range', async () =
     const call = async (path) => (await fetch(`${base}/api/platform/v1${path}`, { headers: { authorization: `Bearer ${token}` } })).json();
     const org = (await call('/me')).orgs[0].id;
     const network = (await call(`/orgs/${org}/networks`)).networks[0];
-    const node = (await call(`/orgs/${org}/nodes`)).nodes.find((row) => row.name === 'floor-node');
+    const post = async (path, body) => {
+        const response = await fetch(`${base}/api/platform/v1${path}`, {
+            method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify(body),
+        });
+        assert.ok(response.ok, `${path} -> ${response.status}`);
+        return response.json();
+    };
+    const name = `subnet-gateway-${suffix}`;
+    const key = await post(`/orgs/${org}/join-keys`, { label: name, max_uses: 1 });
+    await post('/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name });
 
     await page.goto(`${base}/#/p/networks/${network.id}`);
     await page.reload();
+    await page.getByTestId('network-join-node').click();
+    await page.getByRole('option', { name, exact: true }).click();
+    await page.getByRole('button', { name: 'Add to network' }).click();
+    await page.getByRole('cell', { name, exact: true }).waitFor();
     await page.getByRole('tab', { name: 'Routes' }).click();
     await page.getByPlaceholder('Destination').fill('192.168.70.0/24');
     await page.locator('[data-testid=route-mapped]').fill('10.210.70.0/24');
     await page.locator('[data-testid=route-via]').click();
-    await page.getByRole('option', { name: node.name, exact: true }).click();
+    await page.getByRole('option', { name, exact: true }).click();
     await page.getByRole('button', { name: 'Add route' }).click();
     await page.getByText('192.168.70.0/24 → 10.210.70.0/24').waitFor();
     await page.waitForTimeout(500);
