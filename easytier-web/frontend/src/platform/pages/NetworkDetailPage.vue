@@ -67,6 +67,14 @@ const appRequires = ['public', 'login', 'org', 'rules'];
 const grantsOpen = ref(false);
 const grantsApp = ref<GatewayApp | null>(null);
 const plugins = ref<Plugin[]>([]);
+const pluginDevice = computed(() => {
+    const nodeId = route.query.pluginNode;
+    return typeof nodeId === 'string' ? memberNodes.value.find(member => member.id === nodeId) : undefined;
+});
+const visiblePlugins = computed(() => {
+    const nodeId = pluginDevice.value?.id;
+    return nodeId ? plugins.value.filter(plugin => plugin.node_id === nodeId) : plugins.value;
+});
 const pluginForm = ref({
     kind: 'wol' as 'wol' | 'printer' | 'desktop' | 'usb', node_id: '', name: '', mac: '', host: '', busid: '',
     protocol: 'raw' as 'raw' | 'ipp' | 'rdp' | 'vnc', display_name: '',
@@ -504,7 +512,7 @@ function removeDns(record: DnsRecord) {
                     <div v-if="can.network()" style="margin-bottom: 14px">
                         <div class="ft-row" style="margin-bottom: 8px">
                             <Select v-model="pluginForm.kind" data-testid="plugin-kind" :options="pluginKinds" option-label="label" option-value="value" :aria-label="tr('plugins.kind')" />
-                            <Select v-model="pluginForm.node_id" data-testid="plugin-node" :options="memberNodes" option-label="name" option-value="id" :placeholder="tr('plugins.node')" />
+                            <Select v-model="pluginForm.node_id" data-testid="plugin-node" :options="memberNodes" :disabled="!!pluginDevice" option-label="name" option-value="id" :placeholder="tr('plugins.node')" />
                             <InputText v-model="pluginForm.name" data-testid="plugin-name" :placeholder="tr('plugins.name')" />
                         </div>
                         <div class="ft-row">
@@ -522,10 +530,10 @@ function removeDns(record: DnsRecord) {
                                 :disabled="!pluginReady" @click="addPlugin" />
                         </div>
                     </div>
-                    <div v-if="!plugins.length" class="ft-empty">{{ tr('common.empty') }}</div>
+                    <div v-if="!visiblePlugins.length" class="ft-empty">{{ tr('common.empty') }}</div>
                     <div v-else class="ft-table-wrap"><table class="ft-table" data-testid="plugin-table">
                         <thead><tr><th>{{ tr('plugins.name') }}</th><th>{{ tr('plugins.kind') }}</th><th>{{ tr('plugins.node') }}</th><th>{{ tr('plugins.target') }}</th><th>{{ tr('common.status') }}</th><th /></tr></thead>
-                        <tbody><tr v-for="item in plugins" :key="item.id">
+                        <tbody><tr v-for="item in visiblePlugins" :key="item.id">
                             <td>{{ item.name }}</td>
                             <td>{{ pluginKind(item) }}</td>
                             <td>{{ nodeName(item.node_id) }}</td>
