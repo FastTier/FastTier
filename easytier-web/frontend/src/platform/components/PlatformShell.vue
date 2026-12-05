@@ -2,7 +2,6 @@
 import { computed, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import Button from 'primevue/button';
-import Drawer from 'primevue/drawer';
 import Menu from 'primevue/menu';
 import ConfirmDialog from 'primevue/confirmdialog';
 import Icon from '../../assets/fasttier.svg';
@@ -10,10 +9,9 @@ import AppearancePanel from './AppearancePanel.vue';
 import TotpDialog from './TotpDialog.vue';
 import TokensDialog from './TokensDialog.vue';
 import PasskeysDialog from './PasskeysDialog.vue';
-import { appearance, THEME_MODES } from '../theme';
 import { brand, brandName } from '../branding';
 import { can, currentOrg, selectOrg, session, signOut } from '../session';
-import { locale, setLocale, tr, type MessageKey } from '../i18n';
+import { tr, type MessageKey } from '../i18n';
 
 const route = useRoute();
 const router = useRouter();
@@ -21,7 +19,6 @@ const router = useRouter();
 const COLLAPSE_KEY = 'ft-sidebar-collapsed';
 const collapsed = ref(localStorage.getItem(COLLAPSE_KEY) === '1');
 const mobileOpen = ref(false);
-const appearanceOpen = ref(false);
 const totpOpen = ref(false);
 const tokensOpen = ref(false);
 const passkeysOpen = ref(false);
@@ -39,9 +36,8 @@ interface NavEntry { name: string; icon: string; label: MessageKey; show: () => 
 
 const nav: NavEntry[] = [
     { name: 'p-overview', icon: 'pi pi-home', label: 'nav.overview', show: () => true },
+    { name: 'p-devices', icon: 'pi pi-desktop', label: 'nav.devices', show: () => true },
     { name: 'p-networks', icon: 'pi pi-sitemap', label: 'nav.networks', show: () => true },
-    { name: 'p-nodes', icon: 'pi pi-server', label: 'nav.nodes', show: () => true },
-    { name: 'p-terminals', icon: 'pi pi-mobile', label: 'nav.terminals', show: () => true },
     { name: 'p-ssh', icon: 'pi pi-desktop', label: 'nav.ssh', show: () => can.network() },
     { name: 'p-files', icon: 'pi pi-paperclip', label: 'nav.files', show: () => true },
     { name: 'p-usage', icon: 'pi pi-chart-line', label: 'nav.usage', show: () => can.network() },
@@ -55,7 +51,9 @@ const nav: NavEntry[] = [
 
 const visibleNav = computed(() => nav.filter(item => item.show()));
 const shortLabel = (key: MessageKey) => Array.from(tr(key)).slice(0, 2).join('');
-const isActive = (name: string) => route.name === name || (name === 'p-networks' && route.name === 'p-network');
+const isActive = (name: string) => route.name === name
+    || (name === 'p-networks' && route.name === 'p-network')
+    || (name === 'p-devices' && route.name === 'p-device');
 const pageTitle = computed(() => {
     const entry = nav.find(item => isActive(item.name));
     return entry ? tr(entry.label) : tr('app.name');
@@ -85,10 +83,6 @@ const userItems = computed(() => [
     },
 ]);
 
-const modeIcon = computed(() => ({ auto: 'pi pi-desktop', light: 'pi pi-sun', dark: 'pi pi-moon' })[appearance.mode]);
-function cycleMode() {
-    appearance.mode = THEME_MODES[(THEME_MODES.indexOf(appearance.mode) + 1) % THEME_MODES.length];
-}
 const initial = computed(() => Array.from(session.user?.display_name || '?')[0]?.toUpperCase() ?? '?');
 </script>
 
@@ -130,11 +124,7 @@ const initial = computed(() => Array.from(session.user?.display_name || '?')[0]?
                     <i class="pi pi-chevron-down" style="font-size: 10px" />
                 </button>
                 <Menu ref="orgMenu" :model="orgItems" popup />
-                <Button text rounded :label="locale === 'zh' ? 'EN' : '中'" aria-label="Language"
-                    @click="setLocale(locale === 'zh' ? 'en' : 'zh')" />
-                <Button text rounded :icon="modeIcon" aria-label="Colour mode" data-testid="mode-toggle" @click="cycleMode" />
-                <Button text rounded icon="pi pi-palette" :aria-label="tr('appearance.title')" data-testid="appearance-open"
-                    @click="appearanceOpen = true" />
+                <AppearancePanel />
                 <button type="button" class="ft-avatar" style="border: 0; cursor: pointer" @click="userMenu.toggle($event)">{{ initial }}</button>
                 <Menu ref="userMenu" :model="userItems" popup />
                 <TotpDialog v-model:visible="totpOpen" />
@@ -143,9 +133,5 @@ const initial = computed(() => Array.from(session.user?.display_name || '?')[0]?
             </header>
             <main class="ft-content"><router-view /></main>
         </div>
-
-        <Drawer v-model:visible="appearanceOpen" position="right" :header="tr('appearance.title')" style="width: 360px">
-            <AppearancePanel />
-        </Drawer>
     </div>
 </template>

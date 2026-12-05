@@ -5,6 +5,7 @@ import OverviewPage from './pages/OverviewPage.vue';
 import NetworksPage from './pages/NetworksPage.vue';
 import NetworkDetailPage from './pages/NetworkDetailPage.vue';
 import NodesPage from './pages/NodesPage.vue';
+import DevicesPage from './pages/DevicesPage.vue';
 import TerminalsPage from './pages/TerminalsPage.vue';
 import SshPage from './pages/SshPage.vue';
 import FilesPage from './pages/FilesPage.vue';
@@ -34,6 +35,8 @@ export const platformRoutes: RouteRecordRaw[] = [
             { path: '', name: 'p-overview', component: OverviewPage },
             { path: 'networks', name: 'p-networks', component: NetworksPage },
             { path: 'networks/:id', name: 'p-network', component: NetworkDetailPage },
+            { path: 'devices', name: 'p-devices', component: DevicesPage },
+            { path: 'devices/:kind(node|terminal)/:deviceId', name: 'p-device', component: DevicesPage },
             { path: 'nodes', name: 'p-nodes', component: NodesPage },
             { path: 'terminals', name: 'p-terminals', component: TerminalsPage },
             { path: 'ssh', name: 'p-ssh', component: SshPage },

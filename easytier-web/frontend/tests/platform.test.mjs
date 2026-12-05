@@ -79,7 +79,8 @@ test('adds a DNS record and evaluates an access rule', async () => {
 });
 
 test('creates a join key and an invitation', async () => {
-    await page.locator('[data-nav=p-nodes]').click();
+    await page.locator('[data-nav=p-devices]').click();
+    await page.getByRole('link', { name: 'Manage EasyTier hosts' }).click();
     await page.locator('[data-testid=new-key]').click();
     await page.getByRole('dialog').locator('.ft-field', { hasText: 'Label' }).locator('input').fill('contractors');
     await page.getByRole('dialog').locator('[data-testid=join-key-device-days] input').fill('2');
@@ -415,8 +416,9 @@ test('an admin remaps an overlapping subnet onto a translated range', async () =
     await page.getByTestId('network-join-node').click();
     await page.getByRole('option', { name, exact: true }).click();
     await page.getByRole('button', { name: 'Add to network' }).click();
-    await page.getByRole('cell', { name, exact: true }).waitFor();
-    await page.getByRole('tab', { name: 'Routes' }).click();
+    await page.getByRole('link', { name, exact: true }).click();
+    await page.getByRole('heading', { name, exact: true }).waitFor();
+    await page.getByRole('link', { name: 'Add subnet proxy' }).click();
     await page.getByPlaceholder('Destination').fill('192.168.70.0/24');
     await page.locator('[data-testid=route-mapped]').fill('10.210.70.0/24');
     await page.locator('[data-testid=route-via]').click();
@@ -480,7 +482,8 @@ test('a user adds a WireGuard terminal and receives a scannable config', async (
     const node = await api('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'wg-edge', public_key: 'hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=' });
     await api('POST', '/control/v2/report', { public_addrs: ['udp://198.51.100.7:11010'], wg_port: 51821 }, node.device_token);
 
-    await page.locator('[data-nav=p-terminals]').click();
+    await page.locator('[data-nav=p-devices]').click();
+    await page.getByRole('link', { name: 'Manage access terminals' }).click();
     await page.locator('[data-testid=terminal-add]').click();
     const dialog = page.getByRole('dialog');
     await dialog.locator('[data-testid=terminal-name]').fill('my-phone');
@@ -504,7 +507,8 @@ test('a user adds a WireGuard terminal and receives a scannable config', async (
     await page.locator('tbody').getByText('my-phone').waitFor();
     await page.locator('tbody').getByText('wg-edge').waitFor();
 
-    await page.locator('[data-nav=p-nodes]').click();
+    await page.locator('[data-nav=p-devices]').click();
+    await page.getByRole('link', { name: 'Manage EasyTier hosts' }).click();
     await page.locator('tr', { hasText: 'wg-edge' }).locator('[data-testid=edit-node]').click();
     const edit = page.getByRole('dialog');
     await edit.locator('#wg-port input, input#wg-port').first().fill('51900');
@@ -916,7 +920,8 @@ test('an admin sets a key lifetime and rotates a node key from the console', asy
     const node = await api('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'key-edge' });
     assert.ok(node.key_expires_at > Date.now() / 1000 + 29 * 86_400, String(node.key_expires_at));
 
-    await page.locator('[data-nav=p-nodes]').click();
+    await page.locator('[data-nav=p-devices]').click();
+    await page.getByRole('link', { name: 'Manage EasyTier hosts' }).click();
     const row = page.locator('tbody tr', { hasText: 'key-edge' });
     await row.waitFor({ timeout: 8000 });
     await shot('device-keys');
@@ -1433,6 +1438,25 @@ test('collapsing the sidebar keeps two-character labels', async () => {
     assert.ok(await sidebarWidth() > 200);
 });
 
+test('appearance opens from the login page on a narrow viewport', async () => {
+    const guest = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    try {
+        await guest.goto(`${base}/#/p/login`);
+        const trigger = guest.getByTestId('appearance-open');
+        await trigger.click();
+        const panel = guest.locator('.ft-appearance-panel');
+        const box = await panel.boundingBox();
+        assert.ok(box && box.x >= 0 && box.x + box.width <= 390);
+        await panel.locator('[data-preset=glass]').click();
+        await guest.waitForFunction(() => document.documentElement.dataset.ftTheme === 'glass');
+        await guest.keyboard.press('Escape');
+        await panel.waitFor({ state: 'hidden' });
+        assert.equal(await trigger.evaluate(el => document.activeElement === el), true);
+    } finally {
+        await guest.close();
+    }
+});
+
 for (const dark of [false, true]) {
     for (const preset of presets) {
         test(`renders the ${preset} theme in ${dark ? 'dark' : 'light'} mode`, async () => {
@@ -1453,13 +1477,14 @@ for (const dark of [false, true]) {
     }
 }
 
-test('Chinese UI and the legacy console both still load', async () => {
+test('Chinese UI and old login links stay in the unified console', async () => {
     await page.evaluate(() => localStorage.setItem('ft-locale', 'zh'));
     await page.goto(`${base}/#/p/networks`);
     await page.reload();
     await page.getByText('新建网络').waitFor();
     await page.goto(`${base}/#/auth`);
-    assert.equal(await page.evaluate(() => document.documentElement.dataset.ftTheme ?? null), null);
+    await page.waitForURL('**/#/p');
+    assert.ok(await page.evaluate(() => document.documentElement.dataset.ftTheme));
 });
 
 test('no browser errors were raised', () => {

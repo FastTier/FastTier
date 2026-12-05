@@ -41,6 +41,13 @@ const routeKinds = ['subnet', 'exit', 'static'];
 const forwards = ref<Forward[]>([]);
 const forwardForm = ref({ node_id: '', proto: 'tcp', public_port: null as number | null, target_ip: '', target_port: null as number | null, label: '' });
 const memberNodes = computed(() => (network.value?.members ?? []).filter(member => member.kind === 'node'));
+watch([() => route.query.gateway, memberNodes], ([gateway, members]) => {
+    if (can.network() && typeof gateway === 'string' && members.some(member => member.id === gateway)) {
+        tab.value = 'routes';
+        routeForm.value.kind = 'subnet';
+        routeForm.value.via_node_id = gateway;
+    }
+}, { immediate: true });
 const joinableNodes = computed(() => nodes.value.filter(node => node.status === 'active' && !memberNodes.value.some(member => member.id === node.id)));
 const joinNodeId = ref<string | null>(null);
 const joiningNode = ref(false);
@@ -305,7 +312,7 @@ function removeDns(record: DnsRecord) {
                     <div v-else class="ft-table-wrap"><table class="ft-table">
                         <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('networks.kind') }}</th><th>{{ tr('networks.ip') }}</th></tr></thead>
                         <tbody><tr v-for="member in network.members" :key="member.id">
-                            <td>{{ member.name }}</td>
+                            <td><RouterLink :to="{ name: 'p-device', params: { kind: member.kind, deviceId: member.id } }">{{ member.name }}</RouterLink></td>
                             <td><span class="ft-tag">{{ tr(member.kind === 'node' ? 'networks.kind_node' : 'networks.kind_terminal') }}</span></td>
                             <td class="ft-mono">{{ member.ip }}</td>
                         </tr></tbody>

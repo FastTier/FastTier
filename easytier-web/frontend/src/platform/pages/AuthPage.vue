@@ -8,8 +8,8 @@ import Icon from '../../assets/fasttier.svg';
 import { ApiError, api } from '../api';
 import { refreshSession, startSession } from '../session';
 import { assertPasskey, passkeysSupported } from '../webauthn';
-import { locale, setLocale, tr } from '../i18n';
-import { appearance, THEME_MODES } from '../theme';
+import AppearancePanel from '../components/AppearancePanel.vue';
+import { tr } from '../i18n';
 import { brand, brandName } from '../branding';
 import { useNotify } from '../use';
 
@@ -176,17 +176,12 @@ async function submit() {
         busy.value = false;
     }
 }
-
-function cycleMode() {
-    appearance.mode = THEME_MODES[(THEME_MODES.indexOf(appearance.mode) + 1) % THEME_MODES.length];
-}
 </script>
 
 <template>
     <div class="ft-app ft-auth">
         <div class="ft-auth-top">
-            <Button text rounded :label="locale === 'zh' ? 'EN' : '中'" @click="setLocale(locale === 'zh' ? 'en' : 'zh')" />
-            <Button text rounded icon="pi pi-circle-half-fill" aria-label="Colour mode" @click="cycleMode" />
+            <AppearancePanel />
         </div>
         <form class="ft-card" @submit.prevent="recovery === 'forgot' ? sendCode() : recovery === 'reset' ? resetPassword() : submit()">
             <div class="ft-auth-brand">
