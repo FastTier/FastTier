@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import Button from 'primevue/button';
 import Dialog from 'primevue/dialog';
 import InputNumber from 'primevue/inputnumber';
@@ -23,15 +23,43 @@ const canEditMember = (member: Member) => can.manage() && member.id !== session.
 const availableRoles = () => canManageOwners() ? ['owner', ...roles] : roles;
 const kinds = ['code', 'link', 'email', 'phone'];
 
+const search = ref('');
+const roleFilter = ref<string | null>(null);
+const loading = ref(false);
+const loadFailed = ref(false);
+const visibleMembers = computed(() => {
+    const query = search.value.trim().toLowerCase();
+    return members.value.filter(member => {
+        const matchesRole = !roleFilter.value || member.role === roleFilter.value;
+        const matchesSearch = [member.display_name, member.email, member.username]
+            .some(field => field?.toLowerCase().includes(query));
+        return matchesRole && matchesSearch;
+    });
+});
+
+let loadSequence = 0;
 async function load() {
+    const sequence = ++loadSequence;
     const org = currentOrg.value;
+    loadFailed.value = false;
+    loading.value = !!org;
     if (!org) return;
     try {
-        members.value = (await api.members(org.id)).members;
-        invitations.value = can.manage() ? (await api.invitations(org.id)).invitations : [];
-    } catch (error) { notify.fail(error); }
+        const [roster, invitationsResult] = await Promise.all([
+            api.members(org.id),
+            can.manage() ? api.invitations(org.id) : null,
+        ]);
+        if (sequence !== loadSequence || currentOrg.value?.id !== org.id) return;
+        members.value = roster.members;
+        invitations.value = invitationsResult?.invitations ?? [];
+    } catch (error) {
+        if (sequence !== loadSequence) return;
+        loadFailed.value = true;
+        notify.fail(error);
+    } finally {
+        if (sequence === loadSequence) loading.value = false;
+    }
 }
-watch(() => currentOrg.value?.id, load, { immediate: true });
 
 const label = (member: Member) => member.display_name || member.email || member.username || member.id;
 
@@ -54,6 +82,17 @@ function openInvite() {
 
 const addDialog = ref(false);
 const addForm = ref({ email: '', display_name: '', role: 'member' });
+
+watch(() => currentOrg.value?.id, () => {
+    members.value = [];
+    invitations.value = [];
+    search.value = '';
+    roleFilter.value = null;
+    dialog.value = false;
+    addDialog.value = false;
+    createdCode.value = '';
+    void load();
+}, { immediate: true });
 
 function openAdd() {
     addForm.value = { email: '', display_name: '', role: 'member' };
@@ -108,9 +147,15 @@ async function copyCode(code: string) {
     <section v-if="!currentOrg" class="ft-card ft-empty">{{ tr('common.no_org') }}</section>
     <template v-else>
         <section class="ft-card">
-            <div class="ft-table-wrap"><table class="ft-table">
+            <div class="ft-row" style="margin-bottom: 14px">
+                <InputText v-model="search" :placeholder="tr('members.search')" :aria-label="tr('members.search')" />
+                <Select v-model="roleFilter" :options="['owner', ...roles].map(role => ({ value: role, label: tr(`role.${role}` as MessageKey) }))"
+                    option-value="value" option-label="label" :placeholder="tr('members.all_roles')" :aria-label="tr('members.all_roles')" show-clear />
+            </div>
+            <p v-if="loading || loadFailed || !visibleMembers.length" class="ft-empty" role="status">{{ tr(loading ? 'members.loading' : loadFailed ? 'members.load_failed' : 'common.empty') }}</p>
+            <div v-else class="ft-table-wrap"><table class="ft-table">
                 <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('members.email') }}</th><th>{{ tr('common.role') }}</th><th /></tr></thead>
-                <tbody><tr v-for="member in members" :key="member.id">
+                <tbody><tr v-for="member in visibleMembers" :key="member.id">
                     <td><strong>{{ member.display_name }}</strong></td>
                     <td class="ft-muted">{{ member.email || member.username }}</td>
                     <td>

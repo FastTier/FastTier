@@ -127,6 +127,18 @@ test('creates a join key and an invitation', async () => {
     const added = page.locator('tbody tr', { hasText: 'Directory UI' });
     await added.waitFor();
     assert.match(await added.innerText(), /directory-ui@example\.com/);
+    const search = page.getByRole('textbox', { name: 'Search by name, email or username' });
+    await search.fill('unmatched member');
+    await added.waitFor({ state: 'hidden' });
+    await search.fill('directory-ui@example.com');
+    await added.waitFor();
+    const roles = page.getByRole('combobox', { name: 'All roles', exact: true });
+    await roles.click();
+    await page.getByRole('option', { name: 'Owner', exact: true }).click();
+    await added.waitFor({ state: 'hidden' });
+    await roles.click();
+    await page.getByRole('option', { name: 'Member', exact: true }).click();
+    await added.waitFor();
 });
 
 test('the platform admin sees the SMS outbox', async () => {
