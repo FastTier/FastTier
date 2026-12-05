@@ -87,6 +87,21 @@
   -webkit-backdrop-filter: var(--ft-backdrop); backdrop-filter: var(--ft-backdrop);
   transition: box-shadow .18s, transform .18s;
 }
+[data-ft-theme='tech'] .ft-card { border-inline-start: 2px solid var(--ft-primary); }
+[data-ft-theme='tech'] .ft-topbar { border-bottom: 2px solid var(--ft-primary); }
+[data-ft-theme='glass'] :is(.p-dialog, .p-select-overlay, .p-multiselect-overlay, .p-menu) {
+  background: var(--ft-surface);
+  -webkit-backdrop-filter: var(--ft-backdrop);
+  backdrop-filter: var(--ft-backdrop);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, white 30%, transparent), var(--ft-card-shadow);
+}
+@media (prefers-reduced-transparency: reduce) {
+  [data-ft-theme] :is(.ft-card, .ft-appearance-panel, .p-dialog, .p-select-overlay, .p-multiselect-overlay, .p-menu) {
+    background: var(--p-overlay-modal-background);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
 .ft-card.is-link { cursor: pointer; }
 .ft-card.is-link:hover { box-shadow: var(--ft-card-hover-shadow); transform: var(--ft-card-hover-transform); }
 .ft-card + .ft-card, .ft-grid + .ft-card, .ft-card + .ft-grid { margin-top: 16px; }
@@ -235,4 +250,8 @@
   .ft-topbar .ft-appearance-panel { inset-inline-end: 8px; }
   .ft-appearance-panel { width: min(460px, calc(100vw - 16px)); }
   .ft-presets { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-ft-theme] :is(.ft-sidebar, .ft-workspace, .ft-card, .p-button) { transition: none; }
+  [data-ft-theme] :is(.ft-card.is-link, .p-button:not(:disabled)):hover { transform: none; }
 }
