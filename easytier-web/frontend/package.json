@@ -7,8 +7,9 @@
     "dev": "pnpm --dir ../frontend-lib build && vite",
     "build": "pnpm --dir ../frontend-lib build && vue-tsc -b && vite build",
     "preview": "vite preview",
-    "test:browser": "pnpm build && node --test tests/dashboard.test.mjs",
-    "test:e2e": "pnpm build && cargo build -p easytier-web --features embed && node --test tests/central-e2e.test.mjs"
+    "build:legacy": "pnpm --dir ../frontend-lib build && vue-tsc -b && vite build --mode legacy",
+    "test:browser": "pnpm build:legacy && node --test tests/dashboard.test.mjs",
+    "test:e2e": "pnpm build:legacy && cargo build -p easytier-web --features embed && node --test tests/central-e2e.test.mjs"
   },
   "dependencies": {
     "@modyfi/vite-plugin-yaml": "^1.1.0",

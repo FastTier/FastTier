@@ -20,7 +20,7 @@ param(
     [string]$Target = 'web',
 
     # Backend the web dev server proxies /api to.
-    [string]$Api = 'http://localhost:11211',
+    [string]$Api = 'http://127.0.0.1:8788',
 
     [int]$Port = 5173,
 

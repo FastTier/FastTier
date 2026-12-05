@@ -12,9 +12,13 @@ pnpm install --frozen-lockfile
 pnpm --dir easytier-web/frontend dev
 ```
 
-The development proxy defaults to `http://localhost:11211`. Set
-`API_BASE_URL` to use another backend. Production API discovery and hash
-routes remain compatible with existing deployments.
+The default console uses the platform API at `http://127.0.0.1:8788` in
+development. Set `API_BASE_URL` to use a different backend. Open the site root
+for the shared personal and enterprise console, and use the organisation switcher
+for a personal organisation or a team. The platform has no default account.
+
+The legacy EasyTier Web server selects its compatible console via `api_meta.js`.
+For an older deployment that lacks this setting, use `pnpm build:legacy`.
 
 `src/theme.ts` contains the Web-specific Aura preset; `src/console.css`
 contains the console layout and shared-component compatibility tokens.

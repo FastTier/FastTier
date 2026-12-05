@@ -19,6 +19,7 @@ struct Assets;
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 struct ApiMetaResponse {
     api_host: String,
+    legacy_console: bool,
 }
 
 async fn handle_api_meta(State(api_host): State<url::Url>) -> impl IntoResponse {
@@ -44,7 +45,7 @@ fn api_meta_response(api_host: String) -> Response<String> {
         .header(header::EXPIRES, "0")
         .body(format!(
             "window.apiMeta = {}",
-            serde_json::to_string(&ApiMetaResponse { api_host }).unwrap(),
+            serde_json::to_string(&ApiMetaResponse { api_host, legacy_console: true }).unwrap(),
         ))
         .unwrap()
 }
@@ -139,7 +140,7 @@ mod tests {
         // neutralize the api_meta.js bundled with the frontend dist, which
         // points at the official hosted console.
         let body = get_api_meta(build_router(None)).await;
-        assert_eq!(body, "window.apiMeta = {\"api_host\":\"\"}");
+        assert_eq!(body, "window.apiMeta = {\"api_host\":\"\",\"legacy_console\":true}");
     }
 
     #[tokio::test]
@@ -175,7 +176,7 @@ mod tests {
         .await;
         assert_eq!(
             body,
-            "window.apiMeta = {\"api_host\":\"https://api.example.com/\"}"
+            "window.apiMeta = {\"api_host\":\"https://api.example.com/\",\"legacy_console\":true}"
         );
     }
 }

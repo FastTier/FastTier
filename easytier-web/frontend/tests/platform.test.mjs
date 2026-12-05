@@ -36,9 +36,13 @@ after(async () => { await browser?.close(); });
 const shot = name => screenshotDir ? page.screenshot({ path: `${screenshotDir}/${name}.png` }) : Promise.resolve();
 
 test('redirects anonymous visitors to the platform login', async () => {
-    await page.goto(`${base}/#/p`);
-    await page.waitForURL(/#\/p\/login/);
-    await page.getByText('Sign in to FastTier').waitFor();
+    for (const [path, destination] of [['/', '/p'], ['/#/h', '/p'], ['/#/h/networks/old-id', '/p/networks'], ['/#/h/deviceList/device/old-id', '/p/nodes']]) {
+        await page.goto(`${base}${path}`);
+        await page.waitForURL(url => url.hash.startsWith('#/p/login?') && new URLSearchParams(url.hash.split('?')[1]).get('redirect') === destination);
+        await page.getByText('Sign in to FastTier').waitFor();
+    }
+    await page.goto(`${base}/#/auth/register`);
+    await page.waitForURL('**/#/p/register');
 });
 
 test('registers, creates an organisation and a network', async () => {

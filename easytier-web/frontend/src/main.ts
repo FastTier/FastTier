@@ -11,7 +11,7 @@ import { initThemeMode } from './modules/theme';
 import ConfirmationService from 'primevue/confirmationservice';
 import { I18nUtils } from 'easytier-frontend-lib'
 
-import { createRouter, createWebHashHistory } from 'vue-router'
+import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-router'
 import MainPage from './components/MainPage.vue'
 import Login from './components/Login.vue'
 import DeviceList from './components/DeviceList.vue'
@@ -24,9 +24,9 @@ import ToastService from 'primevue/toastservice';
 import { platformRoutes, installPlatformGuard } from './platform/routes';
 import { initAppearance } from './platform/theme';
 import { loadBranding } from './platform/branding';
+import { usesLegacyConsole } from './modules/api-host';
 
-const routes = [
-    ...platformRoutes,
+const legacyRoutes: RouteRecordRaw[] = [
     {
         path: '/auth', children: [
             {
@@ -81,12 +81,22 @@ const routes = [
     }
 ]
 
+const legacy = import.meta.env.MODE === 'legacy' || usesLegacyConsole();
+const unifiedRoutes: RouteRecordRaw[] = [
+    ...platformRoutes,
+    { path: '/auth/register', redirect: { name: 'p-register' } },
+    { path: '/auth', alias: '/auth/login', redirect: { name: 'p-login' } },
+    { path: '/h/networks/:networkId?', redirect: { name: 'p-networks' } },
+    { path: '/h/deviceList/:rest(.*)*', redirect: { name: 'p-nodes' } },
+    { path: '/:pathMatch(.*)*', redirect: { name: 'p-overview' } },
+];
+
 const router = createRouter({
     history: createWebHashHistory(),
-    routes,
+    routes: legacy ? legacyRoutes : unifiedRoutes,
 })
 
-installPlatformGuard(router)
+if (!legacy) installPlatformGuard(router)
 
 const app = createApp(App)
 

@@ -77,7 +77,6 @@ const userItems = computed(() => [
     { label: tr('auth.two_factor'), icon: 'pi pi-shield', command: () => { totpOpen.value = true; } },
     { label: tr('auth.passkeys'), icon: 'pi pi-fingerprint', command: () => { passkeysOpen.value = true; } },
     { label: tr('auth.tokens'), icon: 'pi pi-key', command: () => { tokensOpen.value = true; } },
-    { label: tr('nav.legacy'), icon: 'pi pi-external-link', command: () => router.push({ name: 'dashboard' }) },
     {
         label: tr('auth.logout'), icon: 'pi pi-sign-out', command: async () => {
             await signOut();
