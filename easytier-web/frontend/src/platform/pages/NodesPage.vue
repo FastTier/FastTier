@@ -6,7 +6,8 @@ import InputNumber from 'primevue/inputnumber';
 import InputText from 'primevue/inputtext';
 import ToggleSwitch from 'primevue/toggleswitch';
 import MultiSelect from 'primevue/multiselect';
-import { api, type JoinKey, type Network, type NodeInfo, type NodeTemplate, type NodeTemplateConfig } from '../api';
+import Select from 'primevue/select';
+import { api, type JoinKey, type Member, type Network, type NodeInfo, type NodeTemplate, type NodeTemplateConfig } from '../api';
 import { can, currentOrg, session } from '../session';
 import { tr } from '../i18n';
 import { copyText, formatTime, useConfirmDelete, useNotify } from '../use';
@@ -75,8 +76,9 @@ function cancelUpgrade(node: NodeInfo) {
     });
 }
 
-const approval = ref<{ orgId: string; node: NodeInfo; networks: Network[] } | null>(null);
+const approval = ref<{ orgId: string; node: NodeInfo; networks: Network[]; members: Member[] } | null>(null);
 const approvalNetworks = ref<string[]>([]);
+const approvalOwner = ref<string | null>(null);
 const approving = ref(false);
 watch(() => currentOrg.value?.id, () => { approval.value = null; });
 
@@ -85,10 +87,11 @@ async function openApproval(node: NodeInfo) {
     if (!orgId || approving.value) return;
     approving.value = true;
     try {
-        const { networks } = await api.networks(orgId);
+        const [{ networks }, { members }] = await Promise.all([api.networks(orgId), api.members(orgId)]);
         if (currentOrg.value?.id !== orgId) return;
         approvalNetworks.value = [];
-        approval.value = { orgId, node, networks };
+        approvalOwner.value = null;
+        approval.value = { orgId, node, networks, members };
     } catch (error) { notify.fail(error); }
     finally { approving.value = false; }
 }
@@ -98,7 +101,10 @@ async function approve() {
     if (!target || approving.value || currentOrg.value?.id !== target.orgId) return;
     approving.value = true;
     try {
-        await api.approveNode(target.orgId, target.node.id, { network_ids: approvalNetworks.value });
+        await api.approveNode(target.orgId, target.node.id, {
+            network_ids: approvalNetworks.value,
+            owner_user_id: approvalOwner.value ?? undefined,
+        });
         if (currentOrg.value?.id === target.orgId) {
             approval.value = null;
             notify.ok(tr('common.saved'));
@@ -351,6 +357,10 @@ async function applyTemplate(template: NodeTemplate) {
     <Dialog :visible="!!approval" modal :header="tr('nodes.approve')" style="width: min(480px, 94vw)" @update:visible="visible => { if (!visible && !approving) approval = null; }">
         <form v-if="approval" class="ft-form" @submit.prevent="approve">
             <strong>{{ approval.node.name }}</strong>
+            <div class="ft-field">
+                <label for="approval-owner">{{ tr('terminals.owner') }}</label>
+                <Select v-model="approvalOwner" :options="approval.members" :option-label="(member: Member) => member.email || member.username || member.display_name" option-value="id" input-id="approval-owner" :placeholder="tr('common.none')" :disabled="approving" data-testid="approval-owner" show-clear filter fluid />
+            </div>
             <div class="ft-field">
                 <label for="approval-networks">{{ tr('nav.networks') }}</label>
                 <MultiSelect v-model="approvalNetworks" :options="approval.networks" option-label="name" option-value="id" input-id="approval-networks" :disabled="approving" data-testid="approval-networks" fluid />

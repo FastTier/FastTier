@@ -468,6 +468,11 @@ test('an admin approves a managed device into a selected network', async () => {
     await page.goto(`${base}/#/p/nodes`);
     await page.getByRole('row').filter({ hasText: name }).getByRole('button', { name: 'Approve', exact: true }).click();
     const dialog = page.getByRole('dialog');
+    const ownerEmail = `admin-${suffix}@example.com`;
+    const owner = (await call('GET', `/orgs/${org.id}/members`)).members.find(member => member.email === ownerEmail);
+    assert.ok(owner);
+    await dialog.getByTestId('approval-owner').click();
+    await page.getByRole('option', { name: ownerEmail, exact: true }).click();
     await dialog.getByTestId('approval-networks').click();
     await page.getByRole('option', { name: 'Office', exact: true }).click();
     await page.keyboard.press('Escape');
@@ -475,6 +480,8 @@ test('an admin approves a managed device into a selected network', async () => {
     await dialog.waitFor({ state: 'hidden' });
     const map = await call('GET', '/control/v2/map', undefined, pending.device_token);
     assert.deepEqual(map.networks.map(network => network.name), ['Office']);
+    const { nodes } = await call('GET', `/orgs/${org.id}/nodes`);
+    assert.equal(nodes.find(node => node.id === pending.device_id)?.owner_user_id, owner.id);
 });
 
 test('a user drops a file for the organisation and downloads it', async () => {
