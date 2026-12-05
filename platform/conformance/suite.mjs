@@ -845,6 +845,20 @@ describe("nodes: join keys, map, routes", () => {
       token: state.bob,
       body: { cidr: "192.168.52.0/24", via_node_id: state.nodeA.device_id, approved: true },
     }, 400, "node_not_in_network");
+    for (const node of [state.nodeA, state.nodeB]) {
+      await ok("POST", `/orgs/${state.org}/nodes/${node.device_id}/networks`, {
+        token: state.bob, body: { network_id: network.id },
+      }, 201);
+    }
+    const route = await ok("POST", `${base}/routes`, {
+      token: state.bob, body: { cidr: "192.168.52.0/24", via_node_id: state.nodeA.device_id, approved: true },
+    }, 201);
+    const received = async () => (await ok("GET", "/control/v2/map", { token: state.nodeB.device_token }))
+      .networks.find((entry) => entry.id === network.id).routes;
+    assert.equal((await received()).length, 1);
+    await ok("DELETE", `/control/v2/networks/${network.id}/leave`, { token: state.nodeA.device_token });
+    assert.deepEqual(await received(), []);
+    await fails("POST", `${base}/routes/${route.id}/approve`, { token: state.bob }, 400, "node_not_in_network");
     await ok("DELETE", base, { token: state.bob });
   });
 

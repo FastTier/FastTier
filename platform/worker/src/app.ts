@@ -4118,7 +4118,7 @@ export function createApp(deps: Deps) {
     if (!joined.length) return null;
     const routes = await many<any>(
       db,
-      `SELECT COALESCE(mapped_cidr, cidr) AS cidr FROM routes WHERE network_id IN (${joined.map(() => "?").join(",")}) AND approved = 1 AND enabled = 1 AND cidr IS NOT NULL ORDER BY created_at`,
+      `SELECT COALESCE(mapped_cidr, cidr) AS cidr FROM routes WHERE network_id IN (${joined.map(() => "?").join(",")}) AND approved = 1 AND enabled = 1 AND cidr IS NOT NULL AND (kind != 'subnet' OR EXISTS (SELECT 1 FROM node_networks m WHERE m.network_id = routes.network_id AND m.node_id = routes.via_node_id)) ORDER BY created_at`,
       ...joined.map((n) => n.id),
     );
     const allowed = [...new Set([...joined.map((n) => n.cidr), ...routes.map((r) => r.cidr)])];
@@ -4259,7 +4259,7 @@ export function createApp(deps: Deps) {
     const networks = [];
     for (const [vlessIndex, network] of joined.entries()) {
       const acl = (await one<any>(db, "SELECT * FROM acl_policies WHERE network_id = ?", network.id))!;
-      const routes = await many<any>(db, "SELECT cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes WHERE network_id = ? AND approved = 1 AND enabled = 1", network.id);
+      const routes = await many<any>(db, "SELECT cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes r WHERE network_id = ? AND approved = 1 AND enabled = 1 AND (kind != 'subnet' OR EXISTS (SELECT 1 FROM node_networks m WHERE m.network_id = r.network_id AND m.node_id = r.via_node_id))", network.id);
       const dns = await many(db, "SELECT name, type, value, ttl FROM dns_records WHERE network_id = ?", network.id);
       const entry: any = {
         id: network.id,
