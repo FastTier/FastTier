@@ -39,7 +39,7 @@ const aclProbe = ref('{\n  "subject": { "ip": "10.144.0.2" },\n  "target": { "ip
 const aclResult = ref('');
 
 const routeForm = ref({ kind: 'subnet', cidr: '', mapped_cidr: '', via_node_id: '', backup_node_id: '' });
-const routeKinds = ['subnet', 'exit'];
+const routeKinds = ['subnet', 'static', 'exit'];
 const forwards = ref<Forward[]>([]);
 const forwardForm = ref({ node_id: '', proto: 'tcp', public_port: null as number | null, target_ip: '', target_port: null as number | null, label: '' });
 const memberNodes = computed(() => (network.value?.members ?? []).filter(member => member.kind === 'node'));

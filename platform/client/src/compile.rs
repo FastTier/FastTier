@@ -150,6 +150,10 @@ pub fn compile(device_id: &str, net: &NetworkMap, listen_port: u16) -> Result<Co
     for route in &net.routes {
         let Some(via) = route.via_node_id.as_deref() else { continue };
         match route.kind.as_str() {
+            "static" if via == device_id => {
+                prefix_length(&route.cidr)?;
+                proxy_network.push(Proxy { cidr: route.cidr.clone(), mapped_cidr: None });
+            }
             "subnet" if via == device_id => {
                 let prefix = prefix_length(&route.cidr)?;
                 if let Some(mapped) = &route.mapped_cidr

@@ -237,7 +237,7 @@ pub async fn create_route(State(app): State<App>, headers: HeaderMap, Path((org,
         if !exists(&app.pool, "SELECT 1 FROM nodes WHERE id = ? AND org_id = ?", p![node_id, &org_id]).await? {
             return Err(bad("node_not_found").msg(node_id.clone()));
         }
-        if kind == "subnet" {
+        if matches!(kind.as_str(), "subnet" | "static") {
             require_route_membership(&app, &id, node_id).await?;
         }
     }
@@ -270,7 +270,7 @@ pub async fn approve_route(State(app): State<App>, headers: HeaderMap, Path((org
     get_network(&app, &org_id, &id).await?;
     let route = first(&app.pool, "SELECT kind, via_node_id, backup_node_id FROM routes WHERE id = ? AND network_id = ?", p![&rid, &id])
         .await?.ok_or_else(|| not_found("not_found"))?;
-    if s(&route, "kind") == "subnet" {
+    if matches!(s(&route, "kind"), "subnet" | "static") {
         for field in ["via_node_id", "backup_node_id"] {
             if let Some(node_id) = route[field].as_str() {
                 require_route_membership(&app, &id, node_id).await?;

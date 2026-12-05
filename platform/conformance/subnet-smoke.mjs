@@ -16,7 +16,9 @@ import { promisify } from 'node:util';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const real = process.env.FASTTIER_SMOKE_ADDRESS;
 assert.ok(isIPv4(real ?? '') && Object.values(networkInterfaces()).flat().some(i => i.address === real), 'Set FASTTIER_SMOKE_ADDRESS to a local IPv4 address');
+const staticRoute = process.argv.includes('--static');
 const alias = '10.247.52.19';
+const destination = staticRoute ? real : alias;
 assert.notEqual(real, alias);
 const bin = name => resolve(root, name, process.platform === 'win32' ? '' : '.');
 const suffix = process.platform === 'win32' ? '.exe' : '';
@@ -86,14 +88,20 @@ try {
     }
     const gateway = await enrol('gateway');
     const visitor = await enrol('visitor');
-    const route = await api(`${base}/routes`, 'POST', { via_node_id: gateway.id, cidr: `${real}/32`, mapped_cidr: `${alias}/32`, approved: true });
+    const route = await api(`${base}/routes`, 'POST', { via_node_id: gateway.id, cidr: `${real}/32`, ...(staticRoute ? { kind: 'static' } : { mapped_cidr: `${alias}/32` }), approved: true });
     const entry = await freePort();
-    await api(`${base}/forwards`, 'POST', { node_id: visitor.id, proto: 'tcp', public_port: entry, target_ip: alias, target_port: http.address().port });
-    const hasRoute = async () => {
-        const { stdout } = await run(cli, ['-p', `127.0.0.1:${visitor.rpc}`, '-o', 'json', 'route', 'list'], { timeout: 3000 });
+    await api(`${base}/forwards`, 'POST', { node_id: visitor.id, proto: 'tcp', public_port: entry, target_ip: destination, target_port: http.address().port });
+    const routes = async rpc => {
+        const { stdout } = await run(cli, ['-p', `127.0.0.1:${rpc}`, '-o', 'json', 'route', 'list'], { timeout: 3000 });
         const rows = JSON.parse(stdout);
         assert.ok(Array.isArray(rows), 'expected a JSON route table');
-        return rows.some(row => String(row.proxy_cidrs ?? '').split(',').some(value => [alias, `${alias}/32`].includes(value.trim())));
+        return rows;
+    };
+    const gatewayIp = await until('gateway overlay address', async () => (await routes(gateway.rpc)).find(row => row.next_hop_hostname === 'Local' && row.ipv4)?.ipv4);
+    const advertisers = async () => (await routes(visitor.rpc)).filter(row => String(row.proxy_cidrs ?? '').split(',').some(value => [destination, `${destination}/32`].includes(value.trim())));
+    const hasRoute = async () => {
+        const rows = await advertisers();
+        return rows.length === 1 && rows[0].ipv4 === gatewayIp && rows[0].next_hop_ipv4 === 'DIRECT';
     };
     const reaches = async () => {
         try {
@@ -104,12 +112,12 @@ try {
     await until('advertised mapping', hasRoute);
     await until('HTTP payload through mapped route', reaches);
     await api(`${base}/routes/${route.id}`, 'PATCH', { enabled: false });
-    await until('withdrawn mapping', async () => !(await hasRoute()));
+    await until('withdrawn route', async () => (await advertisers()).length === 0);
     assert.equal(await reaches(), false, 'payload still delivered after withdrawal');
     await api(`${base}/routes/${route.id}`, 'PATCH', { enabled: true });
     await until('restored mapping', hasRoute);
     await until('HTTP payload after restore', reaches);
-    console.log('PASS: two managed Core processes delivered HTTP, withdrew the subnet and restored delivery');
+    console.log(`PASS: ${staticRoute ? 'static' : 'mapped subnet'} via ${gatewayIp}: HTTP delivered, blocked after pause, delivered after restore`);
 } finally {
     for (const { child, closed } of children.reverse()) { child.kill(); await closed; }
     http.closeAllConnections();

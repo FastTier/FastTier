@@ -912,14 +912,14 @@ describe("nodes: join keys, map, routes", () => {
     await fails("GET", "/control/v2/map", {}, 401);
   });
 
-  it("requires subnet gateways to belong to the network", async () => {
+  for (const kind of ["subnet", "static"]) it(`requires ${kind} gateways to belong to the network`, async () => {
     const network = await ok("POST", `/orgs/${state.org}/networks`, {
       token: state.bob, body: { name: "Route membership", cidr: "10.218.40.0/24" },
     }, 201);
     const base = `/orgs/${state.org}/networks/${network.id}`;
     await fails("POST", `${base}/routes`, {
       token: state.bob,
-      body: { cidr: "192.168.52.0/24", via_node_id: state.nodeA.device_id, approved: true },
+      body: { kind, cidr: "192.168.52.0/24", via_node_id: state.nodeA.device_id, approved: true },
     }, 400, "node_not_in_network");
     for (const node of [state.nodeA, state.nodeB]) {
       await ok("POST", `/orgs/${state.org}/nodes/${node.device_id}/networks`, {
@@ -927,7 +927,7 @@ describe("nodes: join keys, map, routes", () => {
       }, 201);
     }
     const route = await ok("POST", `${base}/routes`, {
-      token: state.bob, body: { cidr: "192.168.52.0/24", via_node_id: state.nodeA.device_id, approved: true },
+      token: state.bob, body: { kind, cidr: "192.168.52.0/24", via_node_id: state.nodeA.device_id, approved: true },
     }, 201);
     const received = async () => (await ok("GET", "/control/v2/map", { token: state.nodeB.device_token }))
       .networks.find((entry) => entry.id === network.id).routes;

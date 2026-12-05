@@ -303,7 +303,7 @@ async fn render_wg_config(app: &App, terminal: &Value, private_key: &str) -> Res
     let mut allowed: Vec<String> = vec![];
     let marks = joined.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let values: Vec<P> = joined.iter().map(|n| P::from(s(n, "id"))).collect();
-    let routes = all(&app.pool, &format!("SELECT COALESCE(mapped_cidr, cidr) AS cidr FROM routes r WHERE network_id IN ({marks}) AND approved = 1 AND enabled = 1 AND (kind != 'subnet' OR EXISTS (SELECT 1 FROM node_networks m WHERE m.network_id = r.network_id AND m.node_id = r.via_node_id)) ORDER BY created_at"), values).await?;
+    let routes = all(&app.pool, &format!("SELECT COALESCE(mapped_cidr, cidr) AS cidr FROM routes r WHERE network_id IN ({marks}) AND approved = 1 AND enabled = 1 AND (kind NOT IN ('subnet', 'static') OR EXISTS (SELECT 1 FROM node_networks m WHERE m.network_id = r.network_id AND m.node_id = r.via_node_id)) ORDER BY created_at"), values).await?;
     for cidr in joined.iter().map(|n| s(n, "cidr")).chain(routes.iter().map(|r| s(r, "cidr"))) {
         if !allowed.iter().any(|a| a == cidr) {
             allowed.push(cidr.to_string());
@@ -561,7 +561,7 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
     {
         let nid = s(&network, "id").to_string();
         let acl = first(&app.pool, "SELECT * FROM acl_policies WHERE network_id = ?", p![&nid]).await?.unwrap();
-        let routes = all(&app.pool, "SELECT id, generation, cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes r WHERE network_id = ? AND approved = 1 AND enabled = 1 AND (kind != 'subnet' OR EXISTS (SELECT 1 FROM node_networks m WHERE m.network_id = r.network_id AND m.node_id = r.via_node_id))", p![&nid]).await?;
+        let routes = all(&app.pool, "SELECT id, generation, cidr, mapped_cidr, kind, via_node_id, backup_node_id FROM routes r WHERE network_id = ? AND approved = 1 AND enabled = 1 AND (kind NOT IN ('subnet', 'static') OR EXISTS (SELECT 1 FROM node_networks m WHERE m.network_id = r.network_id AND m.node_id = r.via_node_id))", p![&nid]).await?;
         let dns = all(&app.pool, "SELECT name, type, value, ttl FROM dns_records WHERE network_id = ?", p![&nid]).await?;
         let mut entry = json!({
             "id": nid, "name": network["name"], "cidr": network["cidr"], "ip": network["ip"],
