@@ -40,16 +40,35 @@ watch(() => currentOrg.value?.id, async (org, _, onCleanup) => {
     loading.value = !!org;
     if (!org) return;
     try {
-        const [hosts, endpoints, list] = await Promise.all([api.nodes(org), api.terminals(org), api.networks(org)]);
-        const details = await Promise.all(list.networks.map(network => api.network(org, network.id)));
+        const [hosts, endpoints] = await Promise.all([api.nodes(org), api.terminals(org)]);
         if (!current) return;
         nodes.value = hosts.nodes;
         terminals.value = endpoints.terminals;
-        networks.value = details;
     } catch (error) {
         if (current) { failed.value = true; notify.fail(error); }
     } finally {
         if (current) loading.value = false;
+    }
+}, { immediate: true });
+
+const membershipsLoading = ref(false);
+const membershipsFailed = ref(false);
+watch([() => currentOrg.value?.id, () => selected.value?.id], async ([org, device], _, onCleanup) => {
+    let current = true;
+    onCleanup(() => { current = false; });
+    networks.value = [];
+    membershipsLoading.value = !!org && !!device;
+    membershipsFailed.value = false;
+    if (!org || !device) return;
+    try {
+        const { networks: list } = await api.networks(org);
+        if (!current) return;
+        const details = await Promise.all(list.map(network => api.network(org, network.id)));
+        if (current) networks.value = details;
+    } catch (error) {
+        if (current) { membershipsFailed.value = true; notify.fail(error); }
+    } finally {
+        if (current) membershipsLoading.value = false;
     }
 }, { immediate: true });
 </script>
@@ -72,7 +91,9 @@ watch(() => currentOrg.value?.id, async (org, _, onCleanup) => {
             <p>{{ tr(selected.kind === 'node' ? 'devices.managed_host' : 'devices.access_terminal') }} · {{ selected.protocol }}</p>
             <p>{{ tr('nodes.seen') }} · {{ selected.last_seen ? formatTime(selected.last_seen) : tr('common.none') }}</p>
             <h3>{{ tr('nav.networks') }}</h3>
-            <p v-if="!memberships.length">{{ tr('devices.no_network') }}</p>
+            <p v-if="membershipsLoading" role="status">{{ tr('devices.loading') }}</p>
+            <p v-else-if="membershipsFailed" role="status">{{ tr('devices.load_failed') }}</p>
+            <p v-else-if="!memberships.length">{{ tr('devices.no_network') }}</p>
             <ul v-else>
                 <li v-for="{ network, member } in memberships" :key="network.id" class="ft-row">
                     <RouterLink :to="{ name: 'p-network', params: { id: network.id } }">{{ network.name }}</RouterLink>

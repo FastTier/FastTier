@@ -283,7 +283,7 @@ async function applyTemplate(template: NodeTemplate) {
             <div v-else class="ft-table-wrap"><table class="ft-table">
                 <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('common.status') }}</th><th>{{ tr('nodes.os') }}</th><th>{{ tr('nodes.version') }}</th><th>{{ tr('nodes.tags') }}</th><th>{{ tr('nodes.load') }}</th><th>{{ tr('nodes.seen') }}</th><th>{{ tr('devices.key_expires') }}</th><th /></tr></thead>
                 <tbody><tr v-for="node in nodes" :key="node.id">
-                    <td><strong>{{ node.name }}</strong></td>
+                    <td><RouterLink :to="{ name: 'p-device', params: { kind: 'node', deviceId: node.id } }">{{ node.name }}</RouterLink></td>
                     <td>
                         <span class="ft-tag" :class="stateOf(node)[0]">{{ tr(stateOf(node)[1]) }}</span>
                         <span v-if="node.alerted" class="ft-tag bad" style="margin-left: 6px">{{ tr('alerts.alerted') }}</span>
