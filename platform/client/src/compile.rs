@@ -1,11 +1,11 @@
 //! Compiles one network of a control-v2 map into an EasyTier instance config.
 //!
 //! The output is plain TOML in the format `easytier-core` already reads, so the
-//! core needs no changes. Platform features the core's config has no place for
-//! (DNS zones, ACL rules) are not part of the output.
+//! core needs no changes. Network ACLs are not compiled here.
 
 use crate::types::NetworkMap;
 use anyhow::{Context, Result, bail};
+use easytier_core::config::{dns::compile_dns, toml::DnsConfig};
 use serde::Serialize;
 use std::net::Ipv4Addr;
 use uuid::Uuid;
@@ -38,6 +38,8 @@ struct Doc {
     vless_portal: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     port_forward: Vec<Forward>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dns: Option<DnsConfig>,
 }
 
 #[derive(Serialize)]
@@ -114,6 +116,25 @@ fn prefix_length(cidr: &str) -> Result<u8> {
         bail!("bad prefix length in CIDR: {cidr}");
     }
     Ok(len)
+}
+
+fn compile_platform_dns(records: &serde_json::Value) -> Option<DnsConfig> {
+    let records = records.as_array()?;
+    if records.is_empty() {
+        return None;
+    }
+    let input = serde_json::json!({ "zone": [{ "origin": "et.net.", "records": records }] });
+    let result = serde_json::from_value::<DnsConfig>(input).map_err(anyhow::Error::from).and_then(|config| {
+        compile_dns(&config)?;
+        Ok(config)
+    });
+    match result {
+        Ok(config) => Some(config),
+        Err(error) => {
+            tracing::warn!(%error, "platform DNS zone rejected; keeping the network available");
+            None
+        }
+    }
 }
 
 pub fn compile(device_id: &str, net: &NetworkMap, listen_port: u16) -> Result<Compiled> {
@@ -200,6 +221,7 @@ pub fn compile(device_id: &str, net: &NetworkMap, listen_port: u16) -> Result<Co
         _ => None,
     };
 
+    let dns = compile_platform_dns(&net.dns);
     let doc = Doc {
         instance_name: net.name.clone(),
         instance_id: instance_id(device_id, &net.id).to_string(),
@@ -212,6 +234,7 @@ pub fn compile(device_id: &str, net: &NetworkMap, listen_port: u16) -> Result<Co
         proxy_network,
         vless_portal,
         port_forward,
+        dns,
     };
     Ok(Compiled {
         network_id: net.id.clone(),

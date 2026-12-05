@@ -21,6 +21,7 @@ uuid = { workspace = true, features = ["v4", "v5"] }
 thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
+easytier-core = { path = "../../easytier-core", default-features = false }
 
 [dev-dependencies]
 fasttier-platform-server = { path = "../server" }

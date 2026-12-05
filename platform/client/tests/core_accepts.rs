@@ -82,6 +82,26 @@ fn core_loads_a_mapped_subnet_proxy() {
 }
 
 #[test]
+fn core_loads_platform_dns_and_keeps_network_up_on_invalid_input() {
+    let mut network = map("dev-1", vec![]);
+    network.dns = serde_json::json!([
+        {"name": "nas", "type": "A", "value": "10.126.0.10", "ttl": 60},
+        {"name": "files", "type": "CNAME", "value": "nas", "ttl": 60}
+    ]);
+    let compiled = compile("dev-1", &network, 11020).unwrap();
+    let config = TomlConfigLoader::new_from_str(&compiled.toml).unwrap();
+    let dns = config.get_dns().expect("platform DNS must reach Core");
+    let zones = easytier_core::config::dns::compile_dns(&dns).unwrap();
+    assert_eq!(zones.values().next().unwrap().records.len(), 2);
+
+    network.dns[0]["value"] = serde_json::json!("invalid-address");
+    let compiled = compile("dev-1", &network, 11020).unwrap();
+    let config = TomlConfigLoader::new_from_str(&compiled.toml).unwrap();
+    assert!(config.get_dns().is_none());
+    assert_eq!(config.get_ipv4().unwrap().to_string(), "10.126.0.5/24");
+}
+
+#[test]
 fn core_loads_a_vless_portal_for_terminals() {
     let mut m = map("dev-1", vec![]);
     m.vless = Some(fasttier_platform_client::types::VlessPortal {
