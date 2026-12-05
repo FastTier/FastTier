@@ -58,6 +58,11 @@ test('registers, creates an organisation and a network', async () => {
     await page.waitForURL(/#\/p$/);
     await page.locator('[data-testid=org-switch]').getByText(`Acme ${suffix}`).waitFor();
 
+    await page.locator('[data-nav=p-org]').click();
+    await page.getByRole('group', { name: 'Organisation profile' }).waitFor();
+    await page.getByRole('group', { name: 'Device enrolment and security' }).waitFor();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+
     await page.locator('[data-nav=p-networks]').click();
     await page.locator('[data-testid=new-network]').click();
     const dialog = page.getByRole('dialog');
