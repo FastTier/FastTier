@@ -39,7 +39,7 @@ const aclProbe = ref('{\n  "subject": { "ip": "10.144.0.2" },\n  "target": { "ip
 const aclResult = ref('');
 
 const routeForm = ref({ kind: 'subnet', cidr: '', mapped_cidr: '', via_node_id: '', backup_node_id: '' });
-const routeKinds = ['subnet', 'exit', 'static'];
+const routeKinds = ['subnet', 'exit'];
 const forwards = ref<Forward[]>([]);
 const forwardForm = ref({ node_id: '', proto: 'tcp', public_port: null as number | null, target_ip: '', target_port: null as number | null, label: '' });
 const memberNodes = computed(() => (network.value?.members ?? []).filter(member => member.kind === 'node'));
@@ -54,11 +54,11 @@ const joinableNodes = computed(() => nodes.value.filter(node => node.status === 
 const joinNodeId = ref<string | null>(null);
 const joinIp = ref('');
 const joiningNode = ref(false);
-const routeNodes = computed(() => routeForm.value.kind === 'subnet' ? memberNodes.value : nodes.value);
+const routeNodes = memberNodes;
 const routeReady = computed(() => {
     const form = routeForm.value;
     return routeNodes.value.some(node => node.id === form.via_node_id)
-        && (!form.backup_node_id || routeNodes.value.some(node => node.id === form.backup_node_id))
+        && (form.kind !== 'exit' || !form.backup_node_id || routeNodes.value.some(node => node.id === form.backup_node_id))
         && (form.kind === 'exit' || !!form.cidr.trim());
 });
 const apps = ref<GatewayApp[]>([]);
@@ -211,7 +211,7 @@ async function addRoute() {
         await api.createRoute(orgId.value, id.value, {
             kind: f.kind, cidr: f.kind === 'exit' ? undefined : f.cidr.trim(),
             mapped_cidr: f.kind === 'subnet' && f.mapped_cidr.trim() ? f.mapped_cidr.trim() : undefined,
-            via_node_id: f.via_node_id, backup_node_id: f.backup_node_id || undefined, approved: true,
+            via_node_id: f.via_node_id, backup_node_id: f.kind === 'exit' ? f.backup_node_id || undefined : undefined, approved: true,
         });
         routeForm.value = { kind: 'subnet', cidr: '', mapped_cidr: '', via_node_id: '', backup_node_id: '' };
         notify.ok(tr('common.created'));
@@ -412,7 +412,7 @@ function removeDns(record: DnsRecord) {
                         <InputText v-if="routeForm.kind !== 'exit'" v-model="routeForm.cidr" :placeholder="tr('routes.cidr')" class="ft-mono" />
                         <InputText v-if="routeForm.kind === 'subnet'" v-model="routeForm.mapped_cidr" :placeholder="tr('routes.mapped')" class="ft-mono" data-testid="route-mapped" />
                         <Select v-model="routeForm.via_node_id" :options="routeNodes" option-label="name" option-value="id" :placeholder="tr('routes.via')" data-testid="route-via" />
-                        <Select v-model="routeForm.backup_node_id" :options="routeNodes" option-label="name" option-value="id" :placeholder="tr('routes.backup')" show-clear />
+                        <Select v-if="routeForm.kind === 'exit'" v-model="routeForm.backup_node_id" :options="routeNodes" option-label="name" option-value="id" :placeholder="tr('routes.backup')" show-clear />
                         <Button icon="pi pi-plus" :label="tr('routes.new')" :disabled="!routeReady" @click="addRoute" />
                     </div>
                     <p v-if="can.network() && routeForm.kind === 'subnet' && !memberNodes.length" class="ft-muted">{{ tr('routes.no_gateway') }}</p>
