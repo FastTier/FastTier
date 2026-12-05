@@ -1,4 +1,5 @@
 import { Hono, type Context } from "hono";
+import { directoryBrowse } from './directory-browse';
 import { streamSSE } from "hono/streaming";
 import { hashPassword, randomToken, sha256Hex, verifyPassword } from "./crypto";
 import { exec, many, one, type D1Like } from "./db";
@@ -33,7 +34,7 @@ const bad = (code: string, message?: string) => new HttpError(400, code, message
 const forbidden = (code = "forbidden") => new HttpError(403, code);
 const notFound = (what = "not_found") => new HttpError(404, what);
 
-type Vars = { user: UserRow | null; session: string | null };
+export type Vars = { user: UserRow | null; session: string | null };
 interface UserRow {
   id: string;
   email: string | null;
@@ -216,6 +217,7 @@ export function createApp(deps: Deps) {
     if (error instanceof HttpError) {
       return c.json({ error: { code: error.code, message: error.message } }, error.status as any);
     }
+    if (/\blast_owner\b/.test(error.message)) return c.json({ error: { code: "last_owner", message: "last_owner" } }, 400);
     console.error(error);
     return c.json({ error: { code: "internal", message: "internal error" } }, 500);
   });
@@ -256,16 +258,17 @@ export function createApp(deps: Deps) {
     return user;
   };
 
+  async function effectiveRole(orgId: string, user: { id: string; is_super_admin: number }): Promise<Role | null> {
+    const member = await one<{ role: Role; status: string }>(db, "SELECT role, status FROM org_members WHERE org_id = ? AND user_id = ?", orgId, user.id);
+    if (member?.status === "suspended") return null;
+    return user.is_super_admin ? "owner" : member?.role ?? null;
+  }
+
   async function orgAccess(c: Context<{ Variables: Vars }>, orgId: string, allowed: Role[] | "any" = "any") {
     const user = requireUser(c);
     const org = await one<any>(db, "SELECT * FROM organizations WHERE id = ?", orgId);
     if (!org) throw notFound("org_not_found");
-    let role: Role | null = null;
-    if (user.is_super_admin) role = "owner";
-    else {
-      const member = await one<{ role: Role }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", orgId, user.id);
-      role = member?.role ?? null;
-    }
+    const role = await effectiveRole(orgId, user);
     if (!role) throw notFound("org_not_found");
     if (allowed !== "any" && !allowed.includes(role)) throw forbidden();
     return { user, org, role };
@@ -896,8 +899,8 @@ export function createApp(deps: Deps) {
   api.get("/me", async (c) => {
     const user = requireUser(c);
     const orgs = user.is_super_admin
-      ? (await many(db, "SELECT o.*, 'owner' AS role FROM organizations o ORDER BY o.name")).map((o) => ({ ...orgView(o), role: o.role }))
-      : (await many(db, "SELECT o.*, m.role FROM org_members m JOIN organizations o ON o.id = m.org_id WHERE m.user_id = ? ORDER BY o.name", user.id)).map(
+      ? (await many(db, "SELECT o.*, 'owner' AS role FROM organizations o WHERE NOT EXISTS (SELECT 1 FROM org_members m WHERE m.org_id = o.id AND m.user_id = ? AND m.status = 'suspended') ORDER BY o.name", user.id)).map((o) => ({ ...orgView(o), role: o.role }))
+      : (await many(db, "SELECT o.*, m.role FROM org_members m JOIN organizations o ON o.id = m.org_id WHERE m.user_id = ? AND m.status = 'active' ORDER BY o.name", user.id)).map(
           (o) => ({ ...orgView(o), role: o.role }),
         );
     return c.json({ user: publicUser(user), orgs });
@@ -974,14 +977,14 @@ export function createApp(deps: Deps) {
     const { org } = await orgAccess(c, c.req.param("org"));
     const rows = await many(
       db,
-      "SELECT u.id, u.email, u.username, u.display_name, m.role, m.created_at FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? ORDER BY m.created_at",
+      "SELECT u.id, u.email, u.username, u.display_name, m.role, m.status, m.created_at FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? ORDER BY m.created_at",
       org.id,
     );
     return c.json({ members: rows });
   });
 
   async function ownerCount(orgId: string) {
-    return (await one<{ n: number }>(db, "SELECT COUNT(*) AS n FROM org_members WHERE org_id = ? AND role = 'owner'", orgId))!.n;
+    return (await one<{ n: number }>(db, "SELECT COUNT(*) AS n FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? AND m.role = 'owner' AND m.status = 'active' AND u.status = 'active'", orgId))!.n;
   }
 
   // Mirrors an external directory: adds an account by email, creating a
@@ -1008,19 +1011,31 @@ export function createApp(deps: Deps) {
     await exec(db, "INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?,?,?,?)", org.id, userId, role, now());
     await audit(org.id, user.id, "member.add", "user", userId, { email, role });
     background(c, emitWebhook(org.id, "member.joined", { user_id: userId, email, role }));
-    return c.json(await one(db, "SELECT u.id, u.email, u.username, u.display_name, m.role, m.created_at FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? AND m.user_id = ?", org.id, userId), 201);
+    return c.json(await one(db, "SELECT u.id, u.email, u.username, u.display_name, m.role, m.status, m.created_at FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? AND m.user_id = ?", org.id, userId), 201);
   });
 
   api.patch("/orgs/:org/members/:user", async (c) => {
     const { user, org, role: actorRole } = await orgAccess(c, c.req.param("org"), MANAGE);
     const target = c.req.param("user");
     const body = await c.req.json().catch(() => ({}));
+    const current = await one<{ role: Role; status: string }>(db, "SELECT role, status FROM org_members WHERE org_id = ? AND user_id = ?", org.id, target);
+    if (!current) throw notFound("member_not_found");
+    if (Object.hasOwn(body, "status")) {
+      const status = body.status;
+      if (!["active", "suspended"].includes(status) || Object.hasOwn(body, "role")) throw bad("invalid_request");
+      if (current.role === "owner" && actorRole !== "owner") throw forbidden();
+      if (current.status !== status) {
+        if (current.role === "owner" && status === "suspended" && (await ownerCount(org.id)) <= 1) throw bad("last_owner");
+        await exec(db, "UPDATE org_members SET status = ? WHERE org_id = ? AND user_id = ?", status, org.id, target);
+        await bump(org.id);
+        await audit(org.id, user.id, "member.status", "user", target, { status });
+      }
+      return c.json({ ok: true });
+    }
     const role = str(body, "role", { required: true }) as Role;
     if (!ROLES.includes(role)) throw bad("invalid_role");
-    const current = await one<{ role: Role }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", org.id, target);
-    if (!current) throw notFound("member_not_found");
     if (actorRole !== "owner" && (role === "owner" || current.role === "owner")) throw forbidden();
-    if (current.role === "owner" && role !== "owner" && (await ownerCount(org.id)) <= 1) throw bad("last_owner");
+    if (current.status === "active" && current.role === "owner" && role !== "owner" && (await ownerCount(org.id)) <= 1) throw bad("last_owner");
     await exec(db, "UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?", role, org.id, target);
     await audit(org.id, user.id, "member.role", "user", target, { role });
     return c.json({ ok: true });
@@ -1029,10 +1044,10 @@ export function createApp(deps: Deps) {
   api.delete("/orgs/:org/members/:user", async (c) => {
     const { user, org, role: actorRole } = await orgAccess(c, c.req.param("org"), MANAGE);
     const target = c.req.param("user");
-    const current = await one<{ role: Role }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", org.id, target);
+    const current = await one<{ role: Role; status: string }>(db, "SELECT role, status FROM org_members WHERE org_id = ? AND user_id = ?", org.id, target);
     if (!current) throw notFound("member_not_found");
     if (current.role === "owner" && actorRole !== "owner") throw forbidden();
-    if (current.role === "owner" && (await ownerCount(org.id)) <= 1) throw bad("last_owner");
+    if (current.status === "active" && current.role === "owner" && (await ownerCount(org.id)) <= 1) throw bad("last_owner");
     await db.batch([
       db.prepare("DELETE FROM org_members WHERE org_id = ? AND user_id = ?").bind(org.id, target),
       db.prepare("DELETE FROM terminals WHERE org_id = ? AND user_id = ?").bind(org.id, target),
@@ -1872,7 +1887,9 @@ export function createApp(deps: Deps) {
     const row = await one<any>(db, "SELECT * FROM gateway_apps WHERE host = ? AND enabled = 1", host);
     if (!row) throw notFound("app_not_found");
     if (row.require === "public") throw bad("app_is_public");
-    const role = (await one<{ role: string }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", row.org_id, user.id))?.role ?? null;
+    const membership = await one<{ role: string; status: string }>(db, "SELECT role, status FROM org_members WHERE org_id = ? AND user_id = ?", row.org_id, user.id);
+    if (membership?.status === "suspended") throw forbidden("access_denied");
+    const role = membership?.role ?? null;
     const grants = await many<any>(db, "SELECT email, expires_at FROM access_grants WHERE app_id = ? AND expires_at > ?", row.id, now());
     const decision = call<{ allow: boolean; reason: string }>("access.evaluate", { policy: appPolicy(row, grants), subject: { email: user.email, role }, now: now() });
     if (!decision.allow) throw new HttpError(403, "access_denied", decision.reason);
@@ -2021,9 +2038,11 @@ export function createApp(deps: Deps) {
   });
 
   api.get("/orgs/:org/nodes", async (c) => {
-    const { org } = await orgAccess(c, c.req.param("org"));
+    const { org, user, role } = await orgAccess(c, c.req.param("org"));
     await sweepExpired();
-    const rows = await many(db, "SELECT * FROM nodes WHERE org_id = ? ORDER BY created_at", org.id);
+    const rows = await many(db, `SELECT * FROM nodes WHERE org_id=? AND (? OR owner_user_id=? OR id IN
+      (SELECT device_id FROM member_device_reads WHERE org_id=? AND user_id=?)) ORDER BY created_at`,
+      org.id, Number(NETWORK.includes(role)), user.id, org.id, user.id);
     return c.json({ nodes: rows.map(nodeView) });
   });
 
@@ -2282,6 +2301,8 @@ export function createApp(deps: Deps) {
     return c.json({ applied });
   });
 
+  directoryBrowse(api, db, now, c => requireUser(c).id, deviceAuth);
+
   // ------------------------------------------------------------------ files
   const FILE_CHUNK = 64 * 1024;
   const FILE_MAX = 8 * 1024 * 1024;
@@ -2407,6 +2428,47 @@ export function createApp(deps: Deps) {
     await exec(db, "DELETE FROM files WHERE id = ?", row.id);
     await audit(org.id, user.id, "file.delete", "file", row.id, { name: row.name });
     return c.json({ ok: true });
+  });
+
+  api.get("/orgs/:org/member-groups", async c => {
+    const { org } = await orgAccess(c,c.req.param('org'),MANAGE);
+    const groups = await many(db,'SELECT id,name FROM member_groups WHERE org_id=? ORDER BY name,id',org.id);
+    const members = await many(db,'SELECT group_id,user_id FROM group_members WHERE org_id=? ORDER BY group_id,user_id',org.id);
+    const devices = await many(db,'SELECT group_id,device_id FROM group_devices WHERE org_id=? ORDER BY group_id,device_id',org.id);
+    return c.json({groups,members,devices});
+  });
+  api.post('/orgs/:org/member-groups', async c => {
+    const { org, user } = await orgAccess(c,c.req.param('org'),MANAGE);
+    const name = str(await c.req.json().catch(() => ({})), 'name', {required:true,max:64})!.trim();
+    if (!name) throw bad('invalid_request');
+    const id = uuid();
+    const inserted = await exec(db,'INSERT INTO member_groups(org_id,id,name) VALUES(?,?,?) ON CONFLICT(org_id,name) DO NOTHING',org.id,id,name);
+    if (!inserted.meta.changes) throw new HttpError(409,'group_name_taken');
+    await audit(org.id,user.id,'group.create','member_group',id,{});
+    return c.json({id,name},201);
+  });
+  api.delete('/orgs/:org/member-groups/:id',async c => {
+    const { org, user } = await orgAccess(c,c.req.param('org'),MANAGE);
+    const id = c.req.param('id');
+    if (!(await exec(db,'DELETE FROM member_groups WHERE org_id=? AND id=?',org.id,id)).meta.changes) throw notFound('group_not_found');
+    await audit(org.id,user.id,'group.delete','member_group',id,{});
+    return c.json({ok:true});
+  });
+  api.on(['PUT','DELETE'],'/orgs/:org/member-groups/:id/:kind/:target',async c => {
+    const { org, user } = await orgAccess(c,c.req.param('org'),MANAGE);
+    const {id,kind,target} = c.req.param();
+    if (kind !== 'members' && kind !== 'devices') throw notFound('binding_not_found');
+    const [table,column,source,key] = kind === 'members' ? ['group_members','user_id','org_members','user_id'] : ['group_devices','device_id','nodes','id'];
+    if (!(await one(db,'SELECT 1 FROM member_groups WHERE org_id=? AND id=?',org.id,id))) throw notFound('group_not_found');
+    const adding = c.req.method === 'PUT';
+    if (adding) {
+      if (!(await one(db,`SELECT 1 FROM ${source} WHERE org_id=? AND ${key}=?`,org.id,target))) throw notFound('target_not_found');
+      await exec(db,`INSERT INTO ${table}(org_id,group_id,${column}) VALUES(?,?,?) ON CONFLICT DO NOTHING`,org.id,id,target);
+    } else {
+      await exec(db,`DELETE FROM ${table} WHERE org_id=? AND group_id=? AND ${column}=?`,org.id,id,target);
+    }
+    await audit(org.id,user.id,adding?'group.bind':'group.unbind','member_group',id,{kind,target_id:target});
+    return c.json({ok:true});
   });
 
   api.get("/orgs/:org/lan-assets", async (c) => {
@@ -3808,10 +3870,10 @@ export function createApp(deps: Deps) {
       const orgId = str(body, "org_id", { required: true })!;
       org = await one<any>(db, "SELECT * FROM organizations WHERE id = ?", orgId);
       if (!org) throw notFound("org_not_found");
-      const member = owner.is_super_admin ? { role: "owner" } : await one<{ role: Role }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", org.id, owner.id);
-      if (!member) throw forbidden("not_a_member");
+      const role = await effectiveRole(org.id, owner);
+      if (!role) throw forbidden("not_a_member");
       if (method === "user_login") {
-        const privileged = NETWORK.includes(member.role as Role);
+        const privileged = NETWORK.includes(role);
         if (kind === "node" && !org.self_enroll && !privileged) throw forbidden("self_enroll_disabled");
         if (kind === "terminal") {
           const count = (await one<{ n: number }>(db, "SELECT COUNT(*) AS n FROM terminals WHERE org_id = ? AND user_id = ? AND (expires_at IS NULL OR expires_at > ?)", org.id, owner.id, now()))!.n;
@@ -3839,7 +3901,8 @@ export function createApp(deps: Deps) {
       const target = await one<any>(db, `SELECT * FROM ${table} WHERE id = ? AND org_id = ?`, deviceId, org.id);
       if (!target) throw notFound("device_not_found");
       const ownerId = kind === "node" ? target.owner_user_id : target.user_id;
-      const member = owner!.is_super_admin ? "owner" : (await one<{ role: Role }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", org.id, owner!.id))!.role;
+      const member = await effectiveRole(org.id, owner!);
+      if (!member) throw forbidden("not_a_member");
       if (ownerId !== owner!.id && !NETWORK.includes(member as Role)) throw forbidden("not_device_owner");
       if (target.last_seen && target.last_seen > now() - ONLINE_WINDOW) throw new HttpError(409, "device_online");
       await exec(db, `UPDATE ${table} SET token_hash = ?, public_key = ?, last_seen = NULL, key_expires_at = ? WHERE id = ?`, tokenHash, publicKey, keyExpiresAt, deviceId);
@@ -4209,7 +4272,7 @@ export function createApp(deps: Deps) {
       }
       return { kind: "node" as const, device: node };
     }
-    const terminal = await one<any>(db, "SELECT * FROM terminals WHERE token_hash = ?", hash);
+    const terminal = await one<any>(db, "SELECT * FROM effective_terminals WHERE token_hash = ?", hash);
     if (terminal) {
       if (terminal.key_expires_at && terminal.key_expires_at <= now()) throw new HttpError(401, "device_key_expired");
       if (terminal.expires_at && terminal.expires_at <= now()) {
@@ -4339,7 +4402,7 @@ export function createApp(deps: Deps) {
         ).map((p) => ({ id: p.id, name: p.name, ip: p.ip, endpoints: json(p.public_addrs) }));
         entry.terminals = await many(
           db,
-          "SELECT t.id, t.name, t.public_key, x.ip FROM terminal_networks x JOIN terminals t ON t.id = x.terminal_id WHERE x.network_id = ? AND t.node_id = ? AND t.status = 'active' AND (t.expires_at IS NULL OR t.expires_at > ?)",
+          "SELECT t.id, t.name, t.public_key, x.ip FROM terminal_networks x JOIN effective_terminals t ON t.id = x.terminal_id WHERE x.network_id = ? AND t.node_id = ? AND t.status = 'active' AND (t.expires_at IS NULL OR t.expires_at > ?)",
           network.id, device.id, now(),
         );
         // One portal per joined network, so each instance binds its own port:

@@ -248,7 +248,11 @@ pub async fn grant(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> 
     if s(&row, "require") == "public" {
         return Err(bad("app_is_public"));
     }
-    let role = first(&app.pool, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", p![s(&row, "org_id"), s(&user, "id")]).await?.map(|m| s(&m, "role").to_string());
+    let membership = first(&app.pool, "SELECT role, status FROM org_members WHERE org_id = ? AND user_id = ?", p![s(&row, "org_id"), s(&user, "id")]).await?;
+    if membership.as_ref().is_some_and(|m| s(m, "status") == "suspended") {
+        return Err(forbidden("access_denied"));
+    }
+    let role = membership.map(|m| s(&m, "role").to_string());
     let grants = all(&app.pool, "SELECT email, expires_at FROM access_grants WHERE app_id = ? AND expires_at > ?", p![s(&row, "id"), now()]).await?;
     let decision = call_domain(
         "access.evaluate",

@@ -176,7 +176,7 @@ pub async fn list_nodes(State(app): State<App>, headers: HeaderMap, Path(org): P
     let c = ctx(&app, &headers).await?;
     let a = org_access(&app, &c, &org, None).await?;
     sweep_expired(&app).await?;
-    let rows = all(&app.pool, "SELECT * FROM nodes WHERE org_id = ? ORDER BY created_at", p![s(&a.org, "id")]).await?;
+    let rows = all(&app.pool, "SELECT * FROM nodes WHERE org_id = ? AND (? OR owner_user_id = ? OR id IN (SELECT device_id FROM member_device_reads WHERE org_id=? AND user_id=?)) ORDER BY created_at", p![&org, NETWORK.contains(&a.role.as_str()) as i64, s(&a.user,"id"), &org, s(&a.user,"id")]).await?;
     ok(json!({ "nodes": rows.iter().map(node_view).collect::<Vec<_>>() }))
 }
 

@@ -232,11 +232,11 @@ pub async fn me(State(app): State<App>, headers: HeaderMap) -> Out {
     let c = ctx(&app, &headers).await?;
     let user = c.user()?;
     let rows = if i(user, "is_super_admin") != 0 {
-        all(&app.pool, "SELECT o.*, 'owner' AS role FROM organizations o ORDER BY o.name", p![]).await?
+        all(&app.pool, "SELECT o.*, 'owner' AS role FROM organizations o WHERE NOT EXISTS (SELECT 1 FROM org_members m WHERE m.org_id = o.id AND m.user_id = ? AND m.status = 'suspended') ORDER BY o.name", p![s(user, "id")]).await?
     } else {
         all(
             &app.pool,
-            "SELECT o.*, m.role FROM org_members m JOIN organizations o ON o.id = m.org_id WHERE m.user_id = ? ORDER BY o.name",
+            "SELECT o.*, m.role FROM org_members m JOIN organizations o ON o.id = m.org_id WHERE m.user_id = ? AND m.status = 'active' ORDER BY o.name",
             p![s(user, "id")],
         )
         .await?
@@ -397,7 +397,7 @@ pub async fn list_members(State(app): State<App>, headers: HeaderMap, Path(org):
     let a = org_access(&app, &c, &org, None).await?;
     let rows = all(
         &app.pool,
-        "SELECT u.id, u.email, u.username, u.display_name, m.role, m.created_at FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? ORDER BY m.created_at",
+        "SELECT u.id, u.email, u.username, u.display_name, m.role, m.status, m.created_at FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? ORDER BY m.created_at",
         p![s(&a.org, "id")],
     )
     .await?;
@@ -405,7 +405,7 @@ pub async fn list_members(State(app): State<App>, headers: HeaderMap, Path(org):
 }
 
 async fn owner_count(app: &App, org_id: &str) -> Res<i64> {
-    Ok(i(&first(&app.pool, "SELECT COUNT(*) AS n FROM org_members WHERE org_id = ? AND role = 'owner'", p![org_id]).await?.unwrap(), "n"))
+    Ok(i(&first(&app.pool, "SELECT COUNT(*) AS n FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? AND m.role = 'owner' AND m.status = 'active' AND u.status = 'active'", p![org_id]).await?.unwrap(), "n"))
 }
 
 /// Adds an account by email, creating a password-less one when it does not
@@ -449,7 +449,7 @@ pub async fn add_member(State(app): State<App>, headers: HeaderMap, Path(org): P
     crate::webhooks::emit(&app, &org_id, "member.joined", json!({ "user_id": user_id, "email": email, "role": role }));
     let member = first(
         &app.pool,
-        "SELECT u.id, u.email, u.username, u.display_name, m.role, m.created_at FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? AND m.user_id = ?",
+        "SELECT u.id, u.email, u.username, u.display_name, m.role, m.status, m.created_at FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? AND m.user_id = ?",
         p![&org_id, &user_id],
     )
     .await?
@@ -461,18 +461,35 @@ pub async fn patch_member(State(app): State<App>, headers: HeaderMap, Path((org,
     let c = ctx(&app, &headers).await?;
     let a = org_access(&app, &c, &org, Some(MANAGE)).await?;
     let b = body(&bytes);
+    let org_id = s(&a.org, "id").to_string();
+    if b.get("status").is_some() {
+        let status = str_req(&b, "status", 16)?;
+        if !["active", "suspended"].contains(&status.as_str()) || b.get("role").is_some() {
+            return Err(bad("invalid_request"));
+        }
+        let member = first(&app.pool, "SELECT role, status FROM org_members WHERE org_id = ? AND user_id = ?", p![&org_id, &user]).await?.ok_or_else(|| not_found("member_not_found"))?;
+        if s(&member, "role") == "owner" {
+            if a.role != "owner" { return Err(forbidden("forbidden")); }
+            if status == "suspended" && s(&member, "status") == "active" && owner_count(&app, &org_id).await? <= 1 { return Err(bad("last_owner")); }
+        }
+        if s(&member, "status") != status {
+            run(&app.pool, "UPDATE org_members SET status = ? WHERE org_id = ? AND user_id = ?", p![&status, &org_id, &user]).await?;
+            bump(&app, &org_id).await?;
+            audit(&app, Some(&org_id), Some(s(&a.user, "id")), "member.status", "user", &user, json!({ "status": status })).await?;
+        }
+        return ok(json!({ "ok": true }));
+    }
     let role = str_req(&b, "role", 64)?;
     if !ROLES.contains(&role.as_str()) {
         return Err(bad("invalid_role"));
     }
-    let org_id = s(&a.org, "id").to_string();
-    let current = first(&app.pool, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", p![&org_id, &user])
+    let current = first(&app.pool, "SELECT role, status FROM org_members WHERE org_id = ? AND user_id = ?", p![&org_id, &user])
         .await?
         .ok_or_else(|| not_found("member_not_found"))?;
     if a.role != "owner" && (role == "owner" || s(&current, "role") == "owner") {
         return Err(forbidden("forbidden"));
     }
-    if s(&current, "role") == "owner" && role != "owner" && owner_count(&app, &org_id).await? <= 1 {
+    if s(&current, "status") == "active" && s(&current, "role") == "owner" && role != "owner" && owner_count(&app, &org_id).await? <= 1 {
         return Err(bad("last_owner"));
     }
     run(&app.pool, "UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?", p![&role, &org_id, &user]).await?;
@@ -484,14 +501,14 @@ pub async fn delete_member(State(app): State<App>, headers: HeaderMap, Path((org
     let c = ctx(&app, &headers).await?;
     let a = org_access(&app, &c, &org, Some(MANAGE)).await?;
     let org_id = s(&a.org, "id").to_string();
-    let current = first(&app.pool, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", p![&org_id, &user])
+    let current = first(&app.pool, "SELECT role, status FROM org_members WHERE org_id = ? AND user_id = ?", p![&org_id, &user])
         .await?
         .ok_or_else(|| not_found("member_not_found"))?;
     if s(&current, "role") == "owner" {
         if a.role != "owner" {
             return Err(forbidden("forbidden"));
         }
-        if owner_count(&app, &org_id).await? <= 1 {
+        if s(&current, "status") == "active" && owner_count(&app, &org_id).await? <= 1 {
             return Err(bad("last_owner"));
         }
     }

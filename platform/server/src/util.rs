@@ -68,6 +68,9 @@ impl IntoResponse for ApiError {
 
 impl From<sqlx::Error> for ApiError {
     fn from(error: sqlx::Error) -> Self {
+        if error.as_database_error().is_some_and(|db| db.message() == "last_owner") {
+            return bad("last_owner");
+        }
         tracing::error!(%error, "database error");
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal").msg("internal error")
     }

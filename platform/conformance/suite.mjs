@@ -144,6 +144,25 @@ describe("organizations, members and invitations", () => {
     await ok("PATCH", bobMember, { token: state.admin, body: { role: "network_admin" } });
   });
 
+  it("suspends membership for existing sessions and API tokens in one organization", async () => {
+    const roster = `/orgs/${state.org}/members`;
+    const member = `${roster}/${state.bobId}`;
+    await ok("POST", `/orgs/${state.hiddenOrg}/members`, { token: state.admin, body: { email: "bob@example.com" } }, 201);
+    const pat = await ok("POST", "/auth/tokens", { token: state.bob, body: { name: "membership-check" } }, 201);
+    await fails("PATCH", `${roster}/${state.adminId}`, { token: state.admin, body: { status: "suspended" } }, 400, "last_owner");
+    await ok("PATCH", member, { token: state.admin, body: { status: "suspended" } });
+    assert.equal((await ok("GET", roster, { token: state.admin })).members.find(m => m.id === state.bobId).status, "suspended");
+    for (const token of [state.bob, pat.token]) {
+      await fails("GET", roster, { token }, 404, "org_not_found");
+      assert.deepEqual((await ok("GET", "/me", { token })).orgs.map(o => o.id), [state.hiddenOrg]);
+      await ok("GET", `/orgs/${state.hiddenOrg}`, { token });
+    }
+    await ok("PATCH", member, { token: state.admin, body: { status: "active" } });
+    await ok("GET", roster, { token: pat.token });
+    await ok("DELETE", `/auth/tokens/${pat.id}`, { token: state.bob });
+    await ok("DELETE", `/orgs/${state.hiddenOrg}/members/${state.bobId}`, { token: state.admin });
+  });
+
   it("registration can require an invitation", async () => {
     const invite = await ok("POST", `/orgs/${state.org}/invitations`, { token: state.admin, body: { kind: "link", max_uses: 5 } }, 201);
     assert.match(invite.link, /^\/#\/p\/join\//);
@@ -776,6 +795,31 @@ describe("nodes: join keys, map, routes", () => {
     state.revision = map.revision;
   });
 
+  it("grants scoped, revocable node visibility through organisation member groups", async () => {
+    const path = `/orgs/${state.org}/member-groups`;
+    const nodes = `/orgs/${state.org}/nodes`;
+    const reader = await ok('POST','/auth/login',{body:{identifier:'dave',password:'dave-password-1'}});
+    const token = state.admin;
+    const member = {token:reader.token};
+    await fails('POST',path,{token:state.bob,body:{name:'Support'}},403,'forbidden');
+    await fails('POST',path,{...member,body:{name:'Support'}},403,'forbidden');
+    const group = await ok('POST',path,{token,body:{name:'Support'}},201);
+    const link = `${path}/${group.id}`;
+    const visible = async () => (await ok('GET',nodes,member)).nodes.map(n => n.id);
+    await fails('GET',path,member,403,'forbidden');
+    await fails('PUT',`${link}/members/${reader.user.id}`,member,403,'forbidden');
+    await fails('PUT',`${link}/devices/missing`,{token},404,'target_not_found');
+    await fails('GET',path,{token:state.carol},404,'org_not_found');
+    assert.ok(!(await visible()).includes(state.nodeA.device_id));
+    await ok('PUT',`${link}/members/${reader.user.id}`,{token});
+    await ok('PUT',`${link}/devices/${state.nodeA.device_id}`,{token});
+    assert.ok((await visible()).includes(state.nodeA.device_id));
+    assert.ok(!(await visible()).includes(state.nodeB.device_id));
+    await fails('PATCH',`${nodes}/${state.nodeA.device_id}`,{...member,body:{name:'changed'}},403,'forbidden');
+    await ok('DELETE',link,{token});
+    assert.ok(!(await visible()).includes(state.nodeA.device_id));
+  });
+
   it("registers LAN inventory with organisation and gateway scope", async () => {
     const path = `/orgs/${state.org}/lan-assets`;
     const body = { name: "Printer", address: "192.168.88.10", network_id: state.net, gateway_id: state.nodeA.device_id, mac: "02:AA:BB:CC:00:01" };
@@ -974,6 +1018,19 @@ describe("terminals", () => {
     assert.deepEqual(nodeMap.networks[0].terminals.map((x) => [x.name, x.public_key, x.ip]), [["bob-phone", "WG-BOB", "10.144.0.3"]]);
     const other = await ok("GET", "/control/v2/map", { token: state.nodeB.device_token });
     assert.deepEqual(other.networks[0].terminals, []);
+  });
+
+  it("withholds terminal credentials and removes peers while their membership is suspended", async () => {
+    const member = `/orgs/${state.org}/members/${state.bobId}`;
+    await ok("PATCH", member, { token: state.admin, body: { status: "suspended" } });
+    for (const path of ["wg-config", "vless-config"]) {
+      await fails("POST", `/control/v2/${path}`, { token: state.terminal.device_token }, 401);
+    }
+    await fails("POST", "/control/v2/enroll", { body: { kind: "terminal", method: "user_login", org_id: state.org, identifier: "bob", password: "battery-staple" } }, 403, "not_a_member");
+    const nodeMap = await ok("GET", "/control/v2/map", { token: state.nodeA.device_token });
+    assert.deepEqual(nodeMap.networks[0].terminals, []);
+    await ok("PATCH", member, { token: state.admin, body: { status: "active" } });
+    await ok("GET", "/control/v2/map", { token: state.terminal.device_token });
   });
 
   it("enforces the per-user terminal quota", async () => {
@@ -1364,6 +1421,10 @@ describe("access gateway (published apps)", () => {
   it("decides access from the policy", async () => {
     await fails("POST", "/gateway/grant", { body: { host: "wiki.example.com" } }, 401);
     await ok("POST", "/gateway/grant", { token: state.carol, body: { host: "wiki.example.com" } });
+    const member = `/orgs/${state.org}/members/${state.bobId}`;
+    await ok("PATCH", member, { token: state.admin, body: { status: "suspended" } });
+    await fails("POST", "/gateway/grant", { token: state.bob, body: { host: "wiki.example.com" } }, 403, "access_denied");
+    await ok("PATCH", member, { token: state.admin, body: { status: "active" } });
     await fails("POST", "/gateway/grant", { token: state.bob, body: { host: "nothing.example.com" } }, 404, "app_not_found");
     await ok("PATCH", `${base()}/${state.app}`, { token: state.bob, body: { policy: { require: "org" } } });
     await fails("POST", "/gateway/grant", { token: state.carol, body: { host: "wiki.example.com" } }, 403, "access_denied");

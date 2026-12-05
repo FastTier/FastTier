@@ -28,6 +28,8 @@ mod gateway;
 pub mod import;
 mod idempotency;
 mod lan_assets;
+mod directory_browse;
+mod member_groups;
 mod legacy;
 mod plugins;
 mod limits;
@@ -79,6 +81,9 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0030_ssh_sessions.sql", include_str!("../../migrations/0030_ssh_sessions.sql")),
     ("0031_route_receipts.sql", include_str!("../../migrations/0031_route_receipts.sql")),
     ("0032_lan_assets.sql", include_str!("../../migrations/0032_lan_assets.sql")),
+    ("0033_member_status.sql", include_str!("../../migrations/0033_member_status.sql")),
+    ("0034_member_groups.sql", include_str!("../../migrations/0034_member_groups.sql")),
+    ("0035_directory_browse.sql", include_str!("../../migrations/0035_directory_browse.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,
@@ -203,6 +208,13 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/node-templates/{id}/apply", post(tpl::apply))
         .route("/orgs/{org}/files", get(fl::list).post(fl::upload))
         .route("/orgs/{org}/files/{id}", get(fl::download).delete(fl::delete))
+        .route("/orgs/{org}/member-groups", get(member_groups::list).post(member_groups::create))
+        .route("/orgs/{org}/member-groups/{id}", delete(member_groups::remove))
+        .route("/orgs/{org}/member-groups/{id}/{kind}/{target}", put(member_groups::binding).delete(member_groups::binding))
+        .route("/orgs/{org}/nodes/{node}/directory", post(directory_browse::request).layer(axum::extract::DefaultBodyLimit::max(4096)))
+        .route("/orgs/{org}/nodes/{node}/directory/{id}", get(directory_browse::read))
+        .route("/control/v2/directory/poll", post(directory_browse::poll))
+        .route("/control/v2/directory/results/{id}", post(directory_browse::complete).layer(axum::extract::DefaultBodyLimit::max(32768)))
         .route("/orgs/{org}/lan-assets", get(lan_assets::list).post(lan_assets::create))
         .route("/orgs/{org}/lan-assets/{id}", delete(lan_assets::remove))
         .route("/orgs/{org}/terminals", get(d::list_terminals))

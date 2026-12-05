@@ -58,19 +58,19 @@ pub struct Access {
     pub role: String,
 }
 
+pub async fn effective_role(app: &App, org_id: &str, user: &Value) -> Res<Option<String>> {
+    let member = first(&app.pool, "SELECT role, status FROM org_members WHERE org_id = ? AND user_id = ?", p![org_id, s(user, "id")]).await?;
+    if member.as_ref().is_some_and(|m| s(m, "status") == "suspended") { return Ok(None); }
+    if i(user, "is_super_admin") != 0 { return Ok(Some("owner".into())); }
+    Ok(member.map(|m| s(&m, "role").to_string()))
+}
+
 pub async fn org_access(app: &App, ctx: &Ctx, org_id: &str, allowed: Option<&[&str]>) -> Res<Access> {
     let user = ctx.user()?.clone();
     let org = first(&app.pool, "SELECT * FROM organizations WHERE id = ?", p![org_id])
         .await?
         .ok_or_else(|| not_found("org_not_found"))?;
-    let role = if i(&user, "is_super_admin") != 0 {
-        "owner".to_string()
-    } else {
-        first(&app.pool, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", p![org_id, s(&user, "id")])
-            .await?
-            .map(|m| s(&m, "role").to_string())
-            .ok_or_else(|| not_found("org_not_found"))?
-    };
+    let role = effective_role(app, org_id, &user).await?.ok_or_else(|| not_found("org_not_found"))?;
     if let Some(allowed) = allowed {
         if !allowed.contains(&role.as_str()) {
             return Err(forbidden("forbidden"));

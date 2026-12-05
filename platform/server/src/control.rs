@@ -146,14 +146,7 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
         "user_login" | "replace" => {
             let user = authenticate(&app, &str_req(&b, "identifier", 256)?, &str_req(&b, "password", 256)?).await?;
             org = first(&app.pool, "SELECT * FROM organizations WHERE id = ?", p![str_req(&b, "org_id", 64)?]).await?.ok_or_else(|| not_found("org_not_found"))?;
-            let role = if i(&user, "is_super_admin") != 0 {
-                "owner".to_string()
-            } else {
-                first(&app.pool, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", p![s(&org, "id"), s(&user, "id")])
-                    .await?
-                    .map(|m| s(&m, "role").to_string())
-                    .ok_or_else(|| forbidden("not_a_member"))?
-            };
+            let role = effective_role(&app, s(&org, "id"), &user).await?.ok_or_else(|| forbidden("not_a_member"))?;
             if method == "user_login" {
                 let privileged = NETWORK.contains(&role.as_str());
                 if kind == "node" && i(&org, "self_enroll") == 0 && !privileged {
@@ -195,11 +188,7 @@ pub async fn enroll(State(app): State<App>, bytes: Bytes) -> Out {
         let table = if kind == "node" { "nodes" } else { "terminals" };
         let target = first(&app.pool, &format!("SELECT * FROM {table} WHERE id = ? AND org_id = ?"), p![&device_id, &org_id]).await?.ok_or_else(|| not_found("device_not_found"))?;
         let owner_id = if kind == "node" { target["owner_user_id"].as_str() } else { target["user_id"].as_str() };
-        let role = if i(owner, "is_super_admin") != 0 {
-            "owner".to_string()
-        } else {
-            s(&first(&app.pool, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", p![&org_id, s(owner, "id")]).await?.unwrap(), "role").to_string()
-        };
+        let role = effective_role(&app, &org_id, owner).await?.ok_or_else(|| forbidden("not_a_member"))?;
         if owner_id != Some(s(owner, "id")) && !NETWORK.contains(&role.as_str()) {
             return Err(forbidden("not_device_owner"));
         }
@@ -463,7 +452,7 @@ pub(crate) async fn device_auth(app: &App, headers: &HeaderMap) -> Res<Device> {
         ensure_not_expired(app, "nodes", "node", &row).await?;
         return Ok(Device { kind: "node", row });
     }
-    if let Some(row) = first(&app.pool, "SELECT * FROM terminals WHERE token_hash = ?", p![&hash]).await? {
+    if let Some(row) = first(&app.pool, "SELECT * FROM effective_terminals WHERE token_hash = ?", p![&hash]).await? {
         ensure_key_alive(&row)?;
         ensure_not_expired(app, "terminals", "terminal", &row).await?;
         return Ok(Device { kind: "terminal", row });
@@ -591,7 +580,7 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
             entry["peers"] = json!(peers.iter().map(|p| json!({ "id": p["id"], "name": p["name"], "ip": p["ip"], "endpoints": json_col(p, "public_addrs") })).collect::<Vec<_>>());
             let terminals = all(
                 &app.pool,
-                "SELECT t.id, t.name, t.public_key, x.ip FROM terminal_networks x JOIN terminals t ON t.id = x.terminal_id WHERE x.network_id = ? AND t.node_id = ? AND t.status = 'active' AND (t.expires_at IS NULL OR t.expires_at > ?)",
+                "SELECT t.id, t.name, t.public_key, x.ip FROM terminal_networks x JOIN effective_terminals t ON t.id = x.terminal_id WHERE x.network_id = ? AND t.node_id = ? AND t.status = 'active' AND (t.expires_at IS NULL OR t.expires_at > ?)",
                 p![&nid, s(d, "id"), now()],
             )
             .await?;

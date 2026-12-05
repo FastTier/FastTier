@@ -20,7 +20,7 @@ export const tokenStore = {
 let onUnauthorized: (() => void) | null = null;
 export const setUnauthorizedHandler = (handler: (() => void) | null) => { onUnauthorized = handler; };
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
     const token = tokenStore.get();
     const response = await fetch(`${getApiBase()}/api/platform/v1${path}`, {
         method,
@@ -65,7 +65,7 @@ export interface TerminalInfo { id: string; user_id: string; name: string; proto
 export interface SshSession { id: string; org_id: string; device_id: string; device_name: string | null; user_id: string | null; user: string | null; target: string; title: string; status: 'pending' | 'open' | 'closed'; exit_code: number | null; output_bytes: number; input_bytes: number; created_at: number; opened_at: number | null; closed_at: number | null }
 export interface SshChunk { seq: number; data: string }
 export interface SshDetail { session: SshSession; output: SshChunk[]; input: SshChunk[] }
-export interface Member { id: string; email: string | null; username: string | null; display_name: string; role: string; created_at: number }
+export interface Member { status: 'active' | 'suspended'; id: string; email: string | null; username: string | null; display_name: string; role: string; created_at: number }
 export interface Invitation { id: string; code: string; kind: string; target: string | null; role: string; max_uses: number; used_count: number; expires_at: number | null; created_at: number }
 export interface Route { id: string; generation?: number; receipt_generation?: number | null; receipt_status?: 'applied' | 'failed' | null; receipt_at?: number | null; cidr: string; mapped_cidr: string | null; kind: string; via_node_id: string; backup_node_id: string | null; approved: boolean; enabled: boolean }
 export interface Forward { id: string; node_id: string; proto: 'tcp' | 'udp'; public_port: number; target_ip: string; target_port: number; label: string; enabled: boolean }
@@ -176,8 +176,16 @@ export const api = {
     updateOrg: (org: string, b: Partial<Pick<Org, 'name' | 'hidden' | 'self_enroll' | 'allow_pending' | 'max_terminals_per_user' | 'device_key_days'>>) => patch<Org>(o(org), b),
     acceptInvitation: (code: string) => post<{ org: Org; role: string }>('/invitations/accept', { code }),
 
+    memberGroups: (org: string) => get<{ groups: {id:string;name:string}[]; members: {group_id:string;user_id:string}[]; devices: {group_id:string;device_id:string}[] }>(`${o(org)}/member-groups`),
+    createMemberGroup: (org: string,name: string) => post<{id:string;name:string}>(`${o(org)}/member-groups`,{name}),
+    removeMemberGroup: (org: string,id: string) => del(`${o(org)}/member-groups/${encodeURIComponent(id)}`),
+    bindMemberGroup: (org: string,id: string,kind: 'members'|'devices',target: string,add: boolean) => {
+        const path = `${o(org)}/member-groups/${encodeURIComponent(id)}/${kind}/${encodeURIComponent(target)}`;
+        return add ? put(path,{}) : del(path);
+    },
     members: (org: string) => get<{ members: Member[] }>(`${o(org)}/members`),
     addMember: (org: string, b: { email: string; display_name?: string; role?: string }) => post<Member>(`${o(org)}/members`, b),
+    setMemberStatus: (org: string, user: string, status: Member['status']) => patch<{ ok: boolean }>(`${o(org)}/members/${user}`, { status }),
     setRole: (org: string, user: string, role: string) => patch<{ ok: boolean }>(`${o(org)}/members/${user}`, { role }),
     removeMember: (org: string, user: string) => del<{ ok: boolean }>(`${o(org)}/members/${user}`),
     invitations: (org: string) => get<{ invitations: Invitation[] }>(`${o(org)}/invitations`),

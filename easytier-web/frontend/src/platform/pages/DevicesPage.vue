@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import Dialog from 'primevue/dialog';
+import DirectoryBrowse from './DirectoryBrowse.vue';
 import type { LanAsset } from '../api';
 import { useConfirmDelete } from '../use';
 import InputText from 'primevue/inputtext';
@@ -194,6 +195,7 @@ watch([() => currentOrg.value?.id, () => selected.value?.id], async ([org, devic
                 :to="{ name: 'p-ssh', query: { device: selected.id, org: currentOrg.id } }">
                 {{ tr('ssh.new') }}
             </RouterLink>
+            <DirectoryBrowse v-if="selected.kind === 'node' && selected.status === 'active' && can.manage()" :key="`${currentOrg.id}:${selected.id}`" :org="currentOrg.id" :node="selected.id" />
             <RouterLink :to="{ name: 'p-files', query: { device: `${selected.kind}:${selected.id}`, org: currentOrg.id } }">{{ tr('files.drop') }}</RouterLink>
             <h3>{{ tr('nav.networks') }}</h3>
             <p v-if="membershipsLoading" role="status">{{ tr('devices.loading') }}</p>

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import Button from 'primevue/button';
+import MemberGroups from './MemberGroups.vue';
 import Dialog from 'primevue/dialog';
 import InputNumber from 'primevue/inputnumber';
 import InputText from 'primevue/inputtext';
@@ -66,6 +67,15 @@ const label = (member: Member) => member.display_name || member.email || member.
 async function setRole(member: Member, role: string) {
     try { await api.setRole(currentOrg.value!.id, member.id, role); notify.ok(tr('common.saved')); } catch (error) { notify.fail(error); }
     await load();
+}
+
+async function toggleStatus(member: Member) {
+    const orgId = currentOrg.value?.id;
+    if (!orgId || !canEditMember(member)) return;
+    try {
+        await api.setMemberStatus(orgId, member.id, member.status === 'suspended' ? 'active' : 'suspended');
+        await load();
+    } catch (error) { notify.fail(error); }
 }
 
 function remove(member: Member) {
@@ -155,6 +165,7 @@ async function copyCode(code: string) {
     </div>
     <section v-if="!currentOrg" class="ft-card ft-empty">{{ tr('common.no_org') }}</section>
     <template v-else>
+        <MemberGroups v-if="can.manage()" :key="currentOrg.id" :org="currentOrg.id" :members="members" />
         <section class="ft-card">
             <div class="ft-row" style="margin-bottom: 14px">
                 <InputText v-model="search" :placeholder="tr('members.search')" :aria-label="tr('members.search')" />
@@ -174,7 +185,9 @@ async function copyCode(code: string) {
                         </Select>
                         <span v-else class="ft-tag">{{ tr(`role.${member.role}` as MessageKey) }}</span>
                     </td>
-                    <td><Button v-if="canEditMember(member)" icon="pi pi-user-minus" severity="danger" text rounded :aria-label="tr('members.remove')" @click="remove(member)" /></td>
+                    <td><span v-if="member.status === 'suspended'" class="ft-tag">{{ tr('members.suspended') }}</span>
+                        <Button v-if="canEditMember(member)" text :label="tr(member.status === 'suspended' ? 'members.restore' : 'members.suspend')" @click="toggleStatus(member)" />
+                        <Button v-if="canEditMember(member)" icon="pi pi-user-minus" severity="danger" text rounded :aria-label="tr('members.remove')" @click="remove(member)" /></td>
                 </tr></tbody>
             </table></div>
         </section>
