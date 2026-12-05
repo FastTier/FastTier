@@ -1494,6 +1494,8 @@ test('appearance opens from the login page on a narrow viewport', async () => {
         assert.ok(box && box.x >= 0 && box.x + box.width <= 390);
         await panel.locator('[data-preset=glass]').click();
         await guest.waitForFunction(() => document.documentElement.dataset.ftTheme === 'glass');
+        await panel.getByTestId('appearance-font').selectOption('mono');
+        await guest.waitForFunction(() => document.documentElement.dataset.ftFont === 'mono');
         await guest.keyboard.press('Escape');
         await panel.waitFor({ state: 'hidden' });
         assert.equal(await trigger.evaluate(el => document.activeElement === el), true);

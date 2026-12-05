@@ -11,6 +11,13 @@
   font-variant-numeric: tabular-nums;
 }
 .ft-app * { box-sizing: border-box; }
+:root[data-ft-font='mono'] .ft-app,
+:root[data-ft-font='mono'] .p-dialog,
+:root[data-ft-font='mono'] .p-select-overlay,
+:root[data-ft-font='mono'] .p-multiselect-overlay,
+:root[data-ft-font='mono'] .p-menu {
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, 'Microsoft YaHei', monospace;
+}
 
 .ft-sidebar {
   position: fixed; inset: 0 auto 0 0; width: 232px; z-index: 30;

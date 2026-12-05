@@ -87,6 +87,13 @@ onUnmounted(() => document.removeEventListener('pointerdown', closeOnOutsideClic
                     <label :for="`${id}-rounded`">{{ tr('appearance.rounded') }}</label>
                     <ToggleSwitch v-model="appearance.rounded" :input-id="`${id}-rounded`" />
                 </div>
+                <div class="ft-appearance-row">
+                    <label :for="`${id}-font`">{{ tr('appearance.font') }}</label>
+                    <select :id="`${id}-font`" v-model="appearance.font" class="p-inputtext" data-testid="appearance-font">
+                        <option value="mixed">{{ tr('appearance.font_mixed') }}</option>
+                        <option value="mono">{{ tr('appearance.font_mono') }}</option>
+                    </select>
+                </div>
             </section>
         </details>
     </div>

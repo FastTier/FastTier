@@ -185,9 +185,10 @@ export interface Appearance {
     mode: ThemeMode;
     rounded: boolean;
     transparent: boolean;
+    font: 'mixed' | 'mono';
 }
 
-export const DEFAULT_APPEARANCE: Appearance = { preset: 'executive', mode: 'auto', rounded: true, transparent: false };
+export const DEFAULT_APPEARANCE: Appearance = { preset: 'executive', mode: 'auto', rounded: true, transparent: false, font: 'mixed' };
 
 export function previewPalette(preset: ThemePreset, dark: boolean): Palette {
     return palettes[preset][dark ? 'dark' : 'light'];
@@ -348,6 +349,7 @@ function load(): Appearance {
             mode: isThemeMode(raw.mode) ? raw.mode : DEFAULT_APPEARANCE.mode,
             rounded: typeof raw.rounded === 'boolean' ? raw.rounded : DEFAULT_APPEARANCE.rounded,
             transparent: typeof raw.transparent === 'boolean' ? raw.transparent : DEFAULT_APPEARANCE.transparent,
+            font: raw.font === 'mono' ? 'mono' : DEFAULT_APPEARANCE.font,
         };
     } catch {
         return { ...DEFAULT_APPEARANCE };
@@ -381,6 +383,7 @@ export function applyAppearance() {
     root.dataset.ftMode = isDark.value ? 'dark' : 'light';
     root.dataset.ftRounded = String(appearance.rounded);
     root.dataset.ftTransparent = String(appearance.transparent);
+    root.dataset.ftFont = appearance.font;
     applied = true;
 }
 
@@ -388,13 +391,13 @@ export function applyAppearance() {
 export function clearAppearance() {
     document.getElementById(STYLE_ID)?.remove();
     const root = document.documentElement;
-    for (const key of ['ftTheme', 'ftShape', 'ftNav', 'ftMode', 'ftRounded', 'ftTransparent']) delete root.dataset[key];
+    for (const key of ['ftTheme', 'ftShape', 'ftNav', 'ftMode', 'ftRounded', 'ftTransparent', 'ftFont']) delete root.dataset[key];
     applied = false;
 }
 
 export function initAppearance() {
     watch(
-        () => [appearance.preset, appearance.mode, appearance.rounded, appearance.transparent, isDark.value],
+        () => [appearance.preset, appearance.mode, appearance.rounded, appearance.transparent, appearance.font, isDark.value],
         () => {
             localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...appearance }));
             if (applied) applyAppearance();
