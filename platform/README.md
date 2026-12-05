@@ -555,6 +555,18 @@ drives a stand-in process. Targets are validated on both sides —
 queued session can never smuggle command-line flags into `ssh`. Auditing records
 `ssh.session.start`, `ssh.session.close` and `ssh.session.delete`.
 
+### Member access to the node itself
+
+Member SSH requires both a group grant for the device and an opt-in by the node administrator. In Members, bind the member and managed host to the same group and enable local SSH on that device binding. Read-only visibility alone leaves SSH disabled.
+
+On the node, create a directory beside the node state file by appending `.member-ssh` to its full filename. For example, `fasttier-platform.json.member-ssh/` contains:
+
+- `config.json` with `{"enabled":true,"user":"ftmember"}`
+- `identity`, a dedicated SSH identity for that local operating-system account
+- `known_hosts`, containing the independently verified host key for `127.0.0.1`
+
+The administrator provisions the account, its authorized public key and its OS permissions. Use a dedicated account without administrative privileges and restrict write access to these profile files. Member sessions connect to `127.0.0.1:22`. The member opens the host in Devices and confirms the connection. Removing the last effective operation grant closes its queued and active member sessions. Test fixtures and local keys must not be reused for deployment.
+
 ## Device idempotency
 
 Device writes — `POST /control/v2/report`, `POST /control/v2/jobs/{id}` and a

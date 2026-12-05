@@ -2011,6 +2011,9 @@ export function createApp(deps: Deps) {
       : null;
 
   const nodeView = (n: any) => ({
+    local_ssh: !!n.local_ssh_allowed,
+    local_ssh_allowed: !!n.local_ssh_allowed,
+    local_ssh_ready: !!n.local_ssh_ready,
     id: n.id,
     org_id: n.org_id,
     owner_user_id: n.owner_user_id,
@@ -2040,9 +2043,9 @@ export function createApp(deps: Deps) {
   api.get("/orgs/:org/nodes", async (c) => {
     const { org, user, role } = await orgAccess(c, c.req.param("org"));
     await sweepExpired();
-    const rows = await many(db, `SELECT * FROM nodes WHERE org_id=? AND (? OR owner_user_id=? OR id IN
+    const rows = await many(db, `SELECT nodes.*, EXISTS (SELECT 1 FROM member_local_ssh_grants g WHERE g.org_id=nodes.org_id AND g.device_id=nodes.id AND g.user_id=?) AS local_ssh_allowed FROM nodes WHERE org_id=? AND (? OR owner_user_id=? OR id IN
       (SELECT device_id FROM member_device_reads WHERE org_id=? AND user_id=?)) ORDER BY created_at`,
-      org.id, Number(NETWORK.includes(role)), user.id, org.id, user.id);
+      user.id, org.id, Number(NETWORK.includes(role)), user.id, org.id, user.id);
     return c.json({ nodes: rows.map(nodeView) });
   });
 
@@ -4068,6 +4071,7 @@ export function createApp(deps: Deps) {
     user_id: x.user_id ?? null,
     user: x.user_display_name || x.user_email || x.user_username || null,
     target: x.target,
+    mode: x.mode,
     title: x.title,
     status: x.status,
     exit_code: x.exit_code ?? null,
@@ -4088,8 +4092,15 @@ export function createApp(deps: Deps) {
     return row;
   }
 
+  async function visibleSshSession(c: Context<{ Variables: Vars }>, orgId: string, id: string) {
+    const { user, role } = await orgAccess(c, orgId);
+    const session = await findSshSession(orgId, id);
+    if (!NETWORK.includes(role) && (session.user_id !== user.id || !await one(db, 'SELECT id FROM authorized_local_ssh_sessions WHERE id=?', id))) throw notFound('session_not_found');
+    return { session, manager: NETWORK.includes(role) };
+  }
+
   async function findDeviceSshSession(deviceId: string, id: string) {
-    const row = await one<any>(db, "SELECT * FROM ssh_sessions WHERE id = ? AND device_id = ?", id, deviceId);
+    const row = await one<any>(db, "SELECT * FROM ssh_sessions WHERE id = ? AND device_id = ? AND (mode='manager' OR status='closed' OR id IN (SELECT id FROM authorized_local_ssh_sessions))", id, deviceId);
     if (!row) throw notFound("session_not_found");
     return row;
   }
@@ -4128,52 +4139,58 @@ export function createApp(deps: Deps) {
     const used = session[`${direction}_bytes`];
     if (used + size > SSH_MAX_SESSION_BYTES) throw new HttpError(409, "session_too_large");
     const next = (await one<{ next: number }>(db, "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM ssh_chunks WHERE session_id = ? AND direction = ?", session.id, direction))!;
-    await exec(db, "INSERT INTO ssh_chunks (session_id, direction, seq, data, created_at) VALUES (?,?,?,?,?)", session.id, direction, next.next, data, now());
+    const inserted = await exec(db, "INSERT INTO ssh_chunks (session_id, direction, seq, data, created_at) SELECT ?,?,?,?,? FROM ssh_sessions WHERE id=? AND status<>'closed' AND (mode='manager' OR (claimed=1 AND id IN (SELECT id FROM authorized_local_ssh_sessions)))", session.id, direction, next.next, data, now(), session.id);
+    if (!inserted.meta.changes) throw new HttpError(409, 'session_closed');
     await exec(db, `UPDATE ssh_sessions SET ${direction}_bytes = ${direction}_bytes + ? WHERE id = ?`, size, session.id);
     return next.next;
   }
 
   api.post("/orgs/:org/ssh-sessions", async (c) => {
-    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
     const body = await c.req.json().catch(() => ({}));
+    const local = body?.mode === 'member_local';
+    const mode = local ? 'member_local' : 'manager';
+    const { user, org } = await orgAccess(c, c.req.param("org"), local ? 'any' : NETWORK);
     const deviceId = str(body, "device_id", { required: true, max: 64 })!;
-    const target = str(body, "target", { required: true, max: 200 })!;
+    if (local && Object.keys(body).some(k => k !== 'mode' && k !== 'device_id')) throw bad('invalid_local_ssh_request');
+    if (local && !await one(db, 'SELECT 1 FROM member_local_ssh_grants WHERE org_id=? AND device_id=? AND user_id=?', org.id, deviceId, user.id)) throw forbidden('local_ssh_forbidden');
+    if (body.mode !== undefined && body.mode !== mode) throw bad('invalid_ssh_mode');
+    const target = local ? '127.0.0.1' : str(body, "target", { required: true, max: 200 })!;
     if (!validSshTarget(target)) throw bad("invalid_target");
     const title = str(body, "title", { max: 100 }) ?? "";
     const node = await one<any>(db, "SELECT * FROM nodes WHERE id = ? AND org_id = ?", deviceId, org.id);
     if (!node) throw notFound("node_not_found");
     if (node.status !== "active" || !node.last_seen || node.last_seen <= now() - ONLINE_WINDOW) throw new HttpError(409, "device_offline");
+    if (local && node.local_ssh_ready !== 1) throw new HttpError(409, 'local_ssh_unavailable');
     const id = uuid();
-    await exec(
+    const inserted = await exec(
       db,
-      "INSERT INTO ssh_sessions (id, org_id, device_id, user_id, target, title, status, created_at) VALUES (?,?,?,?,?,?, 'pending', ?)",
-      id, org.id, deviceId, user.id, target, title, now(),
+      "INSERT INTO ssh_sessions (id, org_id, device_id, user_id, target, title, status, created_at, mode) SELECT ?,?,?,?,?,?, 'pending', ?,? WHERE ?='manager' OR EXISTS (SELECT 1 FROM ready_local_ssh_grants WHERE org_id=? AND device_id=? AND user_id=?)",
+      id, org.id, deviceId, user.id, target, title, now(), mode, mode, org.id, deviceId, user.id,
     );
+    if (!inserted.meta.changes) throw forbidden('local_ssh_forbidden');
     await bump(org.id);
     await audit(org.id, user.id, "ssh.session.start", "ssh_session", id, { device_id: deviceId, target });
     return c.json(sshSessionView(await findSshSession(org.id, id)), 201);
   });
 
   api.get("/orgs/:org/ssh-sessions", async (c) => {
-    const { org } = await orgAccess(c, c.req.param("org"), NETWORK);
-    const rows = await many(db, `${SSH_SESSION_SELECT} WHERE x.org_id = ? ORDER BY x.created_at DESC LIMIT 200`, org.id);
+    const { org, role, user } = await orgAccess(c, c.req.param("org"));
+    const rows = await many(db, `${SSH_SESSION_SELECT} WHERE x.org_id = ? AND (? OR (x.user_id=? AND x.id IN (SELECT id FROM authorized_local_ssh_sessions))) ORDER BY x.created_at DESC LIMIT 200`, org.id, Number(NETWORK.includes(role)), user.id);
     return c.json({ sessions: rows.map(sshSessionView) });
   });
 
   api.get("/orgs/:org/ssh-sessions/:id", async (c) => {
-    const { org } = await orgAccess(c, c.req.param("org"), NETWORK);
-    const session = await findSshSession(org.id, c.req.param("id"));
+    const { session, manager } = await visibleSshSession(c, c.req.param("org"), c.req.param("id"));
     const cursor = (key: string) => Math.max(0, Math.floor(Number(c.req.query(key) ?? 0)) || 0);
     const streams: any[] = [];
     for (const [direction, key] of [["output", "after_output"], ["input", "after_input"]] as const) {
-      streams.push(await many(db, "SELECT seq, data FROM ssh_chunks WHERE session_id = ? AND direction = ? AND seq > ? ORDER BY seq LIMIT ?", session.id, direction, cursor(key), SSH_READ_LIMIT));
+      streams.push(await many(db, "SELECT seq, data FROM ssh_chunks WHERE session_id = ? AND direction = ? AND seq > ? AND (? OR session_id IN (SELECT id FROM authorized_local_ssh_sessions)) ORDER BY seq LIMIT ?", session.id, direction, cursor(key), Number(manager), SSH_READ_LIMIT));
     }
     return c.json({ session: sshSessionView(session), output: streams[0], input: streams[1] });
   });
 
   api.post("/orgs/:org/ssh-sessions/:id/input", async (c) => {
-    const { org } = await orgAccess(c, c.req.param("org"), NETWORK);
-    const session = await findSshSession(org.id, c.req.param("id"));
+    const { session } = await visibleSshSession(c, c.req.param("org"), c.req.param("id"));
     if (session.status !== "open") throw new HttpError(409, "session_not_open");
     const body = await c.req.json().catch(() => ({}));
     const { data, size } = sshChunk(body, true);
@@ -4181,13 +4198,14 @@ export function createApp(deps: Deps) {
   });
 
   api.post("/orgs/:org/ssh-sessions/:id/close", async (c) => {
-    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
-    const session = await findSshSession(org.id, c.req.param("id"));
+    const orgId = c.req.param('org');
+    const { session } = await visibleSshSession(c, orgId, c.req.param('id'));
+    const user = requireUser(c);
     if (session.status !== "closed") {
       await exec(db, "UPDATE ssh_sessions SET status = 'closed', closed_at = ? WHERE id = ?", now(), session.id);
-      await audit(org.id, user.id, "ssh.session.close", "ssh_session", session.id, {});
+      await audit(orgId, user.id, "ssh.session.close", "ssh_session", session.id, {});
     }
-    return c.json(sshSessionView(await findSshSession(org.id, session.id)));
+    return c.json(sshSessionView(await findSshSession(orgId, session.id)));
   });
 
   api.delete("/orgs/:org/ssh-sessions/:id", async (c) => {
@@ -4206,6 +4224,7 @@ export function createApp(deps: Deps) {
     const session = await findDeviceSshSession(device.id, c.req.param("id"));
     if (session.status === "closed") throw new HttpError(409, "session_closed");
     const body = await c.req.json().catch(() => ({}));
+    if (session.mode === 'member_local' && !session.claimed) throw new HttpError(409, 'session_not_claimed');
     const { data, size } = sshChunk(body, false);
     const seq = data ? await appendSshChunk(session, "output", data, size) : null;
     const sets: string[] = [];
@@ -4224,6 +4243,7 @@ export function createApp(deps: Deps) {
   api.get("/control/v2/ssh-sessions/:id/input", async (c) => {
     const { kind, device } = await deviceAuth(c);
     if (kind !== "node") throw forbidden("nodes_only");
+    await exec(db, "UPDATE ssh_sessions SET claimed=1 WHERE id=? AND device_id=? AND claimed=0 AND status='pending' AND id IN (SELECT id FROM authorized_local_ssh_sessions)", c.req.param('id'), device.id);
     const session = await findDeviceSshSession(device.id, c.req.param("id"));
     const after = Math.max(0, Math.floor(Number(c.req.query("after") ?? 0)) || 0);
     const input = await many(db, "SELECT seq, data FROM ssh_chunks WHERE session_id = ? AND direction = 'input' AND seq > ? AND EXISTS (SELECT 1 FROM ssh_sessions s WHERE s.id = ssh_chunks.session_id AND s.status = 'open') ORDER BY seq LIMIT ?", session.id, after, SSH_READ_LIMIT);
@@ -4463,7 +4483,8 @@ export function createApp(deps: Deps) {
           ? { version: device.upgrade_version, url: device.upgrade_url, sha256: device.upgrade_sha256 }
           : null;
       // Pending SSH sessions stay here until the node produces its first output.
-      response.ssh = await many(db, "SELECT id, target, title FROM ssh_sessions WHERE device_id = ? AND status = 'pending' ORDER BY created_at", device.id);
+      const requests = await many<any>(db, "SELECT id, target, title, mode FROM ssh_sessions WHERE device_id = ? AND status = 'pending' AND (mode='manager' OR (? AND id IN (SELECT id FROM authorized_local_ssh_sessions))) ORDER BY created_at", device.id, Number(c.req.query('local_ssh_ready') === 'true'));
+      response.ssh = requests.map(r => r.mode === 'member_local' ? { id: r.id, mode: r.mode, title: r.title } : { id: r.id, target: r.target, title: r.title });
     }
     return c.json(response);
   });
@@ -4481,6 +4502,8 @@ export function createApp(deps: Deps) {
         }
         const sets = ["last_seen = ?"];
         const values: unknown[] = [now()];
+        sets.push('local_ssh_ready = ?');
+        values.push(Number(body.local_ssh_ready === true));
         if (typeof body.load === "number" && body.load >= 0 && body.load <= 1) (sets.push("load = ?"), values.push(body.load));
         if (Array.isArray(body.public_addrs)) (sets.push("public_addrs = ?"), values.push(JSON.stringify(body.public_addrs.map(String))));
         if (typeof body.version === "string") (sets.push("version = ?"), values.push(body.version.slice(0, 64)));

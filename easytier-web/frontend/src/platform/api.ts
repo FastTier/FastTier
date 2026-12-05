@@ -56,13 +56,13 @@ export interface Network { id: string; org_id: string; name: string; cidr: strin
 export interface NetworkMember { id: string; name: string; kind: 'node' | 'terminal'; ip: string }
 export interface DeviceHealth { disk_encrypted?: boolean; firewall?: boolean; os_version?: string; agent_version?: string; uptime?: number }
 export interface NodeUpgrade { version: string; url: string; sha256: string; status: 'pending' | 'downloaded' | 'failed'; detail: string | null; requested_at: number; reported_at: number | null }
-export interface NodeInfo { id: string; name: string; status: string; online: boolean; alerted: boolean; last_seen: number | null; os: string; version: string; public_addrs: string[]; tags: string[]; allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; load: number; wg_port: number; owner_user_id: string | null; key_expires_at: number | null; expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[]; upgrade: NodeUpgrade | null }
+export interface NodeInfo { local_ssh_ready?: boolean; local_ssh_allowed?: boolean; id: string; name: string; status: string; online: boolean; alerted: boolean; last_seen: number | null; os: string; version: string; public_addrs: string[]; tags: string[]; allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; load: number; wg_port: number; owner_user_id: string | null; key_expires_at: number | null; expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[]; upgrade: NodeUpgrade | null }
 export interface NodeTemplateConfig { allow_relay: boolean; allow_terminal: boolean; max_terminals: number | null; tags: string[] }
 export interface NodeTemplate { id: string; org_id: string; name: string; config: NodeTemplateConfig; created_at: number }
 export interface FileDrop { id: string; name: string; size: number; sha256: string; content_type: string; target_kind: string; target_id: string | null; uploader_user_id: string; downloads: number; created_at: number; expires_at: number }
 export interface LanAsset { id: string; org_id: string; name: string; address: string; gateway_id: string; network_id: string; mac: string | null }
 export interface TerminalInfo { id: string; user_id: string; name: string; protocol: string; node_id: string | null; status: string; alerted: boolean; last_seen: number | null; key_expires_at: number | null; expires_at: number | null; health: DeviceHealth | null; health_at: number | null; warnings: string[] }
-export interface SshSession { id: string; org_id: string; device_id: string; device_name: string | null; user_id: string | null; user: string | null; target: string; title: string; status: 'pending' | 'open' | 'closed'; exit_code: number | null; output_bytes: number; input_bytes: number; created_at: number; opened_at: number | null; closed_at: number | null }
+export interface SshSession { mode?: string; id: string; org_id: string; device_id: string; device_name: string | null; user_id: string | null; user: string | null; target: string; title: string; status: 'pending' | 'open' | 'closed'; exit_code: number | null; output_bytes: number; input_bytes: number; created_at: number; opened_at: number | null; closed_at: number | null }
 export interface SshChunk { seq: number; data: string }
 export interface SshDetail { session: SshSession; output: SshChunk[]; input: SshChunk[] }
 export interface Member { status: 'active' | 'suspended'; id: string; email: string | null; username: string | null; display_name: string; role: string; created_at: number }
@@ -176,10 +176,10 @@ export const api = {
     updateOrg: (org: string, b: Partial<Pick<Org, 'name' | 'hidden' | 'self_enroll' | 'allow_pending' | 'max_terminals_per_user' | 'device_key_days'>>) => patch<Org>(o(org), b),
     acceptInvitation: (code: string) => post<{ org: Org; role: string }>('/invitations/accept', { code }),
 
-    memberGroups: (org: string) => get<{ groups: {id:string;name:string}[]; members: {group_id:string;user_id:string}[]; devices: {group_id:string;device_id:string}[] }>(`${o(org)}/member-groups`),
+    memberGroups: (org: string) => get<{ groups: {id:string;name:string}[]; members: {group_id:string;user_id:string}[]; devices: {group_id:string;device_id:string;local_ssh:boolean|0|1}[] }>(`${o(org)}/member-groups`),
     createMemberGroup: (org: string,name: string) => post<{id:string;name:string}>(`${o(org)}/member-groups`,{name}),
     removeMemberGroup: (org: string,id: string) => del(`${o(org)}/member-groups/${encodeURIComponent(id)}`),
-    bindMemberGroup: (org: string,id: string,kind: 'members'|'devices',target: string,add: boolean) => {
+    bindMemberGroup: (org: string,id: string,kind: 'members'|'devices'|'local-ssh',target: string,add: boolean) => {
         const path = `${o(org)}/member-groups/${encodeURIComponent(id)}/${kind}/${encodeURIComponent(target)}`;
         return add ? put(path,{}) : del(path);
     },
@@ -292,7 +292,7 @@ export const api = {
         post<{ device_id: string; status: string; device_token: string; wg_private_key: string; wg_config: string | null }>('/control/v2/enroll', { kind: 'terminal', method: 'user_login', generate_key: true, ...b }),
 
     sshSessions: (org: string) => get<{ sessions: SshSession[] }>(`${o(org)}/ssh-sessions`),
-    createSshSession: (org: string, b: { device_id: string; target: string; title?: string }) => post<SshSession>(`${o(org)}/ssh-sessions`, b),
+    createSshSession: (org: string, b: { device_id: string; target: string; title?: string } | { device_id: string; mode: 'member_local' }) => post<SshSession>(`${o(org)}/ssh-sessions`, b),
     sshSession: (org: string, id: string, afterOutput = 0, afterInput = 0) =>
         get<SshDetail>(`${o(org)}/ssh-sessions/${id}?after_output=${afterOutput}&after_input=${afterInput}`),
     sendSshInput: (org: string, id: string, data: string) => post<{ seq: number }>(`${o(org)}/ssh-sessions/${id}/input`, { data }),

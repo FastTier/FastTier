@@ -34,6 +34,7 @@
         "summary": "Fetch the network map for the authenticated device",
         "operationId": "map",
         "parameters": [
+          { "name": "local_ssh_ready", "in": "query", "schema": { "type": "boolean", "default": false }, "description": "Opt in to member_local tasks on this poll. Requires a matching readiness report." },
           { "name": "since", "in": "query", "schema": { "type": "integer", "minimum": 0 }, "description": "Answer changed=false while the organisation revision has not moved." },
           { "name": "wait", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 25 }, "description": "Long-poll for up to this many seconds." }
         ],
@@ -197,7 +198,8 @@
     },
     "/control/v2/ssh-sessions/{id}/input": {
       "get": {
-        "summary": "Poll the keystrokes a manager typed",
+        "summary": "Claim a pending member-local session or poll keystrokes",
+        "description": "Before spawning the local SSH process, a node must claim the member_local session here and check its current status. Stop on closure or authorization failure.",
         "operationId": "sshInput",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
@@ -289,7 +291,10 @@
           "limit": { "$ref": "#/components/schemas/LimitVerdict" },
           "node": { "type": ["object", "null"], "description": "Terminals only: the node serving the WireGuard portal." },
           "upgrade": { "$ref": "#/components/schemas/Upgrade" },
-          "ssh": { "type": "array", "description": "Nodes only: pending browser SSH sessions, resent until the node starts them.", "items": { "type": "object", "properties": { "id": { "type": "string" }, "target": { "type": "string" }, "title": { "type": "string" } }, "required": ["id", "target"] } }
+          "ssh": { "type": "array", "description": "Pending SSH tasks for this node.", "items": { "oneOf": [
+            { "type": "object", "properties": { "id": { "type": "string" }, "target": { "type": "string" }, "title": { "type": "string" } }, "required": ["id", "target"] },
+            { "type": "object", "properties": { "id": { "type": "string" }, "mode": { "const": "member_local" }, "title": { "type": "string" } }, "required": ["id", "mode", "title"], "additionalProperties": false }
+          ] } }
         },
         "required": ["changed", "revision", "kind", "device", "networks", "limit"]
       },
@@ -353,6 +358,7 @@
           "health": { "$ref": "#/components/schemas/Health" },
           "usage": { "$ref": "#/components/schemas/Usage" },
           "upgrade": { "$ref": "#/components/schemas/UpgradeReport" },
+          "local_ssh_ready": { "type": "boolean", "default": false, "description": "Nodes report whether the fixed local SSH account is configured. Missing or false revokes pending and open member sessions." },
           "route_receipts": { "type": "array", "maxItems": 64, "description": "Authenticated primary subnet gateways attest to application of this route generation. A receipt is not a traffic probe. Reports for obsolete or unassigned routes are ignored.", "items": { "type": "object", "required": ["id", "generation", "status"], "properties": { "id": { "type": "string", "minLength": 1, "maxLength": 64 }, "generation": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }, "status": { "enum": ["applied", "failed"] } } } }
         }
       },

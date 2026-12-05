@@ -54,6 +54,26 @@ class GrantTest(unittest.TestCase):
                     self.db.execute('ROLLBACK TO scenario')
                     self.db.execute('RELEASE scenario')
 
+    def test_last_grant_closes_live_sessions(self):
+        db = self.db
+        db.execute("UPDATE nodes SET local_ssh_ready=1 WHERE id='a'")
+        db.execute("UPDATE group_devices SET local_ssh=1 WHERE org_id='a'")
+        db.execute("INSERT INTO group_members VALUES('a','two','u')")
+        db.execute("INSERT INTO group_devices VALUES('a','two','a',1)")
+        for status in ('open', 'pending'):
+            db.execute("INSERT INTO ssh_sessions(id,org_id,device_id,user_id,target,status,created_at,mode) VALUES(?,'a','a','u','127.0.0.1',?,0,'member_local')", (status,status))
+        db.execute("DELETE FROM group_members WHERE org_id='a' AND group_id='one'")
+        self.assertEqual(db.execute('SELECT count(*) FROM authorized_local_ssh_sessions').fetchone()[0], 2)
+        for change in ("DELETE FROM member_groups WHERE org_id='a' AND id='two'", "UPDATE group_devices SET local_ssh=0", "DELETE FROM group_devices", "UPDATE nodes SET status='disabled'", "UPDATE nodes SET local_ssh_ready=0", "UPDATE users SET status='disabled'"):
+            with self.subTest(change=change):
+                db.execute('SAVEPOINT revoke')
+                try:
+                    db.execute(change)
+                    self.assertEqual(db.execute("SELECT count(*) FROM ssh_sessions WHERE status='closed'").fetchone()[0], 2)
+                finally:
+                    db.execute('ROLLBACK TO revoke')
+                    db.execute('RELEASE revoke')
+
     def test_revocation_and_rebinding(self):
         self.db.execute("UPDATE group_devices SET local_ssh=1 WHERE org_id='a'")
         self.assertTrue(self.grants())

@@ -242,6 +242,10 @@ impl<A: Applier> Runner<A> {
     }
 
     /// One wait-and-fetch cycle. `None` means nothing changed.
+    async fn map(&self, since: Option<u64>, wait: u64) -> Result<MapResponse, ControlError> {
+        self.client.map_with_local_ssh(since, wait, crate::ssh::local_ready(&self.options.state_path)).await
+    }
+
     async fn fetch(&mut self) -> Result<Option<MapResponse>, ControlError> {
         if let Some(at) = self.upgrade_at
             && Instant::now() >= at
@@ -252,7 +256,7 @@ impl<A: Applier> Runner<A> {
         if self.idle {
             tokio::time::sleep(self.options.poll_every).await;
             self.idle = false;
-            return self.client.map(None, 0).await.map(Some);
+            return self.map(None, 0).await.map(Some);
         }
         let since = self.revision;
         match (self.transport, since) {
@@ -263,14 +267,14 @@ impl<A: Applier> Runner<A> {
                     Watch::Closed if started.elapsed() < Duration::from_secs(1) => tokio::time::sleep(Duration::from_secs(1)).await,
                     Watch::Closed => {}
                 }
-                self.client.map(since, 0).await.map(Some)
+                self.map(since, 0).await.map(Some)
             }
-            (Transport::LongPoll, Some(_)) => self.client.map(since, self.options.wait_secs).await.map(Some),
+            (Transport::LongPoll, Some(_)) => self.map(since, self.options.wait_secs).await.map(Some),
             (Transport::Poll, Some(_)) => {
                 tokio::time::sleep(self.options.poll_every).await;
-                self.client.map(since, 0).await.map(Some)
+                self.map(since, 0).await.map(Some)
             }
-            (_, None) => self.client.map(None, 0).await.map(Some),
+            (_, None) => self.map(None, 0).await.map(Some),
         }
     }
 
@@ -322,7 +326,7 @@ impl<A: Applier> Runner<A> {
             self.run_jobs(&map.networks).await;
         }
         self.stage_upgrade(map.upgrade.as_ref()).await;
-        crate::ssh::start(&self.client, &self.options.ssh_binary, &map.ssh, &self.ssh_running);
+        crate::ssh::start(&self.client, &self.options.ssh_binary, &self.options.state_path, &map.ssh, &self.ssh_running);
         self.state.save(&self.options.state_path)?;
         self.revision = Some(map.revision);
         Ok(())
@@ -449,7 +453,7 @@ impl<A: Applier> Runner<A> {
         self.report_routes().await;
         self.collect_usage();
         let public_addrs = self.options.public_host.as_ref().map(|host| self.networks.iter().map(|(id, port)| tag_endpoint(&format!("tcp://{host}:{port}"), id)).collect());
-        let report = Report { public_addrs, version: Some(env!("CARGO_PKG_VERSION").into()), os: Some(std::env::consts::OS.into()), usage: self.usage_payload(), upgrade: self.pending_upgrade.as_ref().map(|(_, report)| report.clone()), ..Report::default() };
+        let report = Report { local_ssh_ready: Some(crate::ssh::local_ready(&self.options.state_path)), public_addrs, version: Some(env!("CARGO_PKG_VERSION").into()), os: Some(std::env::consts::OS.into()), usage: self.usage_payload(), upgrade: self.pending_upgrade.as_ref().map(|(_, report)| report.clone()), ..Report::default() };
         match self.client.report(&report).await {
             Err(ControlError::Unauthorized) => Err(ControlError::Unauthorized),
             Err(error) => {

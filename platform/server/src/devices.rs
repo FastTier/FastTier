@@ -122,6 +122,7 @@ pub fn node_view(n: &Value) -> Value {
     let health = health_view(n);
     json!({
         "id": n["id"], "org_id": n["org_id"], "owner_user_id": n["owner_user_id"], "name": n["name"], "status": n["status"],
+        "local_ssh": i(n,"local_ssh_allowed") == 1, "local_ssh_allowed": i(n,"local_ssh_allowed") == 1, "local_ssh_ready": i(n,"local_ssh_ready") == 1,
         "online": online, "last_seen": n["last_seen"], "os": n["os"], "version": n["version"],
         "alerted": !n["alert_at"].is_null(),
         "public_addrs": json_col(n, "public_addrs"), "tags": json_col(n, "tags"),
@@ -176,7 +177,7 @@ pub async fn list_nodes(State(app): State<App>, headers: HeaderMap, Path(org): P
     let c = ctx(&app, &headers).await?;
     let a = org_access(&app, &c, &org, None).await?;
     sweep_expired(&app).await?;
-    let rows = all(&app.pool, "SELECT * FROM nodes WHERE org_id = ? AND (? OR owner_user_id = ? OR id IN (SELECT device_id FROM member_device_reads WHERE org_id=? AND user_id=?)) ORDER BY created_at", p![&org, NETWORK.contains(&a.role.as_str()) as i64, s(&a.user,"id"), &org, s(&a.user,"id")]).await?;
+    let rows = all(&app.pool, "SELECT nodes.*, EXISTS (SELECT 1 FROM member_local_ssh_grants g WHERE g.org_id=nodes.org_id AND g.device_id=nodes.id AND g.user_id=?) AS local_ssh_allowed FROM nodes WHERE org_id = ? AND (? OR owner_user_id = ? OR id IN (SELECT device_id FROM member_device_reads WHERE org_id=? AND user_id=?)) ORDER BY created_at", p![s(&a.user,"id"), &org, NETWORK.contains(&a.role.as_str()) as i64, s(&a.user,"id"), &org, s(&a.user,"id")]).await?;
     ok(json!({ "nodes": rows.iter().map(node_view).collect::<Vec<_>>() }))
 }
 

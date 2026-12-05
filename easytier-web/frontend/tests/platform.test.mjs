@@ -660,6 +660,71 @@ test('a user adds a WireGuard terminal and receives a scannable config', async (
     assert.equal(updated.nodes.find(n => n.name === 'wg-edge').wg_port, 51900);
 });
 
+test('member local SSH requires a separate group grant and a target-free confirmation', async t => {
+    const client = await browser.newPage();
+    t.after(() => client.close());
+    let role = 'admin';
+    let grant = false;
+    let ready = false;
+    const writes = [];
+    const node = { id: 'node-1', name: 'Build host', status: 'active', online: true };
+    const own = { id: 's1', org_id: 'org', device_id: node.id, user_id: 'me', mode: 'member_local', target: 'localhost', status: 'closed', exit_code: 0 };
+    await client.addInitScript(() => {
+        localStorage.setItem('ft-locale', 'en');
+        localStorage.setItem('ft-platform-token', 'browser-fixture');
+    });
+    await client.route('**/api/platform/v1/**', async route => {
+        const path = new URL(route.request().url()).pathname.split('/v1/')[1];
+        const method = route.request().method();
+        const json = value => route.fulfill({ json: value });
+        if (path === 'me') return json({ user: { id: 'me', display_name: 'Test user' }, orgs: [{ id: 'org', name: 'Org', role }] });
+        if (path.endsWith('/nodes')) return json({ nodes: [{ ...node, local_ssh_allowed: grant, local_ssh_ready: ready }] });
+        if (path.endsWith('/member-groups')) return json({ groups: [{ id: 'g', name: 'Operators' }], members: [], devices: [{ group_id: 'g', device_id: node.id, local_ssh: Number(grant) }] });
+        if (path.endsWith('/member-groups/g/local-ssh/node-1')) {
+            writes.push(method);
+            grant = method === 'PUT';
+            return json({ ok: true });
+        }
+        if (path.endsWith('/ssh-sessions')) {
+            if (method === 'POST') { writes.push(route.request().postDataJSON()); return json(own); }
+            return json({ sessions: [own, { ...own, id: 's2', user_id: 'other' }, { ...own, id: 's3', mode: 'manager' }] });
+        }
+        if (path.endsWith('/ssh-sessions/s1')) return json({ session: own, output: [], input: [] });
+        return json({ members: [], invitations: [], networks: [], terminals: [], assets: [] });
+    });
+    const visit = async path => { await client.goto(`${base}/#/p/${path}`); await client.reload(); };
+    await visit('members');
+    const toggle = client.getByRole('checkbox', { name: /Allow local SSH/ });
+    await toggle.waitFor();
+    assert.equal(await toggle.isChecked(), false);
+    await toggle.click();
+    await client.getByRole('checkbox', { name: /Allow local SSH/, checked: true }).waitFor();
+    await toggle.click();
+    await client.getByRole('checkbox', { name: /Allow local SSH/, checked: false }).waitFor();
+    assert.deepEqual(writes, ['PUT', 'DELETE']);
+    role = 'member';
+    await visit('devices/node/node-1');
+    await client.getByRole('heading', { name: node.name }).waitFor();
+    const connect = client.getByRole('link', { name: 'Connect to device via SSH' });
+    assert.equal(await connect.count(), 0);
+    grant = true;
+    await client.reload();
+    await client.getByRole('heading', { name: node.name }).waitFor();
+    assert.equal(await connect.count(), 0);
+    ready = true;
+    await client.reload();
+    await connect.click();
+    const dialog = client.getByRole('dialog');
+    await dialog.getByText(/recorded SSH session on Build host/).waitFor();
+    assert.equal(await dialog.locator('input, select, textarea').count(), 0);
+    assert.equal(await client.getByTestId('ssh-add').count(), 0);
+    assert.equal(await client.getByTestId('ssh-row').count(), 1);
+    assert.equal(await client.getByTestId('ssh-delete').count(), 0);
+    await dialog.getByTestId('ssh-local-create').click();
+    await client.getByTestId('ssh-terminal').waitFor();
+    assert.deepEqual(writes[2], { mode: 'member_local', device_id: node.id });
+});
+
 test('an admin runs a browser SSH session and reads its recording', async () => {
     const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
     const call = async (method, path, body) => {

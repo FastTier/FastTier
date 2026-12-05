@@ -115,9 +115,13 @@ impl ControlClient {
     /// `since` makes the server answer `changed: false` when nothing moved.
     /// A non-zero `wait` turns the call into a long-poll of up to that many seconds.
     pub async fn map(&self, since: Option<u64>, wait: u64) -> Result<MapResponse> {
+        self.map_with_local_ssh(since, wait, false).await
+    }
+
+    pub(crate) async fn map_with_local_ssh(&self, since: Option<u64>, wait: u64, ready: bool) -> Result<MapResponse> {
         let path = match since {
-            Some(since) if since > 0 => format!("/control/v2/map?since={since}&wait={wait}"),
-            _ => "/control/v2/map".to_string(),
+            Some(since) if since > 0 => format!("/control/v2/map?since={since}&wait={wait}&local_ssh_ready={ready}"),
+            _ => format!("/control/v2/map?local_ssh_ready={ready}"),
         };
         self.send::<(), _>(reqwest::Method::GET, &path, None, Duration::from_secs(wait + 20)).await
     }

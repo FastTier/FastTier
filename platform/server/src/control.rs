@@ -665,14 +665,15 @@ pub async fn map(State(app): State<App>, headers: HeaderMap, Query(q): Query<Has
             _ => Value::Null,
         };
         // Pending SSH sessions stay here until the node produces its first output.
-        response["ssh"] = json!(
-            all(
+        let requests = all(
                 &app.pool,
-                "SELECT id, target, title FROM ssh_sessions WHERE device_id = ? AND status = 'pending' ORDER BY created_at",
-                p![s(d, "id")],
+                "SELECT id, target, title, mode FROM ssh_sessions WHERE device_id = ? AND status = 'pending' AND (mode='manager' OR (? AND id IN (SELECT id FROM authorized_local_ssh_sessions))) ORDER BY created_at",
+                p![s(d, "id"), (q.get("local_ssh_ready").map(String::as_str) == Some("true")) as i64],
             )
-            .await?
-        );
+            .await?;
+        response["ssh"] = json!(requests.into_iter().map(|r| if r["mode"] == "member_local" {
+            json!({"id": r["id"], "mode": "member_local", "title": r["title"]})
+        } else { json!({"id": r["id"], "target": r["target"], "title": r["title"]}) }).collect::<Vec<_>>());
     }
     ok(response)
 }
@@ -706,6 +707,8 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
             }
             let mut sets = vec!["last_seen = ?"];
             let mut values: Vec<P> = vec![now().into()];
+            sets.push("local_ssh_ready = ?");
+            values.push(i64::from(b["local_ssh_ready"].as_bool() == Some(true)).into());
             if let Some(load) = b["load"].as_f64().filter(|l| (0.0..=1.0).contains(l)) {
                 sets.push("load = ?");
                 values.push(load.into());

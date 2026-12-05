@@ -185,12 +185,17 @@ pub struct MapResponse {
     pub ssh: Vec<SshRequest>,
 }
 
-/// One browser SSH session a manager opened on this node.
+fn admin_ssh_mode() -> String { "manager".into() }
+
+/// One browser SSH session the platform queued for this node.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct SshRequest {
     pub id: String,
-    /// `[user@]host[:port]`.
-    pub target: String,
+    #[serde(default = "admin_ssh_mode")]
+    pub mode: String,
+    /// Required only for legacy administrator sessions.
+    #[serde(default)]
+    pub target: Option<String>,
     #[serde(default)]
     pub title: String,
 }
@@ -245,6 +250,8 @@ pub struct RouteReceipt {
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Report {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_ssh_ready: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub route_receipts: Vec<RouteReceipt>,
     #[serde(skip_serializing_if = "Option::is_none")]

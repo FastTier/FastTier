@@ -191,9 +191,9 @@ watch([() => currentOrg.value?.id, () => selected.value?.id], async ([org, devic
                     </dd>
                 </template>
             </dl>
-            <RouterLink v-if="selected.kind === 'node' && selected.online && selected.status === 'active' && can.network()"
+            <RouterLink v-if="selected.kind === 'node' && selected.online && selected.status === 'active' && (can.network() || (selected.local_ssh_allowed === true && selected.local_ssh_ready === true))"
                 :to="{ name: 'p-ssh', query: { device: selected.id, org: currentOrg.id } }">
-                {{ tr('ssh.new') }}
+                {{ tr(can.network() ? 'ssh.new' : 'ssh.local') }}
             </RouterLink>
             <DirectoryBrowse v-if="selected.kind === 'node' && selected.status === 'active' && can.manage()" :key="`${currentOrg.id}:${selected.id}`" :org="currentOrg.id" :node="selected.id" />
             <RouterLink :to="{ name: 'p-files', query: { device: `${selected.kind}:${selected.id}`, org: currentOrg.id } }">{{ tr('files.drop') }}</RouterLink>

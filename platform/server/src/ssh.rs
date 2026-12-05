@@ -36,7 +36,7 @@ fn session_view(row: &Value) -> Value {
         "id": row["id"], "org_id": row["org_id"], "device_id": row["device_id"],
         "device_name": row["device_name"],
         "user_id": row["user_id"], "user": user,
-        "target": row["target"], "title": row["title"], "status": row["status"],
+        "mode": row["mode"], "target": row["target"], "title": row["title"], "status": row["status"],
         "exit_code": row["exit_code"],
         "output_bytes": row["output_bytes"], "input_bytes": row["input_bytes"],
         "created_at": row["created_at"], "opened_at": row["opened_at"], "closed_at": row["closed_at"],
@@ -55,8 +55,17 @@ async fn find_session(app: &App, org_id: &str, id: &str) -> Res<Value> {
     .ok_or_else(|| not_found("session_not_found"))
 }
 
+async fn visible_session(app: &App, a: &crate::access::Access, id: &str) -> Res<Value> {
+    let row = find_session(app, s(&a.org, "id"), id).await?;
+    if !NETWORK.contains(&a.role.as_str()) && (row["user_id"] != a.user["id"] || first(&app.pool,
+        "SELECT id FROM authorized_local_ssh_sessions WHERE id=?", p![id]).await?.is_none()) {
+        return Err(not_found("session_not_found"));
+    }
+    Ok(row)
+}
+
 async fn find_device_session(app: &App, device_id: &str, id: &str) -> Res<Value> {
-    first(&app.pool, "SELECT * FROM ssh_sessions WHERE id = ? AND device_id = ?", p![id, device_id])
+    first(&app.pool, "SELECT * FROM ssh_sessions WHERE id = ? AND device_id = ? AND (mode='manager' OR status='closed' OR id IN (SELECT id FROM authorized_local_ssh_sessions))", p![id, device_id])
         .await?
         .ok_or_else(|| not_found("session_not_found"))
 }
@@ -130,12 +139,12 @@ async fn append(app: &App, session: &Value, direction: &str, data: &str, size: u
     .await?
     .map(|row| i(&row, "next"))
     .unwrap_or(1);
-    run(
+    let inserted = run(
         &app.pool,
-        "INSERT INTO ssh_chunks (session_id, direction, seq, data, created_at) VALUES (?,?,?,?,?)",
-        p![id, direction, seq, data, now()],
-    )
-    .await?;
+        "INSERT INTO ssh_chunks (session_id, direction, seq, data, created_at) SELECT ?,?,?,?,? FROM ssh_sessions WHERE id=? AND status<>'closed' AND (mode='manager' OR (claimed=1 AND id IN (SELECT id FROM authorized_local_ssh_sessions)))",
+        p![id, direction, seq, data, now(), id],
+    ).await?;
+    if inserted == 0 { return Err(conflict("session_closed")); }
     run(
         &app.pool,
         &format!("UPDATE ssh_sessions SET {bytes_key} = {bytes_key} + ? WHERE id = ?"),
@@ -147,11 +156,20 @@ async fn append(app: &App, session: &Value, direction: &str, data: &str, size: u
 
 pub async fn start(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>, bytes: Bytes) -> Out {
     let c = ctx(&app, &headers).await?;
-    let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
-    let org_id = s(&a.org, "id").to_string();
     let b = body(&bytes);
+    let local = b["mode"] == "member_local";
+    let a = org_access(&app, &c, &org, if local { None } else { Some(NETWORK) }).await?;
+    let org_id = s(&a.org, "id").to_string();
     let device_id = str_req(&b, "device_id", 64)?;
-    let target = target_of(&b)?;
+    let mode = if local { "member_local" } else { "manager" };
+    let target = if local {
+        if b.as_object().unwrap().keys().any(|k| k != "mode" && k != "device_id") { return Err(bad("invalid_local_ssh_request")); }
+        if first(&app.pool, "SELECT 1 FROM member_local_ssh_grants WHERE org_id=? AND device_id=? AND user_id=?", p![&org_id, &device_id, s(&a.user,"id")]).await?.is_none() { return Err(forbidden("local_ssh_forbidden")); }
+        "127.0.0.1".into()
+    } else {
+        if b.get("mode").is_some() && b["mode"] != "manager" { return Err(bad("invalid_ssh_mode")); }
+        target_of(&b)?
+    };
     let title = str_opt(&b, "title", 100)?.unwrap_or_default();
     let Some(node) = first(&app.pool, "SELECT * FROM nodes WHERE id = ? AND org_id = ?", p![&device_id, &org_id]).await? else {
         return Err(not_found("node_not_found"));
@@ -159,13 +177,14 @@ pub async fn start(State(app): State<App>, headers: HeaderMap, Path(org): Path<S
     if s(&node, "status") != "active" || !is_online(&node) {
         return Err(conflict("device_offline"));
     }
+    if local && i(&node, "local_ssh_ready") != 1 { return Err(conflict("local_ssh_unavailable")); }
     let id = uuid();
-    run(
+    let inserted = run(
         &app.pool,
-        "INSERT INTO ssh_sessions (id, org_id, device_id, user_id, target, title, status, created_at) VALUES (?,?,?,?,?,?, 'pending', ?)",
-        p![&id, &org_id, &device_id, s(&a.user, "id"), &target, &title, now()],
-    )
-    .await?;
+        "INSERT INTO ssh_sessions (id, org_id, device_id, user_id, target, title, status, created_at, mode) SELECT ?,?,?,?,?,?, 'pending', ?,? WHERE ?='manager' OR EXISTS (SELECT 1 FROM ready_local_ssh_grants WHERE org_id=? AND device_id=? AND user_id=?)",
+        p![&id, &org_id, &device_id, s(&a.user, "id"), &target, &title, now(), mode, mode, &org_id, &device_id, s(&a.user,"id")],
+    ).await?;
+    if inserted == 0 { return Err(forbidden("local_ssh_forbidden")); }
     bump(&app, &org_id).await?;
     audit(&app, Some(&org_id), Some(s(&a.user, "id")), "ssh.session.start", "ssh_session", &id, json!({ "device_id": device_id, "target": target })).await?;
     let row = find_session(&app, &org_id, &id).await?;
@@ -174,13 +193,13 @@ pub async fn start(State(app): State<App>, headers: HeaderMap, Path(org): Path<S
 
 pub async fn list(State(app): State<App>, headers: HeaderMap, Path(org): Path<String>) -> Out {
     let c = ctx(&app, &headers).await?;
-    let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
+    let a = org_access(&app, &c, &org, None).await?;
     let rows = all(
         &app.pool,
         "SELECT x.*, n.name AS device_name, u.display_name AS user_display_name, u.email AS user_email, u.username AS user_username \
          FROM ssh_sessions x LEFT JOIN nodes n ON n.id = x.device_id LEFT JOIN users u ON u.id = x.user_id \
-         WHERE x.org_id = ? ORDER BY x.created_at DESC LIMIT 200",
-        p![s(&a.org, "id")],
+         WHERE x.org_id = ? AND (? OR (x.user_id=? AND x.id IN (SELECT id FROM authorized_local_ssh_sessions))) ORDER BY x.created_at DESC LIMIT 200",
+        p![s(&a.org, "id"), NETWORK.contains(&a.role.as_str()) as i64, s(&a.user,"id")],
     )
     .await?;
     ok(json!({ "sessions": rows.iter().map(session_view).collect::<Vec<_>>() }))
@@ -193,16 +212,16 @@ pub async fn get_one(
     Query(q): Query<HashMap<String, String>>,
 ) -> Out {
     let c = ctx(&app, &headers).await?;
-    let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
-    let session = find_session(&app, &s(&a.org, "id"), &id).await?;
+    let a = org_access(&app, &c, &org, None).await?;
+    let session = visible_session(&app, &a, &id).await?;
     let cursor = |key: &str| q.get(key).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0).max(0);
     let mut streams = Vec::with_capacity(2);
     for (direction, key) in [("output", "after_output"), ("input", "after_input")] {
         streams.push(
             all(
                 &app.pool,
-                "SELECT seq, data FROM ssh_chunks WHERE session_id = ? AND direction = ? AND seq > ? ORDER BY seq LIMIT ?",
-                p![&id, direction, cursor(key), READ_LIMIT],
+                "SELECT seq, data FROM ssh_chunks WHERE session_id = ? AND direction = ? AND seq > ? AND (? OR session_id IN (SELECT id FROM authorized_local_ssh_sessions)) ORDER BY seq LIMIT ?",
+                p![&id, direction, cursor(key), NETWORK.contains(&a.role.as_str()) as i64, READ_LIMIT],
             )
             .await?,
         );
@@ -212,8 +231,8 @@ pub async fn get_one(
 
 pub async fn input(State(app): State<App>, headers: HeaderMap, Path((org, id)): Path<(String, String)>, bytes: Bytes) -> Out {
     let c = ctx(&app, &headers).await?;
-    let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
-    let session = find_session(&app, &s(&a.org, "id"), &id).await?;
+    let a = org_access(&app, &c, &org, None).await?;
+    let session = visible_session(&app, &a, &id).await?;
     if s(&session, "status") != "open" {
         return Err(conflict("session_not_open"));
     }
@@ -225,9 +244,9 @@ pub async fn input(State(app): State<App>, headers: HeaderMap, Path((org, id)): 
 
 pub async fn close(State(app): State<App>, headers: HeaderMap, Path((org, id)): Path<(String, String)>) -> Out {
     let c = ctx(&app, &headers).await?;
-    let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
+    let a = org_access(&app, &c, &org, None).await?;
     let org_id = s(&a.org, "id").to_string();
-    let session = find_session(&app, &org_id, &id).await?;
+    let session = visible_session(&app, &a, &id).await?;
     if s(&session, "status") != "closed" {
         run(&app.pool, "UPDATE ssh_sessions SET status = 'closed', closed_at = ? WHERE id = ?", p![now(), &id]).await?;
         audit(&app, Some(&org_id), Some(s(&a.user, "id")), "ssh.session.close", "ssh_session", &id, json!({})).await?;
@@ -258,6 +277,7 @@ pub async fn device_output(State(app): State<App>, headers: HeaderMap, Path(id):
     if s(&session, "status") == "closed" {
         return Err(conflict("session_closed"));
     }
+    if session["mode"] == "member_local" && i(&session,"claimed") != 1 { return Err(conflict("session_not_claimed")); }
     let b = body(&bytes);
     let final_chunk = b["final"].as_bool().unwrap_or(false);
     let (data, size) = chunk_of(&b, false)?;
@@ -300,6 +320,7 @@ pub async fn device_input(
     if device.kind != "node" {
         return Err(forbidden("nodes_only"));
     }
+    run(&app.pool, "UPDATE ssh_sessions SET claimed=1 WHERE id=? AND device_id=? AND claimed=0 AND status='pending' AND id IN (SELECT id FROM authorized_local_ssh_sessions)", p![&id,s(&device.row,"id")]).await?;
     let session = find_device_session(&app, s(&device.row, "id"), &id).await?;
     let after = q.get("after").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0).max(0);
     let chunks = all(

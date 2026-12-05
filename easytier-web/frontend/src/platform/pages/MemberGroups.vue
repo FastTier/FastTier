@@ -34,7 +34,10 @@ function remove() {
     const org = props.org;
     confirmDelete(data.value.groups.find(g => g.id === id)!.name, () => change(() => api.removeMemberGroup(org,id)));
 }
-function toggle(kind: 'members'|'devices', id: string, event: Event) {
+function binding(device: string) {
+    return data.value.devices.find(x => x.group_id === selected.value && x.device_id === device);
+}
+function toggle(kind: 'members'|'devices'|'local-ssh', id: string, event: Event) {
     const add = (event.target as HTMLInputElement).checked;
     (event.target as HTMLInputElement).checked = !add;
     void change(() => api.bindMemberGroup(props.org,selected.value,kind,id,add));
@@ -57,7 +60,10 @@ onMounted(() => load().catch(e => notify.fail(e)));
         <label v-for="m in members" :key="m.id"><input type="checkbox" :checked="data.members.some(x => x.group_id === selected && x.user_id === m.id)" @change="toggle('members', m.id, $event)" />{{ m.display_name || m.email || m.username || m.id }}</label>
       </fieldset>
       <fieldset :disabled="busy"><legend>{{ text('允许查看的设备','Devices members can view') }}</legend>
-        <label v-for="n in nodes" :key="n.id"><input type="checkbox" :checked="data.devices.some(x => x.group_id === selected && x.device_id === n.id)" @change="toggle('devices', n.id, $event)" />{{ n.name }}</label>
+        <div v-for="n in nodes" :key="n.id">
+          <label><input type="checkbox" :checked="!!binding(n.id)" @change="toggle('devices', n.id, $event)" />{{ n.name }}</label>
+          <label v-if="binding(n.id)"><input type="checkbox" :checked="!!binding(n.id)?.local_ssh" @change="toggle('local-ssh', n.id, $event)" />{{ text('允许本机 SSH','Allow local SSH') }} · {{ n.name }}</label>
+        </div>
       </fieldset>
     </template>
   </section>

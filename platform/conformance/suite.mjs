@@ -94,6 +94,8 @@ describe("organizations, members and invitations", () => {
   it("creates an organization owned by the creator", async () => {
     const org = await ok("POST", "/orgs", { token: state.admin, body: { name: "Acme", slug: "acme" } }, 201);
     state.org = org.id;
+    const audit = await ok('GET', `/orgs/${org.id}/audit`, { token: state.admin });
+    assert.ok(audit.logs.some(log => log.action === 'org.create'));
     assert.equal(org.hidden, false);
     await fails("POST", "/orgs", { token: state.admin, body: { name: "Dup", slug: "acme" } }, 409, "slug_taken");
     await fails("POST", "/orgs", { token: state.admin, body: { name: "Bad", slug: "Not Valid" } }, 400, "invalid_slug");
@@ -1206,6 +1208,51 @@ describe("browser ssh", () => {
     await fails("POST", base(), { token: state.carol, body: { device_id: state.nodeA.device_id, target: "root@host" } }, 404, "org_not_found");
     await fails("POST", base(), { token: state.nodeA.device_token, body: { device_id: state.nodeA.device_id, target: "root@host" } }, 401);
     await fails("GET", base(), {}, 401);
+  });
+
+  it("binds member SSH sessions to the grantee and closes them on last-grant revocation", async () => {
+    const reader = await ok('POST', '/auth/login', { body: { identifier: 'dave', password: 'dave-password-1' } });
+    const member = { token: reader.token };
+    const manager = { token: state.admin };
+    const node = { token: state.nodeA.device_token };
+    const device_id = state.nodeA.device_id;
+    const body = { mode: 'member_local', device_id };
+    const groups = `/orgs/${state.org}/member-groups`;
+    const start = () => ok('POST', base(), { ...member, body }, 201);
+    const group = await ok('POST', groups, { ...manager, body: { name: 'Local SSH operators' } }, 201);
+    const binding = `${groups}/${group.id}`;
+    await ok('PUT', `${binding}/members/${reader.user.id}`, manager);
+    await ok('PUT', `${binding}/devices/${device_id}`, manager);
+    await fails('POST', base(), { ...member, body }, 403);
+    await ok('PUT', `${binding}/local-ssh/${device_id}`, manager);
+    await fails('POST', base(), { ...member, body }, 409, 'local_ssh_unavailable');
+    await ok('POST', '/control/v2/report', { ...node, body: { local_ssh_ready: true } });
+    await fails('POST', base(), { ...member, body: { ...body, target: 'other-host' } }, 400);
+    await fails('POST', base(), { ...member, body: { ...body, device_id: state.nodeB.device_id } }, 403);
+    const active = await start();
+    const queued = await start();
+    assert.equal(active.user_id, reader.user.id);
+    assert.equal(active.device_id, device_id);
+    assert.equal(active.mode, 'member_local');
+    assert.ok(!(await ok('GET', '/control/v2/map', node)).ssh.some(s => s.id === active.id));
+    const work = (await ok('GET', '/control/v2/map?local_ssh_ready=true', node)).ssh.find(s => s.id === active.id);
+    assert.equal(work?.mode, 'member_local');
+    assert.equal(work.target, undefined);
+    const ctl = `/control/v2/ssh-sessions/${active.id}`;
+    await fails('POST', `${ctl}/output`, { ...node, body: { data: enc('early') } }, 409);
+    await ok('GET', `${ctl}/input`, node);
+    await ok('POST', `${ctl}/output`, { ...node, body: { data: enc('hello') } });
+    await ok('POST', `${base()}/${active.id}/input`, { ...member, body: { data: enc('hello') } });
+    assert.equal((await ok('GET', `${ctl}/input`, node)).input.length, 1);
+    await ok('DELETE', `${binding}/local-ssh/${device_id}`, manager);
+    for (const s of [active, queued]) {
+      assert.deepEqual(await ok('GET', `/control/v2/ssh-sessions/${s.id}/input`, node), { status: 'closed', input: [] });
+      await fails('GET', `${base()}/${s.id}`, member, 404);
+    }
+    await ok('PUT', `${binding}/local-ssh/${device_id}`, manager);
+    assert.ok(!(await ok('GET', '/control/v2/map?local_ssh_ready=true', node)).ssh.some(s => [active.id, queued.id].includes(s.id)));
+    await ok('DELETE', binding, manager);
+    await ok('POST', '/control/v2/report', { ...node, body: { local_ssh_ready: false } });
   });
 
   it("queues a session for one node and lists it", async () => {
@@ -2950,7 +2997,7 @@ describe("audit log and cleanup", () => {
   it("records administrative actions for admins and auditors only", async () => {
     const logs = await ok("GET", `/orgs/${state.org}/audit?limit=200`, { token: state.admin });
     const actions = logs.logs.map((l) => l.action);
-    for (const expected of ["org.create", "network.create", "acl.update", "device.enroll", "node.approve", "device.replace"]) {
+    for (const expected of ["network.create", "acl.update", "device.enroll", "node.approve", "device.replace"]) {
       assert.ok(actions.includes(expected), `missing ${expected} in ${actions.join(",")}`);
     }
     await fails("GET", `/orgs/${state.org}/audit`, { token: state.bob }, 403);
