@@ -4162,7 +4162,7 @@ export function createApp(deps: Deps) {
 
   /** A WireGuard client config for a terminal, or null while no suitable node can serve it. */
   async function renderWgConfig(terminal: any, privateKey: string): Promise<string | null> {
-    const nodeId = await scheduleTerminal(terminal);
+    const nodeId = await scheduleTerminal(terminal, "wireguard");
     if (!nodeId) return null;
     const node = await one<any>(db, "SELECT public_key, public_addrs, wg_port FROM nodes WHERE id = ?", nodeId);
     if (!node?.public_key) return null;
@@ -4223,11 +4223,15 @@ export function createApp(deps: Deps) {
     throw new HttpError(401, "unauthorized");
   }
 
-  async function scheduleTerminal(terminal: any): Promise<string | null> {
+  async function scheduleTerminal(terminal: any, mode: "general" | "wireguard" = "general"): Promise<string | null> {
+    const wgFilter = ` AND n.allow_terminal = 1 AND trim(n.public_key) <> ''
+      AND EXISTS (SELECT 1 FROM terminal_networks WHERE terminal_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM terminal_networks t WHERE t.terminal_id = ?
+        AND NOT EXISTS (SELECT 1 FROM node_networks m WHERE m.node_id = n.id AND m.network_id = t.network_id))`;
     const nodes = await many<any>(
       db,
-      "SELECT n.*, (SELECT COUNT(*) FROM terminals t WHERE t.node_id = n.id) AS terminals FROM nodes n WHERE n.org_id = ? AND n.status = 'active' AND (n.expires_at IS NULL OR n.expires_at > ?)",
-      terminal.org_id, now(),
+      "SELECT n.*, (SELECT COUNT(*) FROM terminals t WHERE t.node_id = n.id) AS terminals FROM nodes n WHERE n.org_id = ? AND n.status = 'active' AND (n.expires_at IS NULL OR n.expires_at > ?)" + (mode === "wireguard" ? wgFilter : ""),
+      terminal.org_id, now(), ...(mode === "wireguard" ? [terminal.id, terminal.id] : []),
     );
     if (terminal.node_id) {
       const current = nodes.find((n) => n.id === terminal.node_id);

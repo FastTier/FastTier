@@ -133,6 +133,7 @@
       "post": {
         "summary": "Render a WireGuard client configuration for a terminal",
         "operationId": "wgConfig",
+        "description": "Enrollment and re-rendering require an online active node that accepts terminals, has a WireGuard public key and belongs to every network in the configuration. Existing assignments are checked again. Enrollment returns a null wg_config when no gateway qualifies.",
         "requestBody": {
           "required": true,
           "content": {
@@ -144,7 +145,7 @@
         "responses": {
           "200": { "description": "The rendered config", "content": { "application/json": { "schema": { "type": "object", "properties": { "config": { "type": "string" } }, "required": ["config"] } } } },
           "403": { "$ref": "#/components/responses/Error" },
-          "409": { "$ref": "#/components/responses/Error", "description": "No node is online to serve the terminal." }
+          "409": { "$ref": "#/components/responses/Error", "description": "no_node_available: no eligible WireGuard gateway can serve the terminal." }
         }
       }
     },

@@ -1003,7 +1003,7 @@ describe("wireguard terminals", () => {
 
   it("generates a keypair and a ready-to-use client config", async () => {
     await ok("PATCH", `/orgs/${state.org}`, { token: state.admin, body: { max_terminals_per_user: 3 } });
-    await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: { public_key: ALICE_PUBLIC, wg_port: 51999, public_addrs: ["udp://203.0.113.5:11010"] } });
+    await ok("POST", "/control/v2/report", { token: state.nodeA.device_token, body: { load: 0.9, public_key: ALICE_PUBLIC, wg_port: 51999, public_addrs: ["udp://203.0.113.5:11010"] } });
     const nodes = await ok("GET", `/orgs/${state.org}/nodes`, { token: state.bob });
     assert.equal(nodes.nodes.find((n) => n.name === "node-a").wg_port, 51999);
 
@@ -1037,6 +1037,27 @@ describe("wireguard terminals", () => {
     await fails("POST", "/control/v2/wg-config", { token: state.wg.device_token, body: { private_key: "d0DFdQbiNCTe9ioMNx88ozOr6LBJ0F8vkQ/+iRFw4Vg=" } }, 400, "key_mismatch");
     await fails("POST", "/control/v2/wg-config", { token: state.nodeA.device_token, body: { private_key: state.wg.wg_private_key } }, 403, "terminals_only");
     await fails("POST", "/control/v2/wg-config", { body: { private_key: state.wg.wg_private_key } }, 401);
+  });
+
+  it("rechecks the assigned gateway's terminal policy and network membership", async () => {
+    const node = `/orgs/${state.org}/nodes/${state.nodeA.device_id}`;
+    const request = { token: state.wg.device_token, body: { private_key: state.wg.wg_private_key } };
+    const config = () => ok("POST", "/control/v2/wg-config", request);
+    const unavailable = () => fails("POST", "/control/v2/wg-config", request, 409, "no_node_available");
+    await ok("PATCH", node, { token: state.admin, body: { allow_terminal: false } });
+    try {
+      await unavailable(); // node B is online and a member, but has no key
+    } finally {
+      await ok("PATCH", node, { token: state.admin, body: { allow_terminal: true } });
+    }
+    assert.equal(keyLine((await config()).config, "PublicKey"), ALICE_PUBLIC);
+    await ok("DELETE", `/control/v2/networks/${state.net}/leave`, { token: state.nodeA.device_token });
+    try {
+      await unavailable();
+    } finally {
+      await ok("POST", `/control/v2/networks/${state.net}/join`, { token: state.nodeA.device_token, body: { ip: "10.144.0.1" } }, 201);
+    }
+    assert.equal(keyLine((await config()).config, "PublicKey"), ALICE_PUBLIC);
   });
 
   it("follows the node when its WireGuard port changes", async () => {

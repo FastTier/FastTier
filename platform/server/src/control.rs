@@ -297,7 +297,7 @@ fn uri_fragment(text: &str) -> String {
 
 /// A WireGuard client config for a terminal, or `None` while no suitable node can serve it.
 async fn render_wg_config(app: &App, terminal: &Value, private_key: &str) -> Res<Option<String>> {
-    let Some(node_id) = schedule_terminal(app, terminal).await? else { return Ok(None) };
+    let Some(node_id) = schedule_terminal_for(app, terminal, true).await? else { return Ok(None) };
     let Some(node) = first(&app.pool, "SELECT public_key, public_addrs, wg_port FROM nodes WHERE id = ?", p![&node_id]).await? else { return Ok(None) };
     if s(&node, "public_key").is_empty() {
         return Ok(None);
@@ -492,12 +492,20 @@ fn ensure_key_alive(row: &Value) -> Res<()> {
 }
 
 async fn schedule_terminal(app: &App, terminal: &Value) -> Res<Option<String>> {
-    let nodes = all(
-        &app.pool,
-        "SELECT n.*, (SELECT COUNT(*) FROM terminals t WHERE t.node_id = n.id) AS terminals FROM nodes n WHERE n.org_id = ? AND n.status = 'active' AND (n.expires_at IS NULL OR n.expires_at > ?)",
-        p![s(terminal, "org_id"), now()],
-    )
-    .await?;
+    schedule_terminal_for(app, terminal, false).await
+}
+
+async fn schedule_terminal_for(app: &App, terminal: &Value, wireguard: bool) -> Res<Option<String>> {
+    let mut sql = String::from("SELECT n.*, (SELECT COUNT(*) FROM terminals t WHERE t.node_id = n.id) AS terminals FROM nodes n WHERE n.org_id = ? AND n.status = 'active' AND (n.expires_at IS NULL OR n.expires_at > ?)");
+    let mut params = p![s(terminal, "org_id"), now()];
+    if wireguard {
+        sql.push_str(" AND n.allow_terminal = 1 AND trim(n.public_key) <> ''
+            AND EXISTS (SELECT 1 FROM terminal_networks WHERE terminal_id = ?)
+            AND NOT EXISTS (SELECT 1 FROM terminal_networks t WHERE t.terminal_id = ?
+                AND NOT EXISTS (SELECT 1 FROM node_networks m WHERE m.node_id = n.id AND m.network_id = t.network_id))");
+        params.extend(p![s(terminal, "id"), s(terminal, "id")]);
+    }
+    let nodes = all(&app.pool, &sql, params).await?;
     let current = terminal["node_id"].as_str();
     if let Some(current) = current {
         if nodes.iter().any(|n| s(n, "id") == current && is_online(n)) {
