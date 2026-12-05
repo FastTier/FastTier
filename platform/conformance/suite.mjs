@@ -785,8 +785,7 @@ describe("nodes: join keys, map, routes", () => {
     await fails("POST", path, { token, body: { ...body, mac: "bad" } }, 400, "invalid_mac");
     await fails("GET", path, { token: state.carol }, 404, "org_not_found");
     await fails("POST", path, { token: state.carol, body }, 404, "org_not_found");
-    const invite = await ok("POST", `/orgs/${state.org}/invitations`, { token: state.admin, body: { kind: "code", max_uses: 1 } }, 201);
-    const reader = await ok("POST", "/auth/register", { body: { username: "lan-reader", password: "lan-reader-password", invite_code: invite.code } }, 201);
+    const reader = await ok("POST", "/auth/login", { body: { identifier: "dave", password: "dave-password-1" } });
     await fails("POST", path, { token: reader.token, body }, 403, "forbidden");
     const asset = await ok("POST", path, { token, body }, 201);
     assert.equal(asset.mac, "02:aa:bb:cc:00:01");
@@ -795,7 +794,6 @@ describe("nodes: join keys, map, routes", () => {
     assert.deepEqual((await ok("GET", path, { token: reader.token })).assets, [asset]);
     await fails("DELETE", `${path}/${asset.id}`, { token: reader.token }, 403, "forbidden");
     await fails("DELETE", `${path}/${asset.id}`, { token: state.carol }, 404, "org_not_found");
-    await ok("DELETE", `/orgs/${state.org}/members/${reader.user.id}`, { token: state.admin });
     await ok("DELETE", `${path}/${asset.id}`, { token });
     assert.deepEqual((await ok("GET", path, { token })).assets, []);
   });
