@@ -407,12 +407,17 @@ test('an admin saves node settings as a template and applies it to every node', 
     await dialog.locator('[data-testid=template-save]').click();
     const row = page.locator('[data-template="Office floor"]');
     await row.waitFor();
+    const fleet = (await call('GET', `/orgs/${org}/nodes`)).nodes;
+    assert.ok(fleet.some(node => node.name === 'floor-node'));
     await row.locator('[data-testid=apply-template]').click();
-    await page.getByText('Applied to 1 nodes').waitFor();
+    await page.getByText(`Applied to ${fleet.length} nodes`, { exact: true }).waitFor();
     await shot('nodes-templates');
 
-    const node = (await call('GET', `/orgs/${org}/nodes`)).nodes.find((row) => row.name === 'floor-node');
-    assert.deepEqual([node.max_terminals, node.tags], [2, ['office', 'floor']]);
+    const updated = (await call('GET', `/orgs/${org}/nodes`)).nodes;
+    for (const { id } of fleet) {
+        const node = updated.find(item => item.id === id);
+        assert.deepEqual([node?.max_terminals, node?.tags], [2, ['office', 'floor']]);
+    }
 });
 
 test('an admin remaps an overlapping subnet onto a translated range', async () => {
