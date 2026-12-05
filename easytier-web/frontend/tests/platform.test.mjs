@@ -435,6 +435,14 @@ test('an admin remaps an overlapping subnet onto a translated range', async () =
 
     const route = (await call(`/orgs/${org}/networks/${network.id}/routes`)).routes.find((row) => row.cidr === '192.168.70.0/24');
     assert.equal(route.mapped_cidr, '10.210.70.0/24');
+
+    await page.getByRole('tab', { name: 'Members', exact: true }).click();
+    const member = page.getByRole('row').filter({ has: page.getByRole('link', { name, exact: true }) });
+    await member.getByRole('button', { name: 'Remove from network' }).click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Remove from network' }).click();
+    await member.waitFor({ state: 'hidden' });
+    await page.getByRole('tab', { name: 'Routes' }).click();
+    await page.getByText('The entry node is not a member of this network.').waitFor();
 });
 
 test('a user drops a file for the organisation and downloads it', async () => {

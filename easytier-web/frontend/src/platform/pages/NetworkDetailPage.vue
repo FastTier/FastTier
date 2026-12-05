@@ -11,6 +11,7 @@ import TabPanel from 'primevue/tabpanel';
 import TabPanels from 'primevue/tabpanels';
 import Tabs from 'primevue/tabs';
 import Textarea from 'primevue/textarea';
+import { useConfirm } from 'primevue/useconfirm';
 import { api, type DnsRecord, type Forward, type GatewayApp, type Network, type NodeInfo, type Plugin, type Route } from '../api';
 import AppGrantsDialog from '../components/AppGrantsDialog.vue';
 import { can, currentOrg } from '../session';
@@ -21,6 +22,7 @@ const route = useRoute();
 const router = useRouter();
 const notify = useNotify();
 const confirmDelete = useConfirmDelete();
+const confirm = useConfirm();
 
 const orgId = computed(() => currentOrg.value?.id ?? '');
 const id = computed(() => String(route.params.id));
@@ -142,6 +144,23 @@ async function joinNetworkNode() {
         await load();
     } catch (error) { notify.fail(error); }
     finally { joiningNode.value = false; }
+}
+
+function removeNetworkNode(nodeId: string, name: string) {
+    const org = orgId.value;
+    const networkId = id.value;
+    confirm.require({
+        header: tr('networks.remove_node'),
+        message: tr('networks.remove_node_confirm', { name }),
+        rejectProps: { label: tr('common.cancel'), severity: 'secondary', outlined: true },
+        acceptProps: { label: tr('networks.remove_node'), severity: 'danger' },
+        accept: async () => {
+            try {
+                await api.leaveNode(org, nodeId, networkId);
+                if (orgId.value === org && id.value === networkId) await load();
+            } catch (error) { notify.fail(error); }
+        },
+    });
 }
 
 async function addRoute() {
@@ -310,11 +329,12 @@ function removeDns(record: DnsRecord) {
                     </div>
                     <div v-if="!network.members?.length" class="ft-empty">{{ tr('common.empty') }}</div>
                     <div v-else class="ft-table-wrap"><table class="ft-table">
-                        <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('networks.kind') }}</th><th>{{ tr('networks.ip') }}</th></tr></thead>
+                        <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('networks.kind') }}</th><th>{{ tr('networks.ip') }}</th><th v-if="can.network()" /></tr></thead>
                         <tbody><tr v-for="member in network.members" :key="member.id">
                             <td><RouterLink :to="{ name: 'p-device', params: { kind: member.kind, deviceId: member.id } }">{{ member.name }}</RouterLink></td>
                             <td><span class="ft-tag">{{ tr(member.kind === 'node' ? 'networks.kind_node' : 'networks.kind_terminal') }}</span></td>
                             <td class="ft-mono">{{ member.ip }}</td>
+                            <td v-if="can.network()"><Button v-if="member.kind === 'node'" text size="small" :label="tr('networks.remove_node')" @click="removeNetworkNode(member.id, member.name)" /></td>
                         </tr></tbody>
                     </table></div>
                 </TabPanel>
