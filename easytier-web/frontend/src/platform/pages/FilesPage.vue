@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import Button from 'primevue/button';
 import Select from 'primevue/select';
 import { api, type FileDrop, type Member, type NodeInfo, type TerminalInfo } from '../api';
@@ -7,6 +8,7 @@ import { currentOrg, session } from '../session';
 import { tr } from '../i18n';
 import { formatBytes, formatTime, useConfirmDelete, useNotify } from '../use';
 
+const route = useRoute();
 const notify = useNotify();
 const confirmDelete = useConfirmDelete();
 const files = ref<FileDrop[]>([]);
@@ -24,18 +26,43 @@ const targets = computed(() => [
     ...terminals.value.map(terminal => ({ value: `terminal:${terminal.id}`, label: `${terminal.name} · ${tr('files.terminal')}` })),
 ]);
 
+const deviceScope = computed(() => route.query.device !== undefined);
+const recipient = computed(() => {
+    if (!deviceScope.value) return target.value;
+    if (route.query.org !== currentOrg.value?.id || typeof route.query.device !== 'string') return '';
+    return targets.value.find(option => option.value === route.query.device && /^(node|terminal):/.test(option.value))?.value ?? '';
+});
+const visibleFiles = computed(() => deviceScope.value
+    ? files.value.filter(file => `${file.target_kind}:${file.target_id}` === recipient.value)
+    : files.value);
+
 async function load() {
     const org = currentOrg.value;
     if (!org) return;
     try {
         const [f, m, n, t] = await Promise.all([api.files(org.id), api.members(org.id), api.nodes(org.id), api.terminals(org.id)]);
+        if (currentOrg.value?.id !== org.id) return;
         files.value = f.files;
         members.value = m.members;
         nodes.value = n.nodes;
         terminals.value = t.terminals;
     } catch (error) { notify.fail(error); }
 }
-watch(() => currentOrg.value?.id, load, { immediate: true });
+const fileInput = ref<HTMLInputElement | null>(null);
+function clearSelection() {
+    chosen.value = null;
+    if (fileInput.value) fileInput.value.value = '';
+}
+
+watch(() => currentOrg.value?.id, () => {
+    files.value = [];
+    members.value = [];
+    nodes.value = [];
+    terminals.value = [];
+    target.value = 'org';
+    void load();
+}, { immediate: true });
+watch([() => currentOrg.value?.id, () => route.query.org, () => route.query.device], clearSelection);
 
 function pick(event: Event) {
     chosen.value = (event.target as HTMLInputElement).files?.[0] ?? null;
@@ -43,14 +70,15 @@ function pick(event: Event) {
 
 async function upload() {
     const org = currentOrg.value;
-    if (!org || !chosen.value) return;
+    const file = chosen.value;
+    const to = recipient.value;
+    if (!org || !file || !to || busy.value) return;
     busy.value = true;
     try {
-        await api.uploadFile(org.id, chosen.value, target.value);
+        await api.uploadFile(org.id, file, to);
+        if (currentOrg.value?.id !== org.id) return;
         notify.ok(tr('files.uploaded'));
-        chosen.value = null;
-        const input = document.querySelector('[data-testid=file-input]') as HTMLInputElement | null;
-        if (input) input.value = '';
+        if (chosen.value === file) clearSelection();
         await load();
     } catch (error) { notify.fail(error); } finally { busy.value = false; }
 }
@@ -85,22 +113,23 @@ const uploader = (file: FileDrop) => file.uploader_user_id === session.user?.id
             <div class="ft-row" style="gap: 12px; flex-wrap: wrap; align-items: flex-end">
                 <div class="ft-field" style="margin: 0">
                     <label>{{ tr('files.choose') }}</label>
-                    <input type="file" data-testid="file-input" @change="pick" />
+                    <input ref="fileInput" type="file" data-testid="file-input" @change="pick" />
                 </div>
                 <div class="ft-field" style="margin: 0; min-width: 240px">
                     <label>{{ tr('files.to') }}</label>
-                    <Select v-model="target" :options="targets" option-label="label" option-value="value" data-testid="file-target" />
+                    <Select v-if="!deviceScope" v-model="target" :options="targets" option-label="label" option-value="value" data-testid="file-target" />
+                    <span v-else data-testid="file-device-recipient">{{ targets.find(option => option.value === recipient)?.label ?? tr('devices.unavailable') }}</span>
                 </div>
-                <Button :label="tr('files.upload')" icon="pi pi-upload" :disabled="!chosen || busy" data-testid="file-upload" @click="upload" />
+                <Button :label="tr('files.upload')" icon="pi pi-upload" :disabled="!chosen || !recipient || busy" data-testid="file-upload" @click="upload" />
             </div>
             <small class="ft-muted">{{ tr('files.hint') }}</small>
         </section>
         <section class="ft-card" data-testid="files">
             <h2>{{ tr('files.list') }}</h2>
-            <div v-if="!files.length" class="ft-empty">{{ tr('files.empty') }}</div>
+            <div v-if="!visibleFiles.length" class="ft-empty">{{ tr('files.empty') }}</div>
             <div v-else class="ft-table-wrap"><table class="ft-table">
                 <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('files.size') }}</th><th>{{ tr('files.to') }}</th><th>{{ tr('files.from') }}</th><th>{{ tr('files.expires') }}</th><th>{{ tr('files.downloads') }}</th><th /></tr></thead>
-                <tbody><tr v-for="file in files" :key="file.id" :data-file="file.name">
+                <tbody><tr v-for="file in visibleFiles" :key="file.id" :data-file="file.name">
                     <td><strong>{{ file.name }}</strong></td>
                     <td>{{ formatBytes(file.size) }}</td>
                     <td>{{ targetLabel(file) }}</td>

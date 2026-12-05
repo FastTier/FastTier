@@ -512,6 +512,34 @@ test('a user drops a file for the organisation and downloads it', async () => {
     assert.equal(content, 'hello taildrop');
 });
 
+test('file delivery from device details locks the recipient', async () => {
+    const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
+    const call = async (method, path, body) => {
+        const response = await fetch(`${base}/api/platform/v1${path}`, {
+            method, headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        assert.ok(response.ok, `${method} ${path} -> ${response.status}`);
+        return response.json();
+    };
+    const org = (await call('GET', '/me')).orgs.find(entry => entry.name === `Acme ${suffix}`);
+    const key = await call('POST', `/orgs/${org.id}/join-keys`, { max_uses: 1 });
+    const device = await call('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'File host' });
+    await page.goto(`${base}/#/p/devices/node/${device.device_id}`);
+    await page.getByRole('link', { name: 'Drop a file', exact: true }).click();
+    await page.getByTestId('file-device-recipient').getByText(/File host/).waitFor();
+    assert.equal(await page.getByTestId('file-target').count(), 0);
+    const file = { name: 'device.txt', mimeType: 'text/plain', buffer: Buffer.from('device delivery') };
+    await page.getByTestId('file-input').setInputFiles(file);
+    await page.getByTestId('file-upload').click();
+    await page.locator('[data-file="device.txt"]').waitFor();
+    const saved = (await call('GET', `/orgs/${org.id}/files`)).files.find(entry => entry.name === file.name);
+    assert.deepEqual([saved?.target_kind, saved?.target_id], ['node', device.device_id]);
+    await page.goto(`${base}/#/p/files?device=node:${device.device_id}&org=unavailable`);
+    await page.getByTestId('file-input').setInputFiles(file);
+    assert.ok(await page.getByTestId('file-upload').isDisabled());
+});
+
 test('the legacy config-server card is offered only by the rust backend', async () => {
     const health = await (await fetch(`${base}/api/platform/v1/health`)).json();
     await page.locator('[data-nav=p-admin]').click();
