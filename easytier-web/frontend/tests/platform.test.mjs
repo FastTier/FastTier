@@ -441,6 +441,10 @@ test('an admin remaps an overlapping subnet onto a translated range', async () =
 
     const route = (await call(`/orgs/${org}/networks/${network.id}/routes`)).routes.find((row) => row.cidr === '192.168.70.0/24');
     assert.equal(route.mapped_cidr, '10.210.70.0/24');
+    const routeRow = page.getByRole('row').filter({ hasText: '10.210.70.0/24' });
+    await routeRow.getByRole('button', { name: 'Disable', exact: true }).click();
+    await routeRow.getByRole('button', { name: 'Enable', exact: true }).click();
+    await routeRow.getByRole('button', { name: 'Disable', exact: true }).waitFor();
 
     await page.getByRole('tab', { name: 'Members', exact: true }).click();
     const member = page.getByRole('row').filter({ has: page.getByRole('link', { name, exact: true }) });

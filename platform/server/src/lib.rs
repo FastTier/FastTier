@@ -166,7 +166,7 @@ pub fn router(app: App) -> Router {
         .route("/orgs/{org}/networks/{id}/acl/test", post(n::test_acl))
         .route("/orgs/{org}/networks/{id}/routes", get(n::list_routes).post(n::create_route))
         .route("/orgs/{org}/networks/{id}/routes/{rid}/approve", post(n::approve_route))
-        .route("/orgs/{org}/networks/{id}/routes/{rid}", delete(n::delete_route))
+        .route("/orgs/{org}/networks/{id}/routes/{rid}", patch(n::set_route_enabled).delete(n::delete_route))
         .route("/orgs/{org}/networks/{id}/forwards", get(n::list_forwards).post(n::create_forward))
         .route("/orgs/{org}/networks/{id}/forwards/{fid}", delete(n::delete_forward))
         .route("/orgs/{org}/networks/{id}/apps", get(g::list_apps).post(g::create_app))

@@ -215,6 +215,13 @@ async function approveRoute(route: Route) {
     try { await api.approveRoute(orgId.value, id.value, route.id); await load(); } catch (error) { notify.fail(error); }
 }
 
+async function toggleRoute(route: Route) {
+    try {
+        await api.setRouteEnabled(orgId.value, id.value, route.id, !route.enabled);
+        await load();
+    } catch (error) { notify.fail(error); }
+}
+
 function removeRoute(route: Route) {
     confirmDelete(route.cidr, async () => {
         try { await api.deleteRoute(orgId.value, id.value, route.id); await load(); } catch (error) { notify.fail(error); }
@@ -419,6 +426,7 @@ function removeDns(record: DnsRecord) {
                             </td>
                             <td>
                                 <Button v-if="can.network() && !item.approved" size="small" :label="tr('routes.approve')" text @click="approveRoute(item)" />
+                                <Button v-if="can.network()" size="small" :label="tr(item.enabled ? 'common.disable' : 'common.enable')" text @click="toggleRoute(item)" />
                                 <Button v-if="can.network()" icon="pi pi-trash" severity="danger" text rounded :aria-label="tr('common.delete')" @click="removeRoute(item)" />
                             </td>
                         </tr></tbody>

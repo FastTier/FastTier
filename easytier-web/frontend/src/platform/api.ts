@@ -196,6 +196,7 @@ export const api = {
     createRoute: (org: string, id: string, b: { cidr?: string; mapped_cidr?: string; kind: string; via_node_id: string; backup_node_id?: string; approved?: boolean }) =>
         post<{ id: string }>(`${o(org)}/networks/${id}/routes`, b),
     approveRoute: (org: string, id: string, rid: string) => post<{ ok: boolean }>(`${o(org)}/networks/${id}/routes/${rid}/approve`),
+    setRouteEnabled: (org: string, id: string, rid: string, enabled: boolean) => patch<{ ok: boolean }>(`${o(org)}/networks/${id}/routes/${rid}`, { enabled }),
     deleteRoute: (org: string, id: string, rid: string) => del<{ ok: boolean }>(`${o(org)}/networks/${id}/routes/${rid}`),
     forwards: (org: string, id: string) => get<{ forwards: Forward[] }>(`${o(org)}/networks/${id}/forwards`),
     createForward: (org: string, id: string, b: { node_id: string; proto: string; public_port: number; target_ip: string; target_port: number; label?: string }) =>

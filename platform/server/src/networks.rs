@@ -196,7 +196,7 @@ async fn mapped_range(app: &App, network: &Value, network_id: &str, cidr: &str, 
     }
     let canonical = translated["cidr"].as_str().unwrap_or(mapped).to_string();
     let mut used = vec![s(network, "cidr").to_string(), real["cidr"].as_str().unwrap_or(cidr).to_string()];
-    for r in all(&app.pool, "SELECT cidr, mapped_cidr FROM routes WHERE network_id = ? AND enabled = 1", p![network_id]).await? {
+    for r in all(&app.pool, "SELECT cidr, mapped_cidr FROM routes WHERE network_id = ? AND (enabled = 1 OR mapped_cidr IS NOT NULL)", p![network_id]).await? {
         used.push(s(&r, "cidr").to_string());
         if let Some(existing) = r["mapped_cidr"].as_str() {
             used.push(existing.to_string());
@@ -282,6 +282,20 @@ pub async fn approve_route(State(app): State<App>, headers: HeaderMap, Path((org
     }
     bump(&app, &org_id).await?;
     audit(&app, Some(&org_id), Some(s(&a.user, "id")), "route.approve", "route", &rid, json!({})).await?;
+    ok(json!({ "ok": true }))
+}
+
+pub async fn set_route_enabled(State(app): State<App>, headers: HeaderMap, Path((org, id, rid)): Path<(String, String, String)>, bytes: Bytes) -> Out {
+    let c = ctx(&app, &headers).await?;
+    let a = org_access(&app, &c, &org, Some(NETWORK)).await?;
+    let org_id = s(&a.org, "id");
+    get_network(&app, org_id, &id).await?;
+    let enabled = body(&bytes)["enabled"].as_bool().ok_or_else(|| bad("invalid_request").msg("enabled"))?;
+    if run(&app.pool, "UPDATE routes SET enabled = ? WHERE id = ? AND network_id = ?", p![i64::from(enabled), &rid, &id]).await? == 0 {
+        return Err(not_found("not_found"));
+    }
+    bump(&app, org_id).await?;
+    audit(&app, Some(org_id), Some(s(&a.user, "id")), "route.update", "route", &rid, json!({ "enabled": enabled })).await?;
     ok(json!({ "ok": true }))
 }
 

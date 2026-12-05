@@ -856,6 +856,12 @@ describe("nodes: join keys, map, routes", () => {
     const received = async () => (await ok("GET", "/control/v2/map", { token: state.nodeB.device_token }))
       .networks.find((entry) => entry.id === network.id).routes;
     assert.equal((await received()).length, 1);
+    const routePath = `${base}/routes/${route.id}`;
+    await fails("PATCH", routePath, { token: state.bob, body: { enabled: "false" } }, 400, "invalid_request");
+    await ok("PATCH", routePath, { token: state.bob, body: { enabled: false } });
+    assert.deepEqual(await received(), []);
+    await ok("PATCH", routePath, { token: state.bob, body: { enabled: true } });
+    assert.equal((await received()).length, 1);
     await ok("DELETE", `/control/v2/networks/${network.id}/leave`, { token: state.nodeA.device_token });
     assert.deepEqual(await received(), []);
     await fails("POST", `${base}/routes/${route.id}/approve`, { token: state.bob }, 400, "node_not_in_network");
@@ -883,7 +889,9 @@ describe("nodes: join keys, map, routes", () => {
 
     const route = await ok("POST", base, { token: state.bob, body: { cidr: "192.168.60.5/24", mapped_cidr: "10.201.60.5/24", via_node_id: state.nodeA.device_id } }, 201);
     assert.equal(route.mapped_cidr, "10.201.60.0/24", "host bits in the mapped range are cleared");
+    await ok("PATCH", `${base}/${route.id}`, { token: state.bob, body: { enabled: false } });
     await fails("POST", base, { token: state.bob, body: { cidr: "192.168.61.0/24", mapped_cidr: "10.201.60.0/24", via_node_id: state.nodeA.device_id } }, 400, "mapped_cidr_overlaps");
+    await ok("PATCH", `${base}/${route.id}`, { token: state.bob, body: { enabled: true } });
 
     const listed = (await ok("GET", base, { token: state.bob })).routes.find((row) => row.id === route.id);
     assert.deepEqual([listed.cidr, listed.mapped_cidr], ["192.168.60.5/24", "10.201.60.0/24"]);

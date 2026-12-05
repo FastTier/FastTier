@@ -1315,7 +1315,7 @@ export function createApp(deps: Deps) {
       }
       if (real.prefix !== translated.prefix) throw bad("invalid_mapped_cidr", "the mapped range must have the same prefix length as the route");
       mappedCidr = translated.cidr;
-      const existing = await many<any>(db, "SELECT cidr, mapped_cidr FROM routes WHERE network_id = ? AND enabled = 1", network.id);
+      const existing = await many<any>(db, "SELECT cidr, mapped_cidr FROM routes WHERE network_id = ? AND (enabled = 1 OR mapped_cidr IS NOT NULL)", network.id);
       const used = [network.cidr, real.cidr, ...existing.flatMap((r) => [r.cidr, r.mapped_cidr].filter(Boolean))];
       if (call<string[]>("ipam.overlaps", { cidr: mappedCidr, others: used }).length) {
         throw bad("mapped_cidr_overlaps", "the mapped range overlaps the network or another route");
@@ -1346,6 +1346,19 @@ export function createApp(deps: Deps) {
     if (!res.meta.changes) throw notFound();
     await bump(org.id);
     await audit(org.id, user.id, "route.approve", "route", c.req.param("rid"));
+    return c.json({ ok: true });
+  });
+
+  api.patch("/orgs/:org/networks/:id/routes/:rid", async (c) => {
+    const { user, org } = await orgAccess(c, c.req.param("org"), NETWORK);
+    const network = await getNetwork(org.id, c.req.param("id"));
+    const body = await c.req.json().catch(() => null);
+    if (typeof body?.enabled !== "boolean") throw bad("invalid_request", "enabled");
+    const rid = c.req.param("rid");
+    const result = await exec(db, "UPDATE routes SET enabled = ? WHERE id = ? AND network_id = ?", body.enabled ? 1 : 0, rid, network.id);
+    if (!result.meta.changes) throw notFound();
+    await bump(org.id);
+    await audit(org.id, user.id, "route.update", "route", rid, { enabled: body.enabled });
     return c.json({ ok: true });
   });
 
