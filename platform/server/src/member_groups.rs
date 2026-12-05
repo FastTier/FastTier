@@ -28,7 +28,7 @@ pub async fn list(State(app): State<App>, h: HeaderMap, Path(org): Path<String>)
     .await?;
     let devices = all(
         &app.pool,
-        "SELECT group_id,device_id FROM group_devices WHERE org_id=? ORDER BY group_id,device_id",
+        "SELECT group_id,device_id,local_ssh FROM group_devices WHERE org_id=? ORDER BY group_id,device_id",
         p![&org],
     )
     .await?;
@@ -100,6 +100,18 @@ pub async fn binding(
 ) -> Out {
     let c = ctx(&app, &h).await?;
     let a = org_access(&app, &c, &org, Some(MANAGE)).await?;
+    if kind == "local-ssh" {
+        let enabled = method == axum::http::Method::PUT;
+        if run(&app.pool,
+            "UPDATE group_devices SET local_ssh=? WHERE org_id=? AND group_id=? AND device_id=?",
+            p![i64::from(enabled), &org, &id, &target],
+        ).await? == 0 {
+            return Err(not_found("binding_not_found"));
+        }
+        audit(&app, Some(&org), Some(s(&a.user, "id")), "group.local_ssh", "member_group", &id,
+            json!({"device_id":target,"enabled":enabled})).await?;
+        return ok(json!({"ok":true}));
+    }
     let (table, column, source, key) = match kind.as_str() {
         "members" => ("group_members", "user_id", "org_members", "user_id"),
         "devices" => ("group_devices", "device_id", "nodes", "id"),

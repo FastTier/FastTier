@@ -2434,7 +2434,7 @@ export function createApp(deps: Deps) {
     const { org } = await orgAccess(c,c.req.param('org'),MANAGE);
     const groups = await many(db,'SELECT id,name FROM member_groups WHERE org_id=? ORDER BY name,id',org.id);
     const members = await many(db,'SELECT group_id,user_id FROM group_members WHERE org_id=? ORDER BY group_id,user_id',org.id);
-    const devices = await many(db,'SELECT group_id,device_id FROM group_devices WHERE org_id=? ORDER BY group_id,device_id',org.id);
+    const devices = await many(db,'SELECT group_id,device_id,local_ssh FROM group_devices WHERE org_id=? ORDER BY group_id,device_id',org.id);
     return c.json({groups,members,devices});
   });
   api.post('/orgs/:org/member-groups', async c => {
@@ -2457,6 +2457,13 @@ export function createApp(deps: Deps) {
   api.on(['PUT','DELETE'],'/orgs/:org/member-groups/:id/:kind/:target',async c => {
     const { org, user } = await orgAccess(c,c.req.param('org'),MANAGE);
     const {id,kind,target} = c.req.param();
+    if (kind === 'local-ssh') {
+      const enabled = c.req.method === 'PUT';
+      const updated = await exec(db, 'UPDATE group_devices SET local_ssh=? WHERE org_id=? AND group_id=? AND device_id=?', Number(enabled), org.id, id, target);
+      if (!updated.meta.changes) throw notFound('binding_not_found');
+      await audit(org.id, user.id, 'group.local_ssh', 'member_group', id, {device_id:target, enabled});
+      return c.json({ok:true});
+    }
     if (kind !== 'members' && kind !== 'devices') throw notFound('binding_not_found');
     const [table,column,source,key] = kind === 'members' ? ['group_members','user_id','org_members','user_id'] : ['group_devices','device_id','nodes','id'];
     if (!(await one(db,'SELECT 1 FROM member_groups WHERE org_id=? AND id=?',org.id,id))) throw notFound('group_not_found');
