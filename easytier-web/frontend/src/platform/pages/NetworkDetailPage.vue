@@ -406,7 +406,10 @@ function removeDns(record: DnsRecord) {
                             <td>
                                 <span v-if="!item.enabled" class="ft-tag">{{ tr('common.disabled') }}</span>
                                 <span v-else-if="item.kind === 'subnet' && !memberNodes.some(member => member.id === item.via_node_id)" class="ft-tag warn">{{ tr('err.node_not_in_network') }}</span>
-                                <span v-else class="ft-tag" :class="item.approved ? '' : 'warn'">{{ item.approved ? tr('routes.approved') : tr('common.pending') }}</span>
+                                <template v-else>
+                                    <span class="ft-tag" :class="item.approved ? '' : 'warn'">{{ item.approved ? tr('routes.approved') : tr('common.pending') }}</span>
+                                    <span v-if="item.approved && item.kind === 'subnet' && !nodes.some(node => node.id === item.via_node_id && node.online && node.status === 'active')" class="ft-tag warn">{{ tr('routes.gateway_unavailable') }}</span>
+                                </template>
                             </td>
                             <td>
                                 <Button v-if="can.network() && !item.approved" size="small" :label="tr('routes.approve')" text @click="approveRoute(item)" />
