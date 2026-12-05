@@ -21,6 +21,10 @@ const devices = computed(() => [
 ]);
 const visible = computed(() => devices.value.filter(device => device.name.toLowerCase().includes(filter.value.trim().toLowerCase())));
 const selected = computed(() => devices.value.find(device => device.kind === route.params.kind && device.id === route.params.deviceId));
+const accessGateway = computed(() => {
+    const device = selected.value;
+    return device?.kind === 'terminal' ? nodes.value.find(node => node.id === device.node_id) : undefined;
+});
 const memberships = computed(() => {
     const device = selected.value;
     if (!device) return [];
@@ -89,7 +93,22 @@ watch([() => currentOrg.value?.id, () => selected.value?.id], async ([org, devic
         <template v-if="selected">
             <h2>{{ selected.name }}</h2>
             <p>{{ tr(selected.kind === 'node' ? 'devices.managed_host' : 'devices.access_terminal') }} · {{ selected.protocol }}</p>
-            <p>{{ tr('nodes.seen') }} · {{ selected.last_seen ? formatTime(selected.last_seen) : tr('common.none') }}</p>
+            <dl>
+                <dt>{{ tr('nodes.seen') }}</dt><dd>{{ selected.last_seen ? formatTime(selected.last_seen) : tr('common.none') }}</dd>
+                <template v-if="selected.kind === 'node'">
+                    <dt>{{ tr('nodes.os') }}</dt><dd>{{ selected.os || tr('common.none') }}</dd>
+                    <dt>{{ tr('nodes.version') }}</dt><dd>{{ selected.version || tr('common.none') }}</dd>
+                    <dt>{{ tr('templates.relay') }}</dt><dd>{{ tr(selected.allow_relay ? 'templates.on' : 'templates.off') }}</dd>
+                    <dt>{{ tr('templates.terminal') }}</dt><dd>{{ tr(selected.allow_terminal ? 'templates.on' : 'templates.off') }}</dd>
+                </template>
+                <template v-else>
+                    <dt>{{ tr('terminals.node') }}</dt>
+                    <dd>
+                        <RouterLink v-if="accessGateway" :to="{ name: 'p-device', params: { kind: 'node', deviceId: accessGateway.id } }">{{ accessGateway.name }}</RouterLink>
+                        <span v-else>{{ tr('common.none') }}</span>
+                    </dd>
+                </template>
+            </dl>
             <h3>{{ tr('nav.networks') }}</h3>
             <p v-if="membershipsLoading" role="status">{{ tr('devices.loading') }}</p>
             <p v-else-if="membershipsFailed" role="status">{{ tr('devices.load_failed') }}</p>
