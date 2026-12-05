@@ -200,6 +200,31 @@ async fn managed_gateway_updates_its_core_config_when_a_subnet_is_paused() {
         send(http.patch(&route_url), &route_url, Some(&fx.token), json!({ "enabled": enabled })).await;
         wait_for(&recorder.0, "updated proxy configuration", |plans| has_proxy_config(plans, previous, enabled)).await;
     }
+    let dns_url = format!("{}/orgs/{}/networks/{}/dns", fx.api, fx.org, fx.network);
+    let previous = recorder.0.lock().unwrap().len();
+    let entry = post(&http, &dns_url, Some(&fx.token), json!({
+        "name": "files", "type": "A", "value": "10.144.0.20", "ttl": 120,
+    })).await;
+    let has_dns_config = |plans: &[Plan], previous: usize, enabled: bool| {
+        use easytier_core::config::toml::{ConfigLoader, TomlConfigLoader};
+        plans.iter().skip(previous).flat_map(|plan| &plan.replace).any(|compiled| {
+            let config = TomlConfigLoader::new_from_str(&compiled.toml).unwrap();
+            let dns = config.get_dns();
+            if enabled {
+                let Some(dns) = dns else { return false };
+                easytier_core::config::dns::compile_dns(&dns).unwrap().values().any(|zone| {
+                    zone.records.keys().any(|record| record.name.to_string() == "files.et.net.")
+                })
+            } else {
+                dns.is_none()
+            }
+        })
+    };
+    wait_for(&recorder.0, "Core DNS record", |plans| has_dns_config(plans, previous, true)).await;
+    let previous = recorder.0.lock().unwrap().len();
+    let record_url = format!("{dns_url}/{}", entry["id"].as_str().unwrap());
+    send(http.delete(&record_url), &record_url, Some(&fx.token), json!({})).await;
+    wait_for(&recorder.0, "Core DNS removal", |plans| has_dns_config(plans, previous, false)).await;
     stop.send(()).unwrap();
     handle.await.unwrap();
     std::fs::remove_dir_all(dir).ok();
