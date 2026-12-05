@@ -555,6 +555,7 @@ function removeDns(record: DnsRecord) {
                 </TabPanel>
 
                 <TabPanel value="dns">
+                    <p class="ft-muted">{{ tr('dns.managed_hint') }}</p>
                     <div v-if="can.network()" class="ft-row" style="margin-bottom: 14px">
                         <InputText v-model="dnsForm.name" :placeholder="tr('dns.name')" />
                         <Select v-model="dnsForm.type" :options="dnsTypes" />
