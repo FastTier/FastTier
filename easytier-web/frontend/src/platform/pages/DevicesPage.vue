@@ -121,7 +121,10 @@ watch([() => currentOrg.value?.id, () => selected.value?.id], async ([org, devic
                 <li v-for="{ network, member } in memberships" :key="network.id" class="ft-row">
                     <RouterLink :to="{ name: 'p-network', params: { id: network.id } }">{{ network.name }}</RouterLink>
                     <span class="ft-mono">{{ member.ip }}</span>
-                    <RouterLink v-if="selected.kind === 'node' && can.network()" :to="{ name: 'p-network', params: { id: network.id }, query: { gateway: selected.id } }">{{ tr('devices.add_subnet') }}</RouterLink>
+                    <template v-if="selected.kind === 'node' && can.network()">
+                        <RouterLink :to="{ name: 'p-network', params: { id: network.id }, query: { gateway: selected.id } }">{{ tr('devices.add_subnet') }}</RouterLink>
+                        <RouterLink :to="{ name: 'p-network', params: { id: network.id }, query: { pluginNode: selected.id } }">{{ tr('networks.tab_plugins') }}</RouterLink>
+                    </template>
                 </li>
             </ul>
         </template>

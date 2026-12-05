@@ -71,6 +71,12 @@ const pluginForm = ref({
     kind: 'wol' as 'wol' | 'printer' | 'desktop' | 'usb', node_id: '', name: '', mac: '', host: '', busid: '',
     protocol: 'raw' as 'raw' | 'ipp' | 'rdp' | 'vnc', display_name: '',
 });
+watch([() => route.query.pluginNode, memberNodes], ([nodeId, members]) => {
+    if (can.network() && typeof nodeId === 'string' && members.some(member => member.id === nodeId)) {
+        tab.value = 'plugins';
+        pluginForm.value.node_id = nodeId;
+    }
+}, { immediate: true });
 const pluginKinds = computed(() => [
     { value: 'wol', label: tr('plugins.kind_wol') },
     { value: 'printer', label: tr('plugins.kind_printer') },

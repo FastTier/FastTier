@@ -854,11 +854,9 @@ test('an admin wakes a machine through the plugins tab', async () => {
     const node = await api('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'wol-edge' });
     const pendingJobs = async () => (await api('GET', '/control/v2/map', undefined, node.device_token)).networks.flatMap(entry => entry.jobs ?? []);
 
-    await page.goto(`${base}/#/p/networks`);
-    await page.locator('tbody').getByText(networks[0].name).first().click();
-    await page.getByRole('tab', { name: 'Plugins' }).click();
-    await page.locator('[data-testid=plugin-node]').click();
-    await page.getByRole('option', { name: 'wol-edge' }).click();
+    await page.goto(`${base}/#/p/devices/node/${node.device_id}`);
+    await page.getByRole('link', { name: 'Plugins', exact: true }).click();
+    await page.getByTestId('plugin-node').getByText('wol-edge', { exact: true }).waitFor();
     await page.locator('[data-testid=plugin-name]').fill('desk-pc');
     await page.locator('[data-testid=plugin-mac]').fill('AA-BB-CC-DD-EE-01');
     await page.locator('[data-testid=plugin-add]').click();
