@@ -239,6 +239,7 @@
   .ft-collapse-toggle { display: none; }
 }
 @media (max-width: 680px) {
+  [data-ft-theme] .p-dialog { max-width: calc(100% - 32px); }
   .ft-topbar { gap: 4px; padding-inline: 8px; }
   .ft-topbar .ft-crumb, .ft-topbar .ft-org-switch > span {
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
