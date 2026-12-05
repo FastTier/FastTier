@@ -304,7 +304,7 @@ pub async fn device_input(
     let after = q.get("after").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0).max(0);
     let chunks = all(
         &app.pool,
-        "SELECT seq, data FROM ssh_chunks WHERE session_id = ? AND direction = 'input' AND seq > ? ORDER BY seq LIMIT ?",
+        "SELECT seq, data FROM ssh_chunks WHERE session_id = ? AND direction = 'input' AND seq > ? AND EXISTS (SELECT 1 FROM ssh_sessions s WHERE s.id = ssh_chunks.session_id AND s.status = 'open') ORDER BY seq LIMIT ?",
         p![&id, after, READ_LIMIT],
     )
     .await?;

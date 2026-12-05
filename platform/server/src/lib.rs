@@ -85,6 +85,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0034_member_groups.sql", include_str!("../../migrations/0034_member_groups.sql")),
     ("0035_directory_browse.sql", include_str!("../../migrations/0035_directory_browse.sql")),
     ("0036_member_local_ssh.sql", include_str!("../../migrations/0036_member_local_ssh.sql")),
+    ("0037_ssh_membership_revocation.sql", include_str!("../../migrations/0037_ssh_membership_revocation.sql")),
 ];
 
 /// Opens (and migrates) the platform database. `:memory:` gives a private,

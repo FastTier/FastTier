@@ -1249,6 +1249,7 @@ describe("browser ssh", () => {
     const id = state.ssh.id;
     const done = await ok("POST", `/control/v2/ssh-sessions/${id}/output`, { token: state.nodeA.device_token, body: { data: enc("bye\n"), final: true, exit_code: 0 } });
     assert.equal(done.status, "closed");
+    assert.deepEqual(await ok("GET", `/control/v2/ssh-sessions/${id}/input?after=0`, { token: state.nodeA.device_token }), { status: "closed", input: [] });
     const detail = await ok("GET", `${base()}/${id}`, { token: state.bob });
     assert.equal(detail.session.exit_code, 0);
     assert.ok(detail.session.closed_at > 0);

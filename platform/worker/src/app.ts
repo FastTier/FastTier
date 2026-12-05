@@ -4226,7 +4226,7 @@ export function createApp(deps: Deps) {
     if (kind !== "node") throw forbidden("nodes_only");
     const session = await findDeviceSshSession(device.id, c.req.param("id"));
     const after = Math.max(0, Math.floor(Number(c.req.query("after") ?? 0)) || 0);
-    const input = await many(db, "SELECT seq, data FROM ssh_chunks WHERE session_id = ? AND direction = 'input' AND seq > ? ORDER BY seq LIMIT ?", session.id, after, SSH_READ_LIMIT);
+    const input = await many(db, "SELECT seq, data FROM ssh_chunks WHERE session_id = ? AND direction = 'input' AND seq > ? AND EXISTS (SELECT 1 FROM ssh_sessions s WHERE s.id = ssh_chunks.session_id AND s.status = 'open') ORDER BY seq LIMIT ?", session.id, after, SSH_READ_LIMIT);
     return c.json({ input, status: session.status });
   });
 
