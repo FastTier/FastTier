@@ -1513,6 +1513,16 @@ test('collapsing the sidebar keeps two-character labels', async () => {
     await page.waitForFunction(() => document.querySelector('.ft-sidebar').getBoundingClientRect().width < 100);
     await page.locator('.ft-nav-short').first().waitFor({ state: 'visible' });
     await shot('sidebar-collapsed');
+    try {
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.getByRole('button', { name: 'Menu', exact: true }).click();
+        await page.locator('[data-nav=p-devices] .ft-nav-label').waitFor({ state: 'visible' });
+        await page.locator('[data-nav=p-devices] .ft-nav-short').waitFor({ state: 'hidden' });
+        await shot('sidebar-mobile');
+        await page.getByRole('complementary', { name: 'Primary' }).getByRole('button', { name: 'Close', exact: true }).click();
+    } finally {
+        await page.setViewportSize({ width: 1440, height: 900 });
+    }
     await page.locator('[data-nav=collapse]').click();
     await page.waitForFunction(() => document.querySelector('.ft-sidebar').getBoundingClientRect().width > 200);
     assert.ok(await sidebarWidth() > 200);

@@ -212,6 +212,12 @@
 @media (max-width: 860px) {
   .ft-sidebar { transform: translateX(-100%); width: 232px !important; transition: transform .18s; }
   .ft-app.is-mobile-open .ft-sidebar { transform: none; }
+  .ft-app.is-collapsed .ft-nav-item { flex-direction: row; justify-content: flex-start; gap: 10px; padding: 8px 10px; }
+  .ft-app.is-collapsed .ft-nav-label,
+  .ft-app.is-collapsed .ft-brand > div,
+  .ft-app.is-collapsed .ft-side-foot span { display: initial; }
+  .ft-app.is-collapsed .ft-nav-short { display: none; }
+  .ft-app.is-collapsed .ft-brand { justify-content: flex-start; padding-inline: 10px; }
   .ft-workspace, .ft-app.is-collapsed .ft-workspace { margin-left: 0; }
   .ft-mobile-toggle { display: inline-flex; }
   .ft-content { padding: 14px; }

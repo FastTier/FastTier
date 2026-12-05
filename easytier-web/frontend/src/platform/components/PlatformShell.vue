@@ -95,6 +95,7 @@ const initial = computed(() => Array.from(session.user?.display_name || '?')[0]?
                 <img :src="brand.logo_url || Icon" alt="" />
                 <div><strong>{{ brandName() }}</strong><small>{{ tr('app.tagline') }}</small></div>
             </div>
+            <Button v-if="mobileOpen" class="ft-mobile-toggle" icon="pi pi-times" text rounded :aria-label="tr('common.close')" @click="mobileOpen = false" />
             <nav class="ft-nav">
                 <router-link v-for="item in visibleNav" :key="item.name" :to="{ name: item.name }" class="ft-nav-item"
                     :class="{ 'is-active': isActive(item.name) }" :title="tr(item.label)" :data-nav="item.name">
