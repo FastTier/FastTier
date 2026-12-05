@@ -69,8 +69,11 @@ async function setRole(member: Member, role: string) {
 }
 
 function remove(member: Member) {
+    const orgId = currentOrg.value?.id;
+    if (!orgId || !canEditMember(member)) return;
     confirmDelete(label(member), async () => {
-        try { await api.removeMember(currentOrg.value!.id, member.id); await load(); } catch (error) { notify.fail(error); }
+        if (currentOrg.value?.id !== orgId) return;
+        try { await api.removeMember(orgId, member.id); await load(); } catch (error) { notify.fail(error); }
     });
 }
 
@@ -116,19 +119,25 @@ async function addAccount() {
 
 async function invite() {
     const f = form.value;
+    const orgId = currentOrg.value?.id;
+    if (!orgId) return;
     try {
-        const result = await api.createInvitation(currentOrg.value!.id, {
+        const result = await api.createInvitation(orgId, {
             kind: f.kind, role: f.role, max_uses: f.max_uses, expires_in: f.days * 86400,
             target: f.kind === 'email' || f.kind === 'phone' ? f.target.trim() : undefined,
         });
+        if (currentOrg.value?.id !== orgId || form.value !== f || !dialog.value) return;
         createdCode.value = result.code;
         await load();
     } catch (error) { notify.fail(error); }
 }
 
 function removeInvite(item: Invitation) {
+    const orgId = currentOrg.value?.id;
+    if (!orgId) return;
     confirmDelete(item.code, async () => {
-        try { await api.deleteInvitation(currentOrg.value!.id, item.id); await load(); } catch (error) { notify.fail(error); }
+        if (currentOrg.value?.id !== orgId) return;
+        try { await api.deleteInvitation(orgId, item.id); await load(); } catch (error) { notify.fail(error); }
     });
 }
 
