@@ -18,7 +18,9 @@ const dialog = ref(false);
 const createdCode = ref('');
 const form = ref({ kind: 'code', target: '', role: 'member', max_uses: 1, days: 7 });
 const roles = ['admin', 'network_admin', 'billing_admin', 'auditor', 'member'];
-const allRoles = ['owner', ...roles];
+const canManageOwners = () => can.platform() || currentOrg.value?.role === 'owner';
+const canEditMember = (member: Member) => can.manage() && member.id !== session.user?.id && (member.role !== 'owner' || canManageOwners());
+const availableRoles = () => canManageOwners() ? ['owner', ...roles] : roles;
 const kinds = ['code', 'link', 'email', 'phone'];
 
 async function load() {
@@ -112,13 +114,13 @@ async function copyCode(code: string) {
                     <td><strong>{{ member.display_name }}</strong></td>
                     <td class="ft-muted">{{ member.email || member.username }}</td>
                     <td>
-                        <Select v-if="can.manage() && member.id !== session.user?.id" :model-value="member.role" :options="allRoles" size="small" @update:model-value="setRole(member, $event)">
+                        <Select v-if="canEditMember(member)" :model-value="member.role" :options="availableRoles()" size="small" @update:model-value="setRole(member, $event)">
                             <template #value="{ value }">{{ tr(`role.${value}` as MessageKey) }}</template>
                             <template #option="{ option }">{{ tr(`role.${option}` as MessageKey) }}</template>
                         </Select>
                         <span v-else class="ft-tag">{{ tr(`role.${member.role}` as MessageKey) }}</span>
                     </td>
-                    <td><Button v-if="can.manage() && member.id !== session.user?.id" icon="pi pi-user-minus" severity="danger" text rounded :aria-label="tr('members.remove')" @click="remove(member)" /></td>
+                    <td><Button v-if="canEditMember(member)" icon="pi pi-user-minus" severity="danger" text rounded :aria-label="tr('members.remove')" @click="remove(member)" /></td>
                 </tr></tbody>
             </table></div>
         </section>

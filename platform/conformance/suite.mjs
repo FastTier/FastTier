@@ -134,6 +134,14 @@ describe("organizations, members and invitations", () => {
     assert.equal(members.members.find((m) => m.id === state.bobId).role, "network_admin");
     await fails("PATCH", `/orgs/${state.org}/members/${state.adminId}`, { token: state.admin, body: { role: "member" } }, 400, "last_owner");
     await fails("DELETE", `/orgs/${state.org}/members/${state.adminId}`, { token: state.admin }, 400, "last_owner");
+    const bobMember = `/orgs/${state.org}/members/${state.bobId}`;
+    const ownerMember = `/orgs/${state.org}/members/${state.adminId}`;
+    await ok("PATCH", bobMember, { token: state.admin, body: { role: "admin" } });
+    await fails("PATCH", bobMember, { token: state.bob, body: { role: "owner" } }, 403, "forbidden");
+    await fails("PATCH", ownerMember, { token: state.bob, body: { role: "member" } }, 403, "forbidden");
+    await fails("DELETE", ownerMember, { token: state.bob }, 403, "forbidden");
+    await ok("PATCH", bobMember, { token: state.admin, body: { role: "owner" } });
+    await ok("PATCH", bobMember, { token: state.admin, body: { role: "network_admin" } });
   });
 
   it("registration can require an invitation", async () => {

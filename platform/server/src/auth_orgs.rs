@@ -469,6 +469,9 @@ pub async fn patch_member(State(app): State<App>, headers: HeaderMap, Path((org,
     let current = first(&app.pool, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", p![&org_id, &user])
         .await?
         .ok_or_else(|| not_found("member_not_found"))?;
+    if a.role != "owner" && (role == "owner" || s(&current, "role") == "owner") {
+        return Err(forbidden("forbidden"));
+    }
     if s(&current, "role") == "owner" && role != "owner" && owner_count(&app, &org_id).await? <= 1 {
         return Err(bad("last_owner"));
     }
@@ -484,8 +487,13 @@ pub async fn delete_member(State(app): State<App>, headers: HeaderMap, Path((org
     let current = first(&app.pool, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", p![&org_id, &user])
         .await?
         .ok_or_else(|| not_found("member_not_found"))?;
-    if s(&current, "role") == "owner" && owner_count(&app, &org_id).await? <= 1 {
-        return Err(bad("last_owner"));
+    if s(&current, "role") == "owner" {
+        if a.role != "owner" {
+            return Err(forbidden("forbidden"));
+        }
+        if owner_count(&app, &org_id).await? <= 1 {
+            return Err(bad("last_owner"));
+        }
     }
     batch(
         &app.pool,

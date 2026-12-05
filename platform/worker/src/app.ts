@@ -1012,13 +1012,14 @@ export function createApp(deps: Deps) {
   });
 
   api.patch("/orgs/:org/members/:user", async (c) => {
-    const { user, org } = await orgAccess(c, c.req.param("org"), MANAGE);
+    const { user, org, role: actorRole } = await orgAccess(c, c.req.param("org"), MANAGE);
     const target = c.req.param("user");
     const body = await c.req.json().catch(() => ({}));
     const role = str(body, "role", { required: true }) as Role;
     if (!ROLES.includes(role)) throw bad("invalid_role");
     const current = await one<{ role: Role }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", org.id, target);
     if (!current) throw notFound("member_not_found");
+    if (actorRole !== "owner" && (role === "owner" || current.role === "owner")) throw forbidden();
     if (current.role === "owner" && role !== "owner" && (await ownerCount(org.id)) <= 1) throw bad("last_owner");
     await exec(db, "UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?", role, org.id, target);
     await audit(org.id, user.id, "member.role", "user", target, { role });
@@ -1026,10 +1027,11 @@ export function createApp(deps: Deps) {
   });
 
   api.delete("/orgs/:org/members/:user", async (c) => {
-    const { user, org } = await orgAccess(c, c.req.param("org"), MANAGE);
+    const { user, org, role: actorRole } = await orgAccess(c, c.req.param("org"), MANAGE);
     const target = c.req.param("user");
     const current = await one<{ role: Role }>(db, "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?", org.id, target);
     if (!current) throw notFound("member_not_found");
+    if (current.role === "owner" && actorRole !== "owner") throw forbidden();
     if (current.role === "owner" && (await ownerCount(org.id)) <= 1) throw bad("last_owner");
     await db.batch([
       db.prepare("DELETE FROM org_members WHERE org_id = ? AND user_id = ?").bind(org.id, target),
