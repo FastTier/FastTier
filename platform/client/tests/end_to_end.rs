@@ -164,6 +164,48 @@ async fn node_follows_the_map_over_sse() {
 }
 
 #[tokio::test]
+async fn managed_gateway_updates_its_core_config_when_a_subnet_is_paused() {
+    let fx = fixture().await;
+    let dir = std::env::temp_dir().join(format!("ft-subnet-{}", Uuid::new_v4()));
+    let state_path = dir.join("state.json");
+    let state = enroll_node(&fx.url, "subnet-gateway", EnrollMethod::JoinKey { join_key: fx.join_key }, &state_path).await.unwrap();
+    let mut options = Options::new(state_path);
+    options.poll_every = Duration::from_millis(50);
+    options.transport = Transport::Poll;
+    let recorder = Recorder::default();
+    let mut runner = Runner::new(state.clone(), options, recorder.clone()).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move { runner.run(async { let _ = stopped.await; }).await.unwrap() });
+    wait_for(&recorder.0, "gateway to start", |plans| plans.iter().any(|plan| !plan.start.is_empty())).await;
+
+    let http = reqwest::Client::new();
+    let routes = format!("{}/orgs/{}/networks/{}/routes", fx.api, fx.org, fx.network);
+    let previous = recorder.0.lock().unwrap().len();
+    let route = post(&http, &routes, Some(&fx.token), json!({
+        "via_node_id": state.device_id, "cidr": "192.168.52.0/24", "mapped_cidr": "10.218.52.0/24", "approved": true,
+    })).await;
+    let route_url = format!("{routes}/{}", route["id"].as_str().unwrap());
+    let has_proxy_config = |plans: &[Plan], previous: usize, enabled: bool| {
+        use easytier_core::config::toml::{ConfigLoader, TomlConfigLoader};
+        plans.iter().skip(previous).flat_map(|plan| &plan.replace).any(|compiled| {
+            let cfg = TomlConfigLoader::new_from_str(&compiled.toml).unwrap();
+            cfg.get_proxy_cidrs().iter().any(|proxy| {
+                proxy.mapped_cidr.is_some_and(|cidr| cidr.to_string() == "10.218.52.0/24")
+            }) == enabled
+        })
+    };
+    wait_for(&recorder.0, "initial proxy configuration", |plans| has_proxy_config(plans, previous, true)).await;
+    for enabled in [false, true] {
+        let previous = recorder.0.lock().unwrap().len();
+        send(http.patch(&route_url), &route_url, Some(&fx.token), json!({ "enabled": enabled })).await;
+        wait_for(&recorder.0, "updated proxy configuration", |plans| has_proxy_config(plans, previous, enabled)).await;
+    }
+    stop.send(()).unwrap();
+    handle.await.unwrap();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
 async fn sse_requires_an_explicit_close_event() {
     let app = axum::Router::new().route(
         "/api/platform/v1/control/v2/events",
