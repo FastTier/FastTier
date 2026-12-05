@@ -89,6 +89,9 @@ test('creates a join key and an invitation', async () => {
     await page.locator('[data-testid=new-key]').click();
     await page.getByRole('dialog').locator('.ft-field', { hasText: 'Label' }).locator('input').fill('contractors');
     await page.getByRole('dialog').locator('[data-testid=join-key-device-days] input').fill('2');
+    await page.getByTestId('join-key-networks').click();
+    await page.getByRole('option', { name: 'Office', exact: true }).click();
+    await page.keyboard.press('Escape');
     await page.getByRole('dialog').getByRole('button', { name: 'Create' }).click();
     const key = await page.locator('[data-testid=join-key-value]').inputValue();
     assert.ok(key.length >= 16, 'join key is shown once');

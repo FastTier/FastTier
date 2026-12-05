@@ -136,23 +136,50 @@ function remove(node: NodeInfo) {
     });
 }
 
+const keyNetworks = ref<Network[]>([]);
+const keyNetworkIds = ref<string[]>([]);
+const keyOrgId = ref('');
+const keyBusy = ref(false);
+watch(() => currentOrg.value?.id, () => {
+    dialog.value = false;
+    created.value = '';
+});
+
 async function createKey() {
+    const orgId = keyOrgId.value;
+    if (keyBusy.value || currentOrg.value?.id !== orgId) return;
+    keyBusy.value = true;
     try {
-        const result = await api.createJoinKey(currentOrg.value!.id, {
+        const result = await api.createJoinKey(orgId, {
             label: form.value.label.trim() || undefined,
+            network_ids: keyNetworkIds.value,
             max_uses: form.value.max_uses,
             expires_in: form.value.days ? form.value.days * 86400 : null,
             device_ttl: form.value.device_days ? form.value.device_days * 86400 : null,
         });
-        created.value = result.key;
-        await load();
+        if (currentOrg.value?.id === orgId && dialog.value) {
+            created.value = result.key;
+        }
     } catch (error) { notify.fail(error); }
+    finally { keyBusy.value = false; }
+    if (currentOrg.value?.id === orgId) await load();
 }
 
-function openDialog() {
-    created.value = '';
-    form.value = { label: '', max_uses: null, days: null, device_days: null };
-    dialog.value = true;
+async function openDialog() {
+    const orgId = currentOrg.value?.id;
+    if (!orgId || keyBusy.value) return;
+    keyBusy.value = true;
+    try {
+        const { networks } = await api.networks(orgId);
+        if (currentOrg.value?.id !== orgId) return;
+        keyOrgId.value = orgId;
+        keyNetworks.value = networks;
+        keyNetworkIds.value = [];
+        created.value = '';
+        form.value = { label: '', max_uses: null, days: null, device_days: null };
+        dialog.value = true;
+    } catch (error) { notify.fail(error); }
+    finally { keyBusy.value = false; }
 }
 
 function removeKey(key: JoinKey) {
@@ -358,7 +385,7 @@ async function applyTemplate(template: NodeTemplate) {
         </form>
     </Dialog>
 
-    <Dialog v-model:visible="dialog" modal :header="tr('nodes.key_new')" style="width: 440px">
+    <Dialog v-model:visible="dialog" modal :closable="!keyBusy" :close-on-escape="!keyBusy" :header="tr('nodes.key_new')" style="width: min(440px, 94vw)">
         <div v-if="created" class="ft-form">
             <p class="ft-muted" style="margin: 0">{{ tr('nodes.key_once') }}</p>
             <InputText :model-value="created" readonly class="ft-mono" data-testid="join-key-value" fluid />
@@ -366,12 +393,16 @@ async function applyTemplate(template: NodeTemplate) {
         </div>
         <form v-else class="ft-form" @submit.prevent="createKey">
             <div class="ft-field"><label>{{ tr('nodes.key_label') }}</label><InputText v-model="form.label" fluid /></div>
+            <div class="ft-field">
+                <label for="join-key-networks">{{ tr('nav.networks') }}</label>
+                <MultiSelect v-model="keyNetworkIds" :options="keyNetworks" option-label="name" option-value="id" input-id="join-key-networks" data-testid="join-key-networks" :disabled="keyBusy" fluid />
+            </div>
             <div class="ft-field"><label>{{ tr('nodes.key_max') }}</label><InputNumber v-model="form.max_uses" :min="1" fluid /></div>
             <div class="ft-field"><label>{{ tr('nodes.key_days') }}</label><InputNumber v-model="form.days" :min="1" fluid /></div>
             <div class="ft-field"><label>{{ tr('nodes.key_device_days') }}</label><InputNumber v-model="form.device_days" :min="1" :max="30" data-testid="join-key-device-days" fluid /></div>
             <div class="ft-row" style="justify-content: flex-end">
-                <Button type="button" :label="tr('common.cancel')" severity="secondary" text @click="dialog = false" />
-                <Button type="submit" :label="tr('common.create')" />
+                <Button type="button" :label="tr('common.cancel')" severity="secondary" text :disabled="keyBusy" @click="dialog = false" />
+                <Button type="submit" :label="tr('common.create')" :loading="keyBusy" />
             </div>
         </form>
     </Dialog>
