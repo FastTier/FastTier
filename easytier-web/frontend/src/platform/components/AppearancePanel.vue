@@ -7,6 +7,8 @@ import { locale, setLocale, tr, type MessageKey } from '../i18n';
 const id = useId();
 const details = ref<HTMLDetailsElement>();
 const trigger = ref<HTMLElement>();
+const language = ref<HTMLDetailsElement>();
+const languageTrigger = ref<HTMLElement>();
 const modeIcons = { auto: 'pi-desktop', light: 'pi-sun', dark: 'pi-moon' };
 const previews = computed(() => THEME_PRESETS.map(preset => ({
     preset,
@@ -14,8 +16,8 @@ const previews = computed(() => THEME_PRESETS.map(preset => ({
 })));
 
 function closeOnOutsideClick(event: PointerEvent) {
-    if (details.value?.open && !event.composedPath().includes(details.value)) {
-        details.value.open = false;
+    for (const panel of [details.value, language.value]) {
+        if (panel?.open && !event.composedPath().includes(panel)) panel.open = false;
     }
 }
 
@@ -26,18 +28,36 @@ function closeOnEscape(event: KeyboardEvent) {
     trigger.value?.focus();
 }
 
+function closeLanguage(event?: KeyboardEvent) {
+    if (!language.value?.open) return;
+    event?.stopPropagation();
+    language.value.open = false;
+    languageTrigger.value?.focus();
+}
+
+function selectLanguage(value: 'zh' | 'en') {
+    setLocale(value);
+    closeLanguage();
+}
+
 onMounted(() => document.addEventListener('pointerdown', closeOnOutsideClick));
 onUnmounted(() => document.removeEventListener('pointerdown', closeOnOutsideClick));
 </script>
 
 <template>
     <div class="ft-appearance-controls">
-        <button type="button" class="ft-appearance-trigger"
-            :aria-label="locale === 'zh' ? 'Switch to English' : '切换到简体中文'"
-            @click="setLocale(locale === 'zh' ? 'en' : 'zh')">
-            {{ locale === 'zh' ? 'EN' : '中' }}
-        </button>
-        <details ref="details" class="ft-appearance-control" @keydown.esc="closeOnEscape">
+        <details ref="language" :name="`${id}-panel`" class="ft-appearance-control" @keydown.esc="closeLanguage($event)">
+            <summary ref="languageTrigger" class="ft-appearance-trigger" :aria-label="locale === 'zh' ? '语言' : 'Language'" data-testid="language-open">
+                <i class="pi pi-globe" aria-hidden="true" />
+            </summary>
+            <div class="ft-appearance-panel ft-language-panel">
+                <div class="ft-mode-segment" role="group" :aria-label="locale === 'zh' ? '语言' : 'Language'">
+                    <button type="button" lang="zh-CN" :aria-pressed="locale === 'zh'" @click="selectLanguage('zh')">简体中文</button>
+                    <button type="button" lang="en" :aria-pressed="locale === 'en'" @click="selectLanguage('en')">English</button>
+                </div>
+            </div>
+        </details>
+        <details ref="details" :name="`${id}-panel`" class="ft-appearance-control" @keydown.esc="closeOnEscape">
             <summary ref="trigger" class="ft-appearance-trigger" :aria-label="tr('appearance.title')"
                 :title="tr('appearance.title')" data-testid="appearance-open">
                 <i class="pi pi-palette" aria-hidden="true" />

@@ -1524,7 +1524,7 @@ test('appearance opens from the login page on a narrow viewport', async () => {
         await guest.goto(`${base}/#/p/login`);
         const trigger = guest.getByTestId('appearance-open');
         await trigger.click();
-        const panel = guest.locator('.ft-appearance-panel');
+        const panel = guest.locator('.ft-appearance-panel:not(.ft-language-panel)');
         const box = await panel.boundingBox();
         assert.ok(box && box.x >= 0 && box.x + box.width <= 390);
         await panel.locator('[data-preset=glass]').click();
@@ -1534,6 +1534,12 @@ test('appearance opens from the login page on a narrow viewport', async () => {
         await guest.keyboard.press('Escape');
         await panel.waitFor({ state: 'hidden' });
         assert.equal(await trigger.evaluate(el => document.activeElement === el), true);
+        const languageTrigger = guest.getByTestId('language-open');
+        await languageTrigger.click();
+        const languagePanel = guest.locator('.ft-language-panel');
+        await languagePanel.getByRole('button', { name: '简体中文' }).click();
+        await languagePanel.waitFor({ state: 'hidden' });
+        await guest.waitForFunction(() => localStorage.getItem('ft-locale') === 'zh');
     } finally {
         await guest.close();
     }
