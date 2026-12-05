@@ -93,24 +93,49 @@ const pluginReady = computed(() => {
 const dnsForm = ref({ name: '', type: 'A', value: '', ttl: 300 });
 const dnsTypes = ['A', 'AAAA', 'CNAME', 'TXT', 'SRV', 'MX'];
 
+let loadSequence = 0;
 async function load() {
-    if (!orgId.value) return;
+    const sequence = ++loadSequence;
+    const org = orgId.value;
+    const networkId = id.value;
+    if (!org || route.name !== 'p-network') return;
     try {
-        network.value = await api.network(orgId.value, id.value);
-        nodes.value = (await api.nodes(orgId.value)).nodes;
-        records.value = (await api.dns(orgId.value, id.value)).records;
-        routes.value = (await api.routes(orgId.value, id.value)).routes;
-        forwards.value = (await api.forwards(orgId.value, id.value)).forwards;
-        apps.value = (await api.apps(orgId.value, id.value)).apps;
-        plugins.value = (await api.plugins(orgId.value, id.value)).plugins;
-        if (can.network()) {
-            const acl = await api.acl(orgId.value, id.value);
-            aclDefault.value = acl.default_action;
-            aclRules.value = JSON.stringify(acl.rules, null, 2);
-        }
-    } catch (error) { notify.fail(error); }
+        const [detail, fleet, dns, routing, forwarding, published, installed, acl] = await Promise.all([
+            api.network(org, networkId), api.nodes(org), api.dns(org, networkId), api.routes(org, networkId),
+            api.forwards(org, networkId), api.apps(org, networkId), api.plugins(org, networkId),
+            can.network() ? api.acl(org, networkId) : null,
+        ]);
+        if (sequence !== loadSequence) return;
+        network.value = detail;
+        nodes.value = fleet.nodes;
+        records.value = dns.records;
+        routes.value = routing.routes;
+        forwards.value = forwarding.forwards;
+        apps.value = published.apps;
+        plugins.value = installed.plugins;
+        aclDefault.value = acl?.default_action ?? 'allow';
+        aclRules.value = JSON.stringify(acl?.rules ?? [], null, 2);
+    } catch (error) {
+        if (sequence === loadSequence) notify.fail(error);
+    }
 }
-watch([orgId, id], load, { immediate: true });
+watch([orgId, id], () => {
+    network.value = null;
+    nodes.value = [];
+    joinNodeId.value = null;
+    joinIp.value = '';
+    routeForm.value = { kind: 'subnet', cidr: '', mapped_cidr: '', via_node_id: '', backup_node_id: '' };
+    forwardForm.value = { node_id: '', proto: 'tcp', public_port: null, target_ip: '', target_port: null, label: '' };
+    appForm.value = { node_id: '', host: '', scheme: 'http', target_ip: '', target_port: null, require: 'login', roles: '', emails: '', email_domains: '', label: '' };
+    pluginForm.value = { kind: 'wol', node_id: '', name: '', mac: '', host: '', busid: '', protocol: 'raw', display_name: '' };
+    dnsForm.value = { name: '', type: 'A', value: '', ttl: 300 };
+    aclError.value = '';
+    aclResult.value = '';
+    grantsOpen.value = false;
+    grantsApp.value = null;
+    tab.value = 'members';
+    void load();
+}, { immediate: true });
 
 const nodeName = (nodeId: string | null) => nodes.value.find(node => node.id === nodeId)?.name ?? nodeId ?? tr('common.none');
 
