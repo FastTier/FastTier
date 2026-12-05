@@ -172,7 +172,10 @@ impl ControlClient {
     /// Follows `/control/v2/events` until the revision differs from `known`,
     /// the server closes the stream, or `max` elapses.
     pub async fn watch(&self, known: u64, max: Duration) -> Result<Watch> {
-        let response = self.request(reqwest::Method::GET, "/control/v2/events").header("accept", "text/event-stream").send().await?;
+        let response = self.request(reqwest::Method::GET, "/control/v2/events")
+            .header("accept", "text/event-stream")
+            .timeout(max)
+            .send().await?;
         let status = response.status();
         if !status.is_success() {
             return Err(Self::failure(status.as_u16(), response.json::<Value>().await.ok()));
@@ -197,12 +200,10 @@ impl ControlClient {
                     }
                 }
             }
-            Ok(Watch::Closed)
+            Err(ControlError::Transport("event stream ended without a close event".into()))
         };
-        match tokio::time::timeout(max, read).await {
-            Ok(result) => result,
-            Err(_) => Ok(Watch::Closed),
-        }
+        tokio::time::timeout(max, read).await
+            .map_err(|_| ControlError::Transport("event stream timed out".into()))?
     }
 }
 

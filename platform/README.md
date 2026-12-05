@@ -21,6 +21,24 @@ cargo run -p fasttier-platform-server -- --listen 127.0.0.1:8788 --database plat
 cd platform/worker && pnpm install --ignore-workspace && pnpm dev   # wrangler dev
 ```
 
+### Windows manual testing
+
+From the repository root, run the platform API and web console in separate VS Code
+terminals (install workspace dependencies first with `pnpm install`).
+
+```powershell
+.\script\dev.ps1 -Target platform-api
+```
+
+```powershell
+.\script\dev.ps1 -Target web -Api http://127.0.0.1:8788 -Port 5173
+```
+
+Open `http://127.0.0.1:5173/#/p/register`. For the Node-hosted Worker backend on
+port 18787, set `PORT=18787` in its terminal before running `pnpm serve:node`
+(after `pnpm build:domain`), then pass `-Api http://127.0.0.1:18787 -Port 15173`
+to the console task and use `http://127.0.0.1:15173/#/p/register`.
+
 ## Test
 
 ```sh

@@ -163,6 +163,22 @@ async fn node_follows_the_map_over_sse() {
     follow_the_map(Transport::Sse).await;
 }
 
+#[tokio::test]
+async fn sse_requires_an_explicit_close_event() {
+    let app = axum::Router::new().route(
+        "/api/platform/v1/control/v2/events",
+        axum::routing::get(|| async {
+            ([("content-type", "text/event-stream")], "event: hello\ndata: {\"revision\":1}\n\n")
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = ControlClient::new(&url, None).unwrap();
+    let result = client.watch(1, Duration::from_secs(2)).await;
+    assert!(matches!(result, Err(fasttier_platform_client::ControlError::Transport(_))), "{result:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn node_follows_the_map_over_long_poll() {
     follow_the_map(Transport::LongPoll).await;

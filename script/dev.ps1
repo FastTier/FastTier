@@ -16,7 +16,7 @@
 param(
     [Parameter(Position = 0)]
     [ValidateSet('env', 'install', 'web', 'api', 'lib', 'app', 'build', 'core',
-        'test-lib', 'test-app', 'test-web', 'test-core', 'test-all')]
+        'platform-api', 'test-lib', 'test-app', 'test-web', 'test-core', 'test-all')]
     [string]$Target = 'web',
 
     # Backend the web dev server proxies /api to.
@@ -169,6 +169,12 @@ switch ($Target) {
 
     'api' {
         Invoke-Cargo (@('run', '-p', 'easytier-web', '--', '--no-web') + $Extra)
+    }
+
+    'platform-api' {
+        $env:CARGO_TARGET_DIR = Join-Path $root 'target\platform'
+        $database = Join-Path $env:CARGO_TARGET_DIR 'dev.db'
+        Invoke-Cargo (@('run', '-p', 'fasttier-platform-server', '--', '--listen', '127.0.0.1:8788', '--database', $database) + $Extra)
     }
 
     'lib' {
