@@ -124,7 +124,7 @@ async function copyRotated() {
         <div v-else class="ft-table-wrap"><table class="ft-table">
             <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('terminals.protocol') }}</th><th>{{ tr('terminals.node') }}</th><th>{{ tr('common.status') }}</th><th>{{ tr('nodes.seen') }}</th><th>{{ tr('devices.key_expires') }}</th><th /></tr></thead>
             <tbody><tr v-for="terminal in terminals" :key="terminal.id">
-                <td><RouterLink :to="{ name: 'p-device', params: { kind: 'terminal', deviceId: terminal.id } }">{{ terminal.name }}</RouterLink></td>
+                <td><RouterLink :to="{ name: 'p-terminal', params: { id: terminal.id } }">{{ terminal.name }}</RouterLink></td>
                 <td><span class="ft-tag">{{ terminal.protocol }}</span></td>
                 <td>{{ nodeName(terminal.node_id) }}</td>
                 <td>

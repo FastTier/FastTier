@@ -34,6 +34,10 @@
 .ft-brand small { display: block; font-size: 11px; color: var(--ft-sidebar-muted); font-weight: 400; letter-spacing: 0; }
 
 .ft-nav { display: flex; flex-direction: column; gap: 4px; flex: 1; min-height: 0; overflow-y: auto; }
+.ft-nav-group { display: grid; gap: 4px; }
+.ft-nav-group + .ft-nav-group { border-top: 1px solid var(--ft-border); margin-top: 6px; padding-top: 6px; }
+.ft-nav-heading { color: var(--ft-sidebar-muted); padding: 4px 12px; font-size: 11px; font-weight: 650; }
+@media (min-width: 861px) { .ft-app.is-collapsed .ft-nav-heading { display: none; } }
 .ft-nav-item {
   display: flex; align-items: center; gap: 12px; padding: 9px 12px; position: relative;
   color: var(--ft-sidebar-muted); text-decoration: none; cursor: pointer;

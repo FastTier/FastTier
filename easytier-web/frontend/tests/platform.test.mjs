@@ -33,7 +33,46 @@ before(async () => {
 
 after(async () => { await browser?.close(); });
 
-const shot = name => screenshotDir ? page.screenshot({ path: `${screenshotDir}/${name}.png` }) : Promise.resolve();
+const shot = name => screenshotDir ? page.screenshot({ path: `${screenshotDir}/${name}.png`, animations: 'disabled' }) : Promise.resolve();
+const setMobileViewport = async () => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForFunction(() => {
+        const sidebar = document.querySelector('.ft-sidebar');
+        const workspace = document.querySelector('.ft-workspace');
+        return sidebar?.getBoundingClientRect().right <= 1 && workspace?.getBoundingClientRect().left === 0;
+    });
+    const widths = await page.evaluate(() => ({
+        viewport: document.documentElement.clientWidth,
+        document: document.documentElement.scrollWidth,
+        body: document.body.scrollWidth,
+    }));
+    assert.ok(widths.document <= widths.viewport && widths.body <= widths.viewport,
+        `mobile page must fit without horizontal overflow: ${JSON.stringify(widths)}`);
+};
+
+const checkDeviceLayout = async name => {
+    const cards = page.locator('.device-detail > .ft-card');
+    await cards.first().waitFor();
+    const assertCardsFit = async () => {
+        const viewport = page.viewportSize().width;
+        const bounds = await cards.evaluateAll(elements => elements.map(element => {
+            const { left, right } = element.getBoundingClientRect();
+            return { left, right };
+        }));
+        assert.equal(bounds.length, 3);
+        assert.ok(bounds.every(({ left, right }) => left >= 0 && right <= viewport),
+            `${name} cards must fit within ${viewport}px: ${JSON.stringify(bounds)}`);
+    };
+    await assertCardsFit();
+    await shot(`${name}-desktop`);
+    try {
+        await setMobileViewport();
+        await assertCardsFit();
+        await shot(`${name}-mobile`);
+    } finally {
+        await page.setViewportSize({ width: 1440, height: 900 });
+    }
+};
 
 test('redirects anonymous visitors to the platform login', async () => {
     for (const [path, destination] of [['/', '/p'], ['/#/h', '/p'], ['/#/h/networks/old-id', '/p/networks'], ['/#/h/deviceList/device/old-id', '/p/nodes']]) {
@@ -59,8 +98,15 @@ test('registers, creates an organisation and a network', async () => {
     await page.locator('[data-testid=org-switch]').getByText(`Acme ${suffix}`).waitFor();
 
     await page.locator('[data-nav=p-org]').click();
-    await page.getByRole('group', { name: 'Organisation profile' }).waitFor();
-    await page.getByRole('group', { name: 'Device enrolment and security' }).waitFor();
+    await page.getByRole('region', { name: 'Organisation profile' }).waitFor();
+    await page.getByRole('region', { name: 'Device enrolment and security' }).waitFor();
+    await shot('organization-desktop');
+    try {
+        await setMobileViewport();
+        await shot('organization-mobile');
+    } finally {
+        await page.setViewportSize({ width: 1440, height: 900 });
+    }
     await page.getByRole('button', { name: 'Save', exact: true }).click();
 
     await page.locator('[data-nav=p-networks]').click();
@@ -84,8 +130,7 @@ test('adds a DNS record and evaluates an access rule', async () => {
 });
 
 test('creates a join key and an invitation', async () => {
-    await page.locator('[data-nav=p-devices]').click();
-    await page.getByRole('link', { name: 'Manage EasyTier hosts' }).click();
+    await page.locator('[data-nav=p-nodes]').click();
     await page.locator('[data-testid=new-key]').click();
     await page.getByRole('dialog').locator('.ft-field', { hasText: 'Label' }).locator('input').fill('contractors');
     await page.getByRole('dialog').locator('[data-testid=join-key-device-days] input').fill('2');
@@ -153,7 +198,8 @@ test('the platform admin sees the SMS outbox', async () => {
 });
 
 test('creates an organisation-wide traffic limit', async () => {
-    await page.locator('[data-nav=p-usage]').click();
+    await page.locator('[data-nav=p-org]').click();
+    await page.locator('a[href="#/p/organization/usage"]').click();
     await page.locator('[data-testid=new-limit]').click();
     const dialog = page.getByRole('dialog');
     await dialog.locator('.ft-field', { hasText: 'Traffic quota' }).locator('input').fill('5');
@@ -206,9 +252,17 @@ test('the overview board combines traffic and device health', async () => {
     assert.equal(await traffic.locator('div[title]').count(), 24, 'the board charts the whole day');
     const health = page.locator('[data-testid=overview-health]');
     await health.waitFor();
-    await health.getByText('Device health').waitFor();
-    await page.waitForTimeout(300);
+    await health.getByRole('heading', { name: 'Device health', exact: true }).waitFor();
     await shot('overview-board');
+    try {
+        await setMobileViewport();
+        const [trafficBox, healthBox] = await Promise.all([traffic.boundingBox(), health.boundingBox()]);
+        assert.ok(trafficBox && healthBox && trafficBox.y < healthBox.y, 'the mobile panels stack vertically');
+        assert.ok(trafficBox.x + trafficBox.width <= 390 && healthBox.x + healthBox.width <= 390);
+        await shot('overview-mobile');
+    } finally {
+        await page.setViewportSize({ width: 1440, height: 900 });
+    }
     await call('DELETE', `/orgs/${org}/nodes/${node.device_id}`);
 });
 
@@ -233,7 +287,8 @@ test('the super admin sells a plan and an organisation buys it with a redeem cod
     if (screenshotDir) await page.waitForTimeout(3000);
     await shot('admin');
 
-    await page.locator('[data-nav=p-billing]').click();
+    await page.locator('[data-nav=p-org]').click();
+    await page.locator('a[href="#/p/organization/billing"]').click();
     await page.locator('[data-testid=enforce-off]').waitFor();
     await page.locator('[data-testid=redeem-input]').fill(code);
     await page.locator('[data-testid=redeem-submit]').click();
@@ -260,7 +315,8 @@ test('an online payment is started from the billing page and credited by the gat
     await page.waitForFunction(() => document.querySelector('[data-testid=gw-key]')?.value === '********', undefined, { timeout: 5000 });
 
     await page.context().route('https://pay.example.com/**', route => route.fulfill({ body: 'gateway' }));
-    await page.locator('[data-nav=p-billing]').click();
+    await page.locator('[data-nav=p-org]').click();
+    await page.locator('a[href="#/p/organization/billing"]').click();
     await page.locator('[data-testid=topup]').click();
     await page.locator('[data-testid=topup-amount]').locator('input').fill('8');
     const [popup] = await Promise.all([page.context().waitForEvent('page'), page.locator('[data-testid=topup-go]').click()]);
@@ -277,7 +333,8 @@ test('an online payment is started from the billing page and credited by the gat
 
     await page.locator('[data-testid=redeem-input]').waitFor();
     await page.locator('[data-nav=p-admin]').click();
-    await page.locator('[data-nav=p-billing]').click();
+    await page.locator('[data-nav=p-org]').click();
+    await page.locator('a[href="#/p/organization/billing"]').click();
     await page.locator('[data-testid=balance]').getByText('23.00').waitFor();
     await page.locator('[data-testid=payments]').getByText('Paid').waitFor();
     await page.locator('[data-testid=ledger]').getByText('Online payment').waitFor();
@@ -306,7 +363,8 @@ test('configures stripe in the console and starts a card checkout', async () => 
         await page.waitForFunction(() => document.querySelector('[data-testid=gw-stripe-secret]')?.value === '********', undefined, { timeout: 5000 });
         await shot('admin-gateway');
 
-        await page.locator('[data-nav=p-billing]').click();
+        await page.locator('[data-nav=p-org]').click();
+        await page.locator('a[href="#/p/organization/billing"]').click();
         await page.locator('[data-testid=topup]').click();
         await page.locator('[data-testid=topup-amount]').locator('input').fill('12.50');
         await page.locator('[data-testid=topup-channel]').click();
@@ -505,31 +563,7 @@ test('an admin approves a managed device into a selected network', async () => {
     assert.equal(nodes.find(node => node.id === pending.device_id)?.owner_user_id, owner.id);
 });
 
-test('a user drops a file for the organisation and downloads it', async () => {
-    await page.goto(`${base}/#/p/files`);
-    await page.reload();
-    await page.locator('[data-testid=file-input]').waitFor();
-    await page.locator('[data-testid=file-input]').setInputFiles({ name: 'hello.txt', mimeType: 'text/plain', buffer: Buffer.from('hello taildrop') });
-    await page.locator('[data-testid=file-upload]').click();
-    const row = page.locator('[data-file="hello.txt"]');
-    await row.waitFor();
-    await row.getByText('Everyone in the organisation').waitFor();
-    await page.waitForTimeout(400);
-    await shot('files');
-
-    const [download] = await Promise.all([page.waitForEvent('download'), row.locator('[data-testid=file-download]').click()]);
-    assert.equal(download.suggestedFilename(), 'hello.txt');
-
-    const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
-    const org = (await (await fetch(`${base}/api/platform/v1/me`, { headers: { authorization: `Bearer ${token}` } })).json()).orgs[0].id;
-    const files = (await (await fetch(`${base}/api/platform/v1/orgs/${org}/files`, { headers: { authorization: `Bearer ${token}` } })).json()).files;
-    const file = files.find((entry) => entry.name === 'hello.txt');
-    assert.equal(file.size, 14);
-    const content = await (await fetch(`${base}/api/platform/v1/orgs/${org}/files/${file.id}`, { headers: { authorization: `Bearer ${token}` } })).text();
-    assert.equal(content, 'hello taildrop');
-});
-
-test('file delivery from device details locks the recipient', async () => {
+test('file delivery from node details locks the recipient and hides other drops', async () => {
     const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
     const call = async (method, path, body) => {
         const response = await fetch(`${base}/api/platform/v1${path}`, {
@@ -542,29 +576,47 @@ test('file delivery from device details locks the recipient', async () => {
     const org = (await call('GET', '/me')).orgs.find(entry => entry.name === `Acme ${suffix}`);
     const key = await call('POST', `/orgs/${org.id}/join-keys`, { max_uses: 1 });
     const device = await call('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'File host' });
-    await page.goto(`${base}/#/p/devices`);
-    const host = page.getByRole('link', { name: 'File host', exact: true });
-    await host.waitFor();
-    const kind = page.getByRole('combobox', { name: 'Kind', exact: true });
-    await kind.click();
-    await page.getByRole('option', { name: 'Access terminal', exact: true }).click();
-    await host.waitFor({ state: 'hidden' });
-    await kind.click();
-    await page.getByRole('option', { name: 'Managed host', exact: true }).click();
-    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
-    await host.click();
+    const secondKey = await call('POST', `/orgs/${org.id}/join-keys`, { max_uses: 1 });
+    const other = await call('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: secondKey.key, name: 'Other file host' });
+    const headers = { authorization: `Bearer ${token}`, 'content-type': 'text/plain' };
+    const orgFiles = `${base}/api/platform/v1/orgs/${org.id}/files`;
+    for (const [name, to] of [['organisation.txt', 'org'], ['other.txt', `node:${other.device_id}`]]) {
+        const response = await fetch(`${orgFiles}?${new URLSearchParams({ name, to })}`, { method: 'POST', headers, body: name });
+        assert.ok(response.ok, `${name} -> ${response.status}`);
+    }
+
+    await page.locator('[data-nav=p-nodes]').click();
+    await page.reload();
+    await page.getByRole('link', { name: 'File host', exact: true }).click();
+    const nodePath = `/p/nodes/${device.device_id}`;
+    await page.waitForURL(url => url.hash === `#${nodePath}`);
+    await page.getByRole('heading', { name: 'File host', exact: true }).waitFor();
+    await checkDeviceLayout('node-detail');
     await page.getByRole('link', { name: 'Drop a file', exact: true }).click();
+    await page.waitForURL(url => url.hash.split('?')[0] === `#${nodePath}/files`);
     await page.getByTestId('file-device-recipient').getByText(/File host/).waitFor();
     assert.equal(await page.getByTestId('file-target').count(), 0);
     const file = { name: 'device.txt', mimeType: 'text/plain', buffer: Buffer.from('device delivery') };
     await page.getByTestId('file-input').setInputFiles(file);
     await page.getByTestId('file-upload').click();
-    await page.locator('[data-file="device.txt"]').waitFor();
+    const row = page.locator('[data-file="device.txt"]');
+    await row.waitFor();
+    assert.equal(await page.locator('[data-file]').count(), 1);
+    await shot('files');
+    const [download] = await Promise.all([page.waitForEvent('download'), row.getByTestId('file-download').click()]);
+    assert.equal(download.suggestedFilename(), file.name);
     const saved = (await call('GET', `/orgs/${org.id}/files`)).files.find(entry => entry.name === file.name);
-    assert.deepEqual([saved?.target_kind, saved?.target_id], ['node', device.device_id]);
-    await page.goto(`${base}/#/p/files?device=node:${device.device_id}&org=unavailable`);
-    await page.getByTestId('file-input').setInputFiles(file);
-    assert.ok(await page.getByTestId('file-upload').isDisabled());
+    assert.deepEqual([saved?.target_kind, saved?.target_id, saved?.size], ['node', device.device_id, file.buffer.length]);
+    const content = await fetch(`${orgFiles}/${saved.id}`, { headers });
+    assert.equal(await content.text(), file.buffer.toString());
+
+    await page.goto(`${base}/#/p/nodes/${other.device_id}/files`);
+    await page.getByTestId('file-device-recipient').getByText(/Other file host/).waitFor();
+    assert.deepEqual(await page.locator('[data-file]').evaluateAll(rows => rows.map(row => row.getAttribute('data-file'))), ['other.txt']);
+    await page.goto(`${base}/#${nodePath}/files?org=unavailable`);
+    await page.getByText('This device is unavailable in the current organisation.', { exact: true }).waitFor();
+    assert.equal(await page.getByTestId('file-input').count(), 0);
+    assert.equal(await page.getByTestId('files').count(), 0);
 });
 
 test('the legacy config-server card is offered only by the rust backend', async () => {
@@ -575,35 +627,47 @@ test('the legacy config-server card is offered only by the rust backend', async 
     else await page.locator('[data-testid=legacy-save]').waitFor();
 });
 
-test('registers a LAN asset behind a network gateway and removes the inventory entry', async () => {
-    const session = await (await fetch(`${base}/api/platform/v1/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ identifier: `admin-${suffix}@example.com`, password: 'correct-horse-battery' }) })).json();
-    const api = async (path, body) => {
-        const r = await fetch(`${base}/api/platform/v1${path}`, { method: body ? 'POST' : 'GET', headers: { authorization: `Bearer ${session.token}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
-        assert.ok(r.ok, `${path} ${r.status}`);
-        return r.json();
+test('navigation omits LAN inventory and keeps the existing LAN asset API', async t => {
+    const token = await page.evaluate(() => localStorage.getItem('ft-platform-token'));
+    const api = async (path, body, method = body === undefined ? 'GET' : 'POST') => {
+        const r = await fetch(`${base}/api/platform/v1${path}`, { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        assert.ok(r.ok, `${method} ${path} -> ${r.status}`);
+        return r.status === 204 ? null : r.json();
     };
     const org = (await api('/me')).orgs.find(o => o.name === `Acme ${suffix}`);
-    const network = (await api(`/orgs/${org.id}/networks`)).networks[0];
+    const network = (await api(`/orgs/${org.id}/networks`)).networks.find(n => n.name === 'Office');
     const key = await api(`/orgs/${org.id}/join-keys`, { network_ids: [network.id], label: 'LAN inventory' });
     const node = await api('/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'lan-gateway' });
-    await page.goto(`${base}/#/p/devices`);
-    await page.getByRole('button', { name: 'Register LAN asset' }).click();
-    const dialog = page.getByRole('dialog');
-    await dialog.getByLabel('Name', { exact: true }).fill('Office printer');
-    await dialog.getByLabel('LAN IPv4 address').fill('192.168.10.20');
-    await dialog.getByLabel('Networks').selectOption(network.id);
-    await dialog.getByLabel('Gateway').selectOption(node.device_id);
-    await dialog.getByRole('button', { name: 'Register LAN asset' }).click();
-    await page.getByRole('heading', { name: 'Office printer' }).waitFor();
-    await page.getByText('192.168.10.20', { exact: true }).waitFor();
-    await page.getByRole('link', { name: 'lan-gateway' }).waitFor();
-    assert.equal(await page.getByRole('link', { name: 'New session' }).count(), 0);
-    await page.goto(`${base}/#/p/devices`);
-    await page.getByRole('link', { name: 'Office printer' }).click();
-    await page.getByRole('button', { name: 'Delete' }).click();
-    await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
-    await page.waitForURL('**/#/p/devices');
-    assert.equal(await page.getByRole('link', { name: 'Office printer' }).count(), 0);
+    const assets = `/orgs/${org.id}/lan-assets`;
+    const asset = await api(assets, { name: 'Office printer', address: '192.168.10.20', network_id: network.id, gateway_id: node.device_id });
+    assert.ok((await api(assets)).assets.some(entry => entry.id === asset.id));
+    t.after(async () => {
+        await api(`${assets}/${asset.id}`, undefined, 'DELETE');
+        assert.ok(!(await api(assets)).assets.some(entry => entry.id === asset.id));
+    });
+
+    const requests = [];
+    const onRequest = request => {
+        if (/\/lan-assets(?:\/|$)/.test(new URL(request.url()).pathname)) requests.push(request.url());
+    };
+    page.on('request', onRequest);
+    t.after(() => page.off('request', onRequest));
+    for (const nav of ['p-overview', 'p-networks', 'p-nodes', 'p-terminals', 'p-org']) {
+        const link = page.locator(`[data-nav=${nav}]`);
+        const href = await link.getAttribute('href');
+        await link.click();
+        await page.waitForURL(url => url.hash === href);
+    }
+    assert.equal(await page.locator('[data-nav=p-devices], [data-nav=p-ssh], [data-nav=p-files], [data-nav=p-usage], [data-nav=p-billing]').count(), 0);
+    for (const [legacy, current] of [['devices', 'nodes'], ['ssh', 'nodes'], ['files', 'nodes'], [`devices/lan/${asset.id}`, 'networks'], ['usage', 'organization/usage'], ['billing', 'organization/billing']]) {
+        await page.goto(`${base}/#/p/${legacy}`);
+        await page.waitForURL(url => url.hash === `#/p/${current}`);
+    }
+    await page.goto(`${base}/#/p/networks/${network.id}`);
+    await page.getByRole('heading', { name: /Office/ }).waitFor();
+    assert.equal(await page.getByRole('tab', { name: /LAN assets/i }).count(), 0);
+    assert.equal(await page.getByText('Office printer', { exact: true }).count(), 0);
+    assert.deepEqual(requests, []);
 });
 
 test('a user adds a WireGuard terminal and receives a scannable config', async () => {
@@ -624,8 +688,7 @@ test('a user adds a WireGuard terminal and receives a scannable config', async (
     const node = await api('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'wg-edge', public_key: 'hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=' });
     await api('POST', '/control/v2/report', { public_addrs: ['udp://198.51.100.7:11010'], wg_port: 51821 }, node.device_token);
 
-    await page.locator('[data-nav=p-devices]').click();
-    await page.getByRole('link', { name: 'Manage access terminals' }).click();
+    await page.locator('[data-nav=p-terminals]').click();
     await page.locator('[data-testid=terminal-add]').click();
     const dialog = page.getByRole('dialog');
     await dialog.locator('[data-testid=terminal-name]').fill('my-phone');
@@ -646,11 +709,25 @@ test('a user adds a WireGuard terminal and receives a scannable config', async (
     await shot('terminal-config');
 
     await page.getByRole('dialog', { name: 'WireGuard configuration' }).getByRole('button', { name: /close/i }).click();
-    await page.locator('tbody').getByText('my-phone').waitFor();
     await page.locator('tbody').getByText('wg-edge').waitFor();
+    await page.getByRole('link', { name: 'my-phone', exact: true }).click();
+    const terminalPath = new URL(page.url()).hash.split('?')[0];
+    assert.match(terminalPath, /^#\/p\/terminals\/[^/]+$/);
+    await page.getByRole('heading', { name: 'my-phone', exact: true }).waitFor();
+    await checkDeviceLayout('terminal-detail');
+    await page.getByRole('link', { name: 'Drop a file', exact: true }).click();
+    await page.waitForURL(url => url.hash.split('?')[0] === `${terminalPath}/files`);
+    await page.getByTestId('file-device-recipient').getByText(/my-phone/).waitFor();
+    const terminalFile = { name: 'terminal.txt', mimeType: 'text/plain', buffer: Buffer.from('terminal delivery') };
+    await page.getByTestId('file-input').setInputFiles(terminalFile);
+    await page.getByTestId('file-upload').click();
+    await page.locator('[data-file="terminal.txt"]').waitFor();
+    const terminalFiles = (await api('GET', `/orgs/${org.id}/files`, undefined, login.token)).files;
+    const saved = terminalFiles.find(entry => entry.name === terminalFile.name);
+    assert.deepEqual([saved?.target_kind, saved?.target_id], ['terminal', terminalPath.split('/').at(-1)]);
+    assert.equal(await page.locator('[data-file]').count(), 1);
 
-    await page.locator('[data-nav=p-devices]').click();
-    await page.getByRole('link', { name: 'Manage EasyTier hosts' }).click();
+    await page.locator('[data-nav=p-nodes]').click();
     await page.locator('tr', { hasText: 'wg-edge' }).locator('[data-testid=edit-node]').click();
     const edit = page.getByRole('dialog');
     await edit.locator('#wg-port input, input#wg-port').first().fill('51900');
@@ -703,7 +780,7 @@ test('member local SSH requires a separate group grant and a target-free confirm
     await client.getByRole('checkbox', { name: /Allow local SSH/, checked: false }).waitFor();
     assert.deepEqual(writes, ['PUT', 'DELETE']);
     role = 'member';
-    await visit('devices/node/node-1');
+    await visit('nodes/node-1');
     await client.getByRole('heading', { name: node.name }).waitFor();
     const connect = client.getByRole('link', { name: 'Connect to device via SSH' });
     assert.equal(await connect.count(), 0);
@@ -714,6 +791,7 @@ test('member local SSH requires a separate group grant and a target-free confirm
     ready = true;
     await client.reload();
     await connect.click();
+    await client.waitForURL(url => url.hash.split('?')[0] === '#/p/nodes/node-1/ssh');
     const dialog = client.getByRole('dialog');
     await dialog.getByText(/recorded SSH session on Build host/).waitFor();
     assert.equal(await dialog.locator('input, select, textarea').count(), 0);
@@ -746,8 +824,9 @@ test('an admin runs a browser SSH session and reads its recording', async () => 
         body: '{}',
     });
 
-    await page.goto(`${base}/#/p/devices/node/${node.device_id}`);
+    await page.goto(`${base}/#/p/nodes/${node.device_id}`);
     await page.getByRole('link', { name: 'New session', exact: true }).click();
+    await page.waitForURL(url => url.hash.split('?')[0] === `#/p/nodes/${node.device_id}/ssh`);
     const dialog = page.getByRole('dialog');
     assert.equal(await dialog.getByTestId('ssh-target').inputValue(), 'localhost');
     await dialog.locator('[data-testid=ssh-target]').fill('root@10.126.0.9:2222');
@@ -1009,7 +1088,7 @@ test('an admin wakes a machine through the plugins tab', async () => {
     const node = await api('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'wol-edge' });
     const pendingJobs = async () => (await api('GET', '/control/v2/map', undefined, node.device_token)).networks.flatMap(entry => entry.jobs ?? []);
 
-    await page.goto(`${base}/#/p/devices/node/${node.device_id}`);
+    await page.goto(`${base}/#/p/nodes/${node.device_id}`);
     await page.getByRole('link', { name: 'Plugins', exact: true }).click();
     await page.getByTestId('plugin-node').getByText('wol-edge', { exact: true }).waitFor();
     await page.locator('[data-testid=plugin-name]').fill('desk-pc');
@@ -1123,8 +1202,7 @@ test('an admin sets a key lifetime and rotates a node key from the console', asy
     const node = await api('POST', '/control/v2/enroll', { kind: 'node', method: 'join_key', join_key: key.key, name: 'key-edge' });
     assert.ok(node.key_expires_at > Date.now() / 1000 + 29 * 86_400, String(node.key_expires_at));
 
-    await page.locator('[data-nav=p-devices]').click();
-    await page.getByRole('link', { name: 'Manage EasyTier hosts' }).click();
+    await page.locator('[data-nav=p-nodes]').click();
     const row = page.locator('tbody tr', { hasText: 'key-edge' });
     await row.waitFor({ timeout: 8000 });
     await shot('device-keys');
@@ -1639,8 +1717,8 @@ test('collapsing the sidebar keeps two-character labels', async () => {
     try {
         await page.setViewportSize({ width: 390, height: 844 });
         await page.getByRole('button', { name: 'Menu', exact: true }).click();
-        await page.locator('[data-nav=p-devices] .ft-nav-label').waitFor({ state: 'visible' });
-        await page.locator('[data-nav=p-devices] .ft-nav-short').waitFor({ state: 'hidden' });
+        await page.locator('[data-nav=p-nodes] .ft-nav-label').waitFor({ state: 'visible' });
+        await page.locator('[data-nav=p-nodes] .ft-nav-short').waitFor({ state: 'hidden' });
         await shot('sidebar-mobile');
         await page.getByRole('complementary', { name: 'Primary' }).getByRole('button', { name: 'Close', exact: true }).click();
     } finally {

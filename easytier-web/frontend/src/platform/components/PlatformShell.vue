@@ -34,28 +34,32 @@ watch(() => route.fullPath, () => { mobileOpen.value = false; });
 
 interface NavEntry { name: string; icon: string; label: MessageKey; show: () => boolean }
 
-const nav: NavEntry[] = [
-    { name: 'p-overview', icon: 'pi pi-home', label: 'nav.overview', show: () => true },
-    { name: 'p-devices', icon: 'pi pi-desktop', label: 'nav.devices', show: () => true },
-    { name: 'p-networks', icon: 'pi pi-sitemap', label: 'nav.networks', show: () => true },
-    { name: 'p-ssh', icon: 'pi pi-desktop', label: 'nav.ssh', show: () => can.network() },
-    { name: 'p-files', icon: 'pi pi-paperclip', label: 'nav.files', show: () => true },
-    { name: 'p-usage', icon: 'pi pi-chart-line', label: 'nav.usage', show: () => can.network() },
-    { name: 'p-billing', icon: 'pi pi-wallet', label: 'nav.billing', show: () => can.billing() },
-    { name: 'p-members', icon: 'pi pi-users', label: 'nav.members', show: () => true },
-    { name: 'p-audit', icon: 'pi pi-history', label: 'nav.audit', show: () => can.audit() },
-    { name: 'p-webhooks', icon: 'pi pi-bolt', label: 'nav.webhooks', show: () => can.network() },
-    { name: 'p-org', icon: 'pi pi-cog', label: 'nav.organization', show: () => can.manage() },
-    { name: 'p-admin', icon: 'pi pi-shield', label: 'nav.platform', show: () => can.platform() },
+const groups: { label: MessageKey; entries: NavEntry[] }[] = [
+    { label: 'nav.group_network', entries: [
+        { name: 'p-overview', icon: 'pi pi-home', label: 'nav.overview', show: () => true },
+        { name: 'p-networks', icon: 'pi pi-sitemap', label: 'nav.networks', show: () => true },
+        { name: 'p-nodes', icon: 'pi pi-server', label: 'nav.nodes', show: () => true },
+        { name: 'p-terminals', icon: 'pi pi-mobile', label: 'nav.terminals', show: () => true },
+    ] },
+    { label: 'nav.group_organization', entries: [
+        { name: 'p-org', icon: 'pi pi-cog', label: 'nav.organization', show: () => true },
+        { name: 'p-members', icon: 'pi pi-users', label: 'nav.members', show: () => true },
+        { name: 'p-audit', icon: 'pi pi-history', label: 'nav.audit', show: () => can.audit() },
+        { name: 'p-webhooks', icon: 'pi pi-bolt', label: 'nav.webhooks', show: () => can.network() },
+    ] },
+    { label: 'nav.group_platform', entries: [
+        { name: 'p-admin', icon: 'pi pi-shield', label: 'nav.platform', show: () => can.platform() },
+    ] },
 ];
-
-const visibleNav = computed(() => nav.filter(item => item.show()));
+const visibleNav = computed(() => groups.map(group => ({ ...group, entries: group.entries.filter(item => item.show()) })).filter(group => group.entries.length));
 const shortLabel = (key: MessageKey) => Array.from(tr(key)).slice(0, 2).join('');
 const isActive = (name: string) => route.name === name
     || (name === 'p-networks' && route.name === 'p-network')
-    || (name === 'p-devices' && route.name === 'p-device');
+    || (name === 'p-org' && ['p-billing', 'p-usage'].includes(String(route.name)))
+    || (name === 'p-nodes' && route.path.startsWith('/p/nodes/'))
+    || (name === 'p-terminals' && route.path.startsWith('/p/terminals/'));
 const pageTitle = computed(() => {
-    const entry = nav.find(item => isActive(item.name));
+    const entry = groups.flatMap(group => group.entries).find(item => isActive(item.name));
     return entry ? tr(entry.label) : tr('app.name');
 });
 
@@ -97,12 +101,15 @@ const initial = computed(() => Array.from(session.user?.display_name || '?')[0]?
             </div>
             <Button v-if="mobileOpen" class="ft-mobile-toggle" icon="pi pi-times" text rounded :aria-label="tr('common.close')" @click="mobileOpen = false" />
             <nav class="ft-nav">
-                <router-link v-for="item in visibleNav" :key="item.name" :to="{ name: item.name }" class="ft-nav-item"
-                    :class="{ 'is-active': isActive(item.name) }" :title="tr(item.label)" :data-nav="item.name">
-                    <i :class="item.icon" />
-                    <span class="ft-nav-label">{{ tr(item.label) }}</span>
-                    <span class="ft-nav-short">{{ shortLabel(item.label) }}</span>
-                </router-link>
+                <div v-for="group in visibleNav" :key="group.label" class="ft-nav-group" role="group" :aria-label="tr(group.label)">
+                    <div class="ft-nav-heading">{{ tr(group.label) }}</div>
+                    <router-link v-for="item in group.entries" :key="item.name" :to="{ name: item.name }" class="ft-nav-item"
+                        :class="{ 'is-active': isActive(item.name) }" :title="tr(item.label)" :aria-label="tr(item.label)" :data-nav="item.name">
+                        <i :class="item.icon" aria-hidden="true" />
+                        <span class="ft-nav-label">{{ tr(item.label) }}</span>
+                        <span class="ft-nav-short" aria-hidden="true">{{ shortLabel(item.label) }}</span>
+                    </router-link>
+                </div>
             </nav>
             <div class="ft-side-foot">
                 <a class="ft-nav-item ft-collapse-toggle" role="button" tabindex="0" data-nav="collapse"

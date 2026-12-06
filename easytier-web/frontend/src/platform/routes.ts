@@ -35,15 +35,39 @@ export const platformRoutes: RouteRecordRaw[] = [
             { path: '', name: 'p-overview', component: OverviewPage },
             { path: 'networks', name: 'p-networks', component: NetworksPage },
             { path: 'networks/:id', name: 'p-network', component: NetworkDetailPage },
-            { path: 'devices', name: 'p-devices', component: DevicesPage },
-            { path: 'devices/:kind(node|terminal|lan)/:deviceId', name: 'p-device', component: DevicesPage },
             { path: 'nodes', name: 'p-nodes', component: NodesPage },
+            { path: 'nodes/:id', name: 'p-node', component: DevicesPage, props: { kind: 'node' } },
+            { path: 'nodes/:id/ssh', name: 'p-node-ssh', component: SshPage },
+            { path: 'nodes/:id/files', name: 'p-node-files', component: FilesPage, props: { kind: 'node' } },
             { path: 'terminals', name: 'p-terminals', component: TerminalsPage },
-            { path: 'ssh', name: 'p-ssh', component: SshPage },
-            { path: 'files', name: 'p-files', component: FilesPage },
+            { path: 'terminals/:id', name: 'p-terminal', component: DevicesPage, props: { kind: 'terminal' } },
+            { path: 'terminals/:id/files', name: 'p-terminal-files', component: FilesPage, props: { kind: 'terminal' } },
             { path: 'members', name: 'p-members', component: MembersPage },
-            { path: 'usage', name: 'p-usage', component: UsagePage },
-            { path: 'billing', name: 'p-billing', component: BillingPage },
+            { path: 'organization/usage', name: 'p-usage', component: UsagePage },
+            { path: 'organization/billing', name: 'p-billing', component: BillingPage },
+            { path: 'devices', redirect: { name: 'p-nodes' } },
+            { path: 'devices/node/:id', redirect: to => ({ name: 'p-node', params: { id: to.params.id } }) },
+            { path: 'devices/terminal/:id', redirect: to => ({ name: 'p-terminal', params: { id: to.params.id } }) },
+            { path: 'devices/lan/:id', redirect: { name: 'p-networks' } },
+            {
+                path: 'ssh', redirect: to => {
+                    const { device, org } = to.query;
+                    return typeof device === 'string' && device && typeof org === 'string' && org
+                        ? { name: 'p-node-ssh', params: { id: device }, query: { org } }
+                        : { name: 'p-nodes', query: {} };
+                },
+            },
+            {
+                path: 'files', redirect: to => {
+                    const { device, org } = to.query;
+                    const match = typeof device === 'string' ? /^(node|terminal):([^:]+)$/.exec(device) : null;
+                    return match && typeof org === 'string' && org
+                        ? { name: match[1] === 'node' ? 'p-node-files' : 'p-terminal-files', params: { id: match[2]! }, query: { org } }
+                        : { name: 'p-nodes', query: {} };
+                },
+            },
+            { path: 'usage', redirect: { name: 'p-usage' } },
+            { path: 'billing', redirect: { name: 'p-billing' } },
             { path: 'admin', name: 'p-admin', component: AdminPage },
             { path: 'audit', name: 'p-audit', component: AuditPage },
             { path: 'webhooks', name: 'p-webhooks', component: WebhooksPage },

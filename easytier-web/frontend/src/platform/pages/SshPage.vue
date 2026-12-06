@@ -1,80 +1,102 @@
 <script setup lang="ts">
-import { nextTick, onUnmounted, ref, watch } from 'vue';
-import { useRoute, useRouter } from 'vue-router';
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import Button from 'primevue/button';
 import Dialog from 'primevue/dialog';
 import InputText from 'primevue/inputtext';
-import Select from 'primevue/select';
 import { api, type NodeInfo, type SshChunk, type SshSession } from '../api';
 import { can, currentOrg, session as identity } from '../session';
 import { tr } from '../i18n';
 import { formatTime, useConfirmDelete, useNotify } from '../use';
 
 const route = useRoute();
-const router = useRouter();
 const notify = useNotify();
 const confirmDelete = useConfirmDelete();
 const sessions = ref<SshSession[]>([]);
-const nodes = ref<NodeInfo[]>([]);
+const node = ref<NodeInfo>();
 const busy = ref(false);
+const loading = ref(false);
+const failed = ref(false);
 const adding = ref(false);
-const form = ref({ device_id: '', target: '', title: '' });
+const form = ref({ target: '', title: '' });
+const orgId = computed(() => currentOrg.value?.id);
+const id = computed(() => typeof route.params.id === 'string' ? route.params.id : undefined);
+const scope = computed(() => {
+    const org = orgId.value;
+    if (route.name !== 'p-node-ssh' || !org || !id.value || (route.query.org !== undefined && route.query.org !== org)) return '';
+    return `${org}:${id.value}:${currentOrg.value?.role}:${identity.user?.id}`;
+});
+const loadedScope = ref('');
+const accessible = computed(() => !!scope.value && loadedScope.value === scope.value && !!node.value);
+const canStart = computed(() => accessible.value && node.value?.online && node.value.status === 'active'
+    && (can.network() || (node.value.local_ssh_allowed === true && node.value.local_ssh_ready === true)));
 
-async function load() {
-    const org = currentOrg.value;
-    if (!org) return;
+let loadVersion = 0;
+async function load(autoOpen = false) {
+    const org = orgId.value;
+    const nodeId = id.value;
+    const context = scope.value;
+    const version = ++loadVersion;
+    const isCurrent = () => version === loadVersion && scope.value === context;
+    loading.value = !!context;
+    failed.value = false;
+    if (!org || !nodeId || !context) return;
     try {
-        const [list, fleet] = await Promise.all([api.sshSessions(org.id), api.nodes(org.id)]);
-        if (currentOrg.value?.id !== org.id) return;
-        sessions.value = can.network() ? list.sessions : list.sessions.filter(s => s.mode === 'member_local'
-            && s.user_id === identity.user?.id && s.org_id === org.id
-            && fleet.nodes.some(n => n.id === s.device_id && n.local_ssh_allowed === true));
-        nodes.value = fleet.nodes;
+        const { nodes } = await api.nodes(org);
+        const selected = nodes.find(item => item.id === nodeId);
+        if (!isCurrent()) return;
+        if (!selected || (!can.network() && selected.local_ssh_allowed !== true)) {
+            node.value = undefined;
+            sessions.value = [];
+            adding.value = false;
+            closeViewer();
+            return;
+        }
+        const { sessions: list } = await api.sshSessions(org);
+        if (!isCurrent()) return;
+        sessions.value = list.filter(entry => entry.device_id === nodeId && entry.org_id === org
+            && (can.network() || (entry.mode === 'member_local' && entry.user_id === identity.user?.id)));
+        node.value = selected;
+        loadedScope.value = context;
+        if (autoOpen) openAdd();
     } catch (error) {
-        if (currentOrg.value?.id !== org.id) return;
-        nodes.value = [];
+        if (!isCurrent()) return;
+        failed.value = true;
+        node.value = undefined;
         sessions.value = [];
         adding.value = false;
         closeViewer();
         notify.fail(error);
+    } finally {
+        if (isCurrent()) loading.value = false;
     }
 }
 
-const nodeOptions = () => nodes.value.map(node => ({ label: `${node.name}${node.online ? '' : ' (offline)'}`, value: node.id }));
-
 function openAdd() {
-    form.value = { device_id: nodeOptions()[0]?.value ?? '', target: '', title: '' };
+    if (!canStart.value || !node.value) return;
+    form.value = { target: 'localhost', title: node.value.name };
     adding.value = true;
 }
-
-watch([() => route.query.device, () => route.query.org, nodes], ([id, org, fleet]) => {
-    if (route.name !== 'p-ssh' || org !== currentOrg.value?.id) return;
-    const device = fleet.find(node => node.id === id && node.online && node.status === 'active' && (can.network() || (node.local_ssh_allowed === true && node.local_ssh_ready === true)));
-    if (!device) return;
-    form.value = { device_id: device.id, target: 'localhost', title: device.name };
-    adding.value = true;
-    const { device: _device, org: _org, ...query } = route.query;
-    void router.replace({ query });
-}, { immediate: true });
 
 const targetLooksValid = () => /^([A-Za-z0-9._-]{1,64}@)?[A-Za-z0-9._-]{1,253}(:\d{1,5})?$/.test(form.value.target.trim()) && !form.value.target.trim().startsWith('-');
 
 async function create() {
     const org = currentOrg.value;
     const target = form.value.target.trim();
-    const device_id = form.value.device_id;
+    const device_id = node.value?.id;
+    const context = scope.value;
     const admin = can.network();
-    if (!org || busy.value || !device_id) return;
-    if (admin ? !targetLooksValid() : !nodes.value.some(n => n.id === device_id && n.online && n.status === 'active' && n.local_ssh_allowed === true && n.local_ssh_ready === true)) return;
+    if (!org || busy.value || !device_id || !canStart.value || (admin && !targetLooksValid())) return;
     busy.value = true;
     try {
         const created = await api.createSshSession(org.id, admin ? { device_id, target, title: form.value.title.trim() } : { device_id, mode: 'member_local' });
-        if (currentOrg.value?.id !== org.id) return;
+        if (scope.value !== context) return;
         adding.value = false;
         notify.ok(tr('ssh.pending'));
         await load();
-        if (currentOrg.value?.id === org.id && sessions.value.some(s => s.id === created.id)) await open(created);
-    } catch (error) { notify.fail(error); } finally { busy.value = false; }
+        const session = sessions.value.find(entry => entry.id === created.id);
+        if (scope.value === context && session) await open(session);
+    } catch (error) { if (scope.value === context) notify.fail(error); } finally { busy.value = false; }
 }
 
 // ---------------------------------------------------------------- recording
@@ -86,12 +108,13 @@ let outputCursor = 0;
 let inputCursor = 0;
 let timer: number | null = null;
 
-watch([() => currentOrg.value?.id, () => currentOrg.value?.role, () => identity.user?.id], () => {
+watch(scope, () => {
     adding.value = false;
     closeViewer();
-    nodes.value = [];
+    node.value = undefined;
+    loadedScope.value = '';
     sessions.value = [];
-    void load();
+    void load(true);
 }, { immediate: true });
 
 const decoder = new TextDecoder();
@@ -111,6 +134,8 @@ async function scrollToBottom() {
 }
 
 async function open(session: SshSession) {
+    if (!accessible.value || !sessions.value.includes(session)) return;
+    stopPolling();
     viewing.value = session;
     transcript.value = '';
     typed.value = '';
@@ -123,10 +148,12 @@ async function open(session: SshSession) {
 async function refresh(first = false) {
     const org = currentOrg.value;
     const session = viewing.value;
-    if (!org || !session) return;
+    const context = scope.value;
+    if (!accessible.value || !org || !session) return;
+    const isCurrent = () => scope.value === context && viewing.value?.id === session.id;
     try {
         const detail = await api.sshSession(org.id, session.id, first ? 0 : outputCursor, first ? 0 : inputCursor);
-        if (currentOrg.value?.id !== org.id || viewing.value?.id !== session.id) return;
+        if (!isCurrent()) return;
         if (!detail.output.length && !detail.input.length && !first) {
             viewing.value = detail.session;
             if (detail.session.status === 'closed') stopPolling();
@@ -140,10 +167,11 @@ async function refresh(first = false) {
             transcript.value += next;
             await scrollToBottom();
         }
+        if (!isCurrent()) return;
         if (detail.session.status === 'closed') stopPolling();
         else startPolling();
     } catch (error) {
-        if (currentOrg.value?.id !== org.id || viewing.value?.id !== session.id) return;
+        if (!isCurrent()) return;
         closeViewer();
         sessions.value = sessions.value.filter(s => s.id !== session.id);
         notify.fail(error);
@@ -165,36 +193,45 @@ async function send() {
     const org = currentOrg.value;
     const session = viewing.value;
     const text = typed.value;
-    if (!org || !session || session.status !== 'open' || !text) return;
+    const context = scope.value;
+    if (!accessible.value || !org || !session || session.status !== 'open' || !text) return;
     try {
         const bytes = new TextEncoder().encode(`${text}\r`);
         let binary = '';
         for (const byte of bytes) binary += String.fromCharCode(byte);
         await api.sendSshInput(org.id, session.id, btoa(binary));
-        typed.value = '';
-    } catch (error) { notify.fail(error); }
+        if (scope.value === context && viewing.value?.id === session.id && typed.value === text) typed.value = '';
+    } catch (error) { if (scope.value === context) notify.fail(error); }
 }
 
 async function closeSession() {
     const org = currentOrg.value;
     const session = viewing.value;
-    if (!org || !session) return;
+    const context = scope.value;
+    if (!accessible.value || !org || !session) return;
     try {
-        viewing.value = await api.closeSshSession(org.id, session.id);
-        stopPolling();
+        const closed = await api.closeSshSession(org.id, session.id);
+        if (scope.value !== context) return;
+        if (viewing.value?.id === session.id) {
+            viewing.value = closed;
+            stopPolling();
+        }
         await load();
-    } catch (error) { notify.fail(error); }
+    } catch (error) { if (scope.value === context) notify.fail(error); }
 }
 
 function remove(session: SshSession) {
     const org = currentOrg.value;
-    if (!org) return;
+    const context = scope.value;
+    if (!accessible.value || !org || !can.network() || !sessions.value.includes(session)) return;
     confirmDelete(session.target, async () => {
+        if (!accessible.value || scope.value !== context || !can.network()) return;
         try {
             await api.deleteSshSession(org.id, session.id);
-            if (viewing.value?.id === session.id) { stopPolling(); viewing.value = null; }
+            if (scope.value !== context) return;
+            if (viewing.value?.id === session.id) closeViewer();
             await load();
-        } catch (error) { notify.fail(error); }
+        } catch (error) { if (scope.value === context) notify.fail(error); }
     });
 }
 
@@ -210,13 +247,20 @@ function closeViewer() {
 
 <template>
     <div class="ft-page-head">
-        <h1>{{ tr('ssh.title') }}</h1>
+        <div>
+            <RouterLink :to="scope && id ? { name: 'p-node', params: { id } } : { name: 'p-nodes' }">
+                {{ node?.name ?? tr('nav.nodes') }}
+            </RouterLink>
+            <h1>{{ tr('ssh.title') }}</h1>
+        </div>
         <div class="ft-row">
-            <Button v-if="currentOrg && can.network()" :label="tr('ssh.new')" icon="pi pi-plus" size="small" data-testid="ssh-add" @click="openAdd" />
-            <Button icon="pi pi-refresh" text rounded :aria-label="tr('common.refresh')" @click="load" />
+            <Button v-if="canStart" :label="tr(can.network() ? 'ssh.new' : 'ssh.local')" icon="pi pi-plus" size="small" :data-testid="can.network() ? 'ssh-add' : undefined" @click="openAdd" />
+            <Button icon="pi pi-refresh" text rounded :aria-label="tr('common.refresh')" :disabled="!scope || loading" @click="load()" />
         </div>
     </div>
-    <section v-if="!currentOrg" class="ft-card ft-empty">{{ tr('common.no_org') }}</section>
+    <section v-if="!accessible" class="ft-card ft-empty" role="status">
+        {{ tr(!currentOrg ? 'common.no_org' : loading ? 'devices.loading' : failed ? 'devices.load_failed' : 'devices.unavailable') }}
+    </section>
     <section v-else class="ft-card">
         <p class="ft-muted" style="margin: 0 0 12px">{{ tr(can.network() ? 'ssh.hint' : 'ssh.mine') }}</p>
         <div v-if="!sessions.length" class="ft-empty">{{ tr('ssh.empty') }}</div>
@@ -250,7 +294,7 @@ function closeViewer() {
     </section>
 
     <Dialog v-if="!can.network()" v-model:visible="adding" modal :header="tr('ssh.local')">
-        <p>{{ tr('ssh.local_confirm', { name: nodes.find(n => n.id === form.device_id)?.name ?? '' }) }}</p>
+        <p>{{ tr('ssh.local_confirm', { name: node?.name ?? '' }) }}</p>
         <template #footer>
             <Button text severity="secondary" :label="tr('common.cancel')" @click="adding = false" />
             <Button :loading="busy" :label="tr('ssh.local')" data-testid="ssh-local-create" @click="create" />
@@ -259,8 +303,8 @@ function closeViewer() {
     <Dialog v-else v-model:visible="adding" modal :header="tr('ssh.new')" style="width: 480px; max-width: 95vw">
         <form class="ft-form" @submit.prevent="create">
             <div class="ft-field">
-                <label>{{ tr('ssh.node') }}</label>
-                <Select v-model="form.device_id" :options="nodeOptions()" optionLabel="label" optionValue="value" data-testid="ssh-node" />
+                <span>{{ tr('ssh.node') }}</span>
+                <strong>{{ node?.name }}</strong>
             </div>
             <div class="ft-field">
                 <label>{{ tr('ssh.target') }}</label>
@@ -273,7 +317,7 @@ function closeViewer() {
             </div>
             <div class="ft-row" style="justify-content: flex-end">
                 <Button type="button" :label="tr('common.cancel')" severity="secondary" text @click="adding = false" />
-                <Button type="submit" :label="tr('common.create')" :loading="busy" :disabled="!form.device_id || !targetLooksValid()" data-testid="ssh-create" />
+                <Button type="submit" :label="tr('common.create')" :loading="busy" :disabled="!canStart || !targetLooksValid()" data-testid="ssh-create" />
             </div>
         </form>
     </Dialog>

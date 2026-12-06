@@ -380,7 +380,7 @@ function removeDns(record: DnsRecord) {
                     <div v-else class="ft-table-wrap"><table class="ft-table">
                         <thead><tr><th>{{ tr('common.name') }}</th><th>{{ tr('networks.kind') }}</th><th>{{ tr('networks.ip') }}</th><th v-if="can.network()" /></tr></thead>
                         <tbody><tr v-for="member in network.members" :key="member.id">
-                            <td><RouterLink :to="{ name: 'p-device', params: { kind: member.kind, deviceId: member.id } }">{{ member.name }}</RouterLink></td>
+                            <td><RouterLink :to="{ name: member.kind === 'node' ? 'p-node' : 'p-terminal', params: { id: member.id } }">{{ member.name }}</RouterLink></td>
                             <td><span class="ft-tag">{{ tr(member.kind === 'node' ? 'networks.kind_node' : 'networks.kind_terminal') }}</span></td>
                             <td class="ft-mono">{{ member.ip }}</td>
                             <td v-if="can.network()"><Button v-if="member.kind === 'node'" text size="small" :label="tr('networks.remove_node')" @click="removeNetworkNode(member.id, member.name)" /></td>
